@@ -17,19 +17,19 @@ starting point rather than a finished product.
 - **Tool calls** as one-line summaries (built-ins get custom renderers, e.g.
   `read <path>`); click to expand the input/output payloads.
 - **Subagent delegation** (the framework `task` tool) surfaced as "Delegated to `<agent>`".
-- **Data parts** (`useMessageData`): the react-chat `helper` agent streams a live weather
-  card (`data-weather`) that shows a loading state mid-tool-run and updates in place; any
-  other `data-<name>` part renders as a generic named-JSON disclosure.
-- **Agent-authored message metadata** (`useMessageMetadata`): the reply footer's model
-  label and relative "time ago" come from `model`/`timestamp` metadata the agent attaches —
-  the runtime stamps nothing, so both simply disappear for agents that attach none.
+- **Data parts** (`useDataWriter`): the react-chat `helper` agent streams a live weather
+  card (the `weather` data name) that shows a loading state mid-tool-run and updates in
+  place; any other data name renders as a generic named-JSON disclosure.
+- **Agent-authored response metadata** (`useResponseStart` / `useResponseFinish`): the
+  reply footer prefers `model`/`timestamp` metadata the agent attaches, falling back to
+  what the assistant message itself records.
 - Multi-step replies grouped into one block (a tool-calling turn + an answer turn share a
   single avatar and footer).
-- Multi-turn conversations with server-side history.
+- Multi-turn conversations with the transcript held on the server.
 - A conversation sidebar (metadata persisted to `localStorage`; transcripts live on the
-  server via durable streams, so a reload or reconnect restores the full conversation).
-- **Talk to any agent by URL** — change the agent URL in settings to point anywhere; a
-  selectable live transport and optional bearer token.
+  server, so a reload or reconnect restores the conversation from a fresh snapshot).
+- **Talk to any agent by URL** — change the agent URL in settings to point anywhere, with
+  an optional bearer token.
 - Automatic light/dark theme via `prefers-color-scheme`.
 
 ## Stack
@@ -43,7 +43,7 @@ You need two processes: a Flue server (the backend) and this SPA. The SPA can ta
 **any** of the three local server shapes — `vite dev` on the Node target, `vite dev` on
 the Cloudflare target (workerd), and `vite preview` over a built Node artifact. All
 three are covered because the `flue()` Vite plugin applies a permissive local CORS
-policy (reflected origin + the durable-stream coordination headers) to dev servers on
+policy (reflected origin) to dev servers on
 both targets and to `vite preview`. A production `node dist/server.mjs` has **no** CORS
 layer — that's an application concern — so point the demo at dev/preview servers.
 
@@ -111,25 +111,26 @@ display name):
 | react-chat (helper, live model) | `http://localhost:3583/api/agents/helper`    | yes       |
 | hello-world (session-test)      | `http://localhost:3583/agents/session-test`  | yes       |
 
-The same dialog also selects the **live transport** (default live or explicit long-poll)
-and holds an optional **bearer token** for agents behind a `route` auth check.
+The same dialog also holds an optional **bearer token** for agents behind a `route` auth
+check.
 
 Switching the Agent URL while viewing a conversation from a different server leaves the
-old transcript unreachable (its history 404s on the new server) — start a new chat after
+old transcript unreachable (the instance 404s on the new server) — start a new chat after
 switching.
 
 ## How it connects
 
-- `src/lib/flue-client.ts` builds one conversation URL per chat — the configured agent
-  mount URL plus the caller-chosen conversation id — and creates a
-  `createFlueClient({ url })` client per connection.
-- `src/components/chat/chat-view.tsx` uses `useFlueAgent({ client, live })`, with the
-  transport coming from settings. The conversation id appended to the URL is the agent
-  instance id, which is also the local conversation id. The same view calls
-  `client.abort()` to stop in-flight or queued work for that conversation.
-- `src/components/chat/message-parts.tsx` renders each `FlueConversationPart`
-  (`text` | `reasoning` | `file` | `dynamic-tool`); `tool-display.tsx` maps tool calls to
-  their one-line summaries.
+- `src/lib/flue-client.ts` builds one instance URL per chat — the configured agent mount
+  URL plus the caller-chosen conversation id — and creates a `createFlueClient({ url })`
+  client per connection.
+- `src/components/chat/chat-view.tsx` uses `useFlueAgent({ client })`: the hook follows
+  the instance's Pi conversation view (`client.watch()`), projects it into messages, and
+  exposes `send()` and `abort()`. The conversation id appended to
+  the URL is the agent instance id, which is also the local conversation id.
+- `src/components/chat/message-list.tsx` groups the projected `messages` (`user`, `local`,
+  `assistant`, `data`) into visual blocks; `src/lib/parts.ts` turns an assistant message's
+  content blocks and `tools` into renderable parts, and `message-parts.tsx` /
+  `tool-display.tsx` render them.
 
 ## Notes / known gaps
 

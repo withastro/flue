@@ -1,11 +1,7 @@
-import { createAgentRouter } from '@flue/runtime/routing';
 import { Hono } from 'hono';
-import { Assistant } from './agents/assistant.ts';
-import { channel } from './channels/slack.ts';
+import { slack } from './channels/slack.ts';
 
 const app = new Hono();
-
-app.route('/agents/assistant', createAgentRouter(Assistant));
-app.route('/channels/slack', channel.route());
+app.route('/channels/slack', slack);
 
 export default app;

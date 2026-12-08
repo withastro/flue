@@ -1,131 +1,123 @@
 ---
 title: Channels
 description: Receive verified provider events into agent conversations, and reply through the provider's own SDK.
-lastReviewedAt: 2026-07-21
+lastReviewedAt: 2026-10-17
 ---
 
-A **channel** connects an external provider — Slack, GitHub, Stripe — to your agents: verified HTTP ingress that authenticates each incoming delivery and hands your code the provider's native payload to route into agent conversations with [`dispatch(...)`](/docs/guide/building-agents/#dispatch). Channels are inbound-only; outbound provider calls stay in your application, written against the provider's own SDK. This guide covers adding a channel to a project, the channel module and its mount in `app.ts`, delivering provider events into conversations, reading those deliveries inside the agent, outbound behavior through provider SDKs, and the channel catalog.
+A **channel** connects an external provider, such as Slack, GitHub, or Stripe, to your agents. It is an ordinary HTTP route in your application that verifies each incoming delivery and routes it into agent instances with [`dispatch(...)`](/docs/guide/building-agents/#dispatch). Channels handle inbound traffic only, and outbound provider calls stay in your application, written against the provider's own SDK.
+
+This guide covers adding a channel to a project, the channel module and its mount in `app.ts`, delivering provider events into conversations, reading those deliveries inside the agent, outbound behavior through provider SDKs, and the channel catalog.
 
 ## Adding a channel
 
-Every supported provider ships as a [blueprint](/docs/cli/add/) — a Markdown implementation guide your coding agent applies, rather than a package installer:
+Every supported provider ships as a [blueprint](/docs/cli/add/), a Markdown implementation guide your coding agent applies:
 
 ```sh
 flue add channel slack
 ```
 
-Applying the Slack blueprint installs two packages and wires them into your project:
+Applying the Slack blueprint creates one module, `src/channels/slack.ts`, with the verified route and a configured Slack SDK client, mounts it in `app.ts`, and binds a reply tool into the target agent. The verification code is project source that you can read, test, and change. The only package the blueprint installs is the provider's own SDK, `@slack/web-api`, for the outbound calls your application makes ([below](#use-provider-sdks)).
 
-- `@flue/slack` — the **ingress** package: request verification and the channel's HTTP routes.
-- `@slack/web-api` — Slack's own SDK, for **outbound** calls your application makes.
-
-The result is one new module, `src/channels/slack.ts`, exporting the configured `channel` and the SDK `client`, plus a mount in `app.ts` and a reply tool bound into the target agent. Every channel follows the same split: Flue owns verified ingress, and outbound behavior stays in your application through the provider's established SDK ([below](#use-provider-sdks)).
-
-Each provider's ecosystem page documents its environment variables — for Slack, `SLACK_SIGNING_SECRET` for inbound verification and `SLACK_BOT_TOKEN` for outbound calls. Supply them like any other secret; see [Provider credentials](/docs/guide/models/#provider-credentials).
+Each provider's ecosystem page documents its environment variables. Slack uses `SLACK_SIGNING_SECRET` for inbound verification and `SLACK_BOT_TOKEN` for outbound calls. Supply them like any other secret; see [Provider credentials](/docs/guide/models/#provider-credentials).
 
 ## The channel module
 
-A channel module configures the provider's `create*Channel()` factory with a verification secret and one handler per protocol surface. The package verifies each request — signatures checked against the exact raw bytes, replay windows enforced, protocol handshakes such as Slack's URL verification answered internally — and calls your handler only for authenticated deliveries, passing the provider's native payload types alongside the Hono context `c`:
+A channel module is a Hono sub-app with one route per protocol surface. Each route reads the raw request body, verifies the provider's signature against those exact bytes, answers protocol handshakes such as Slack's URL verification, and only then dispatches the provider's payload:
 
-```ts title="src/channels/slack.ts"
+```ts title="src/channels/slack.ts (abridged)"
 import { dispatch } from '@flue/runtime';
-import { createSlackChannel } from '@flue/slack';
+import { Hono } from 'hono';
 import { Assistant } from '../agents/assistant.ts';
 
-export const channel = createSlackChannel({
-  signingSecret: process.env.SLACK_SIGNING_SECRET!,
+export const slack = new Hono();
 
-  // Served at POST /channels/slack/events (with the mount below).
-  async events({ payload }) {
-    if (payload.type !== 'event_callback') return;
-    if (payload.event.type !== 'app_mention') return;
+// Served at POST /channels/slack/events (with the mount below).
+slack.post('/events', async (c) => {
+  const body = new Uint8Array(await c.req.arrayBuffer());
+  if (!(await verifySlackRequest(c.req.raw.headers, body))) return c.body(null, 401);
 
-    const event = payload.event;
-    const thread = {
-      teamId: payload.team_id,
-      channelId: event.channel,
-      threadTs: event.thread_ts ?? event.ts,
-    };
+  const payload = JSON.parse(new TextDecoder().decode(body));
+  if (payload.type === 'url_verification') return c.json({ challenge: payload.challenge });
+  if (payload.type !== 'event_callback' || payload.event.type !== 'app_mention') {
+    return c.body(null, 200);
+  }
 
-    await dispatch(Assistant, {
-      id: channel.instanceId(thread),
-      // Slack redelivers events whose acknowledgement was slow or lost; the
-      // event id names the delivery, so a retry never runs a second turn.
-      idempotencyKey: payload.event_id,
-      // Recorded once, when this delivery creates the conversation.
-      initialData: {
-        channelId: thread.channelId,
-        threadTs: thread.threadTs,
-        startedBy: event.user,
-      },
-      message: {
-        kind: 'signal',
-        type: 'slack.app_mention',
-        body: event.text,
-        attributes: { eventId: payload.event_id },
-      },
-    });
-  },
+  const event = payload.event;
+  const threadTs = event.thread_ts ?? event.ts;
+  await dispatch(Assistant, {
+    id: `slack:v1:${payload.team_id}:${event.channel}:${threadTs}`,
+    // Slack redelivers events whose acknowledgement was slow or lost; the
+    // event id names the delivery, so a retry never runs a second turn.
+    requestId: payload.event_id,
+    // Stored once, when this delivery creates the instance.
+    initialData: { channelId: event.channel, threadTs, startedBy: event.user },
+    message: {
+      kind: 'signal',
+      type: 'slack.app_mention',
+      body: event.text,
+      attributes: { eventId: payload.event_id },
+    },
+  });
+  return c.body(null, 200);
 });
 ```
 
-The handler filters the events the application cares about, chooses the receiving conversation, and dispatches a normalized message. Everything in the `dispatch(...)` call is covered in [Delivering into a conversation](#delivering-into-a-conversation) below, except `idempotencyKey` — that is the redelivery convention, covered next.
+The blueprint's full version adds the body-size limit, content-type check, payload validation, and the `verifySlackRequest` HMAC check written with Web Crypto, so it runs on both the Node and Cloudflare targets. The route filters the events the application cares about, chooses the receiving instance, and dispatches a normalized message. [Delivering into an instance](#delivering-into-an-instance) below covers the `dispatch(...)` call.
 
-The channel packages share a few conventions:
+Every channel route follows a few rules:
 
-- **Handlers select routes.** Each configured handler publishes its route (`events` → `/events`, `interactions` → `/interactions`, …); omit a handler and its route does not exist. Most providers expose a single `webhook` handler at `/webhook`.
-- **Return values become responses.** Returning nothing produces an empty `200`; a JSON-compatible value becomes a JSON response; a `Response` passes through unchanged — for the surfaces (like Slack slash commands or Discord interactions) whose protocol reads the acknowledgement body. See each package's reference for its exact contract.
-- **Acknowledge quickly.** `dispatch(...)` resolves as soon as the message is durably admitted — the agent runs asynchronously. Providers retry slow acknowledgements, so admit the work and return rather than awaiting agent output in the handler.
-- **Deliveries can repeat.** Providers retry failed requests and may deliver an event more than once; channel packages are stateless and do not deduplicate. Pass the provider's redelivery-stable id as the dispatch `idempotencyKey` — `idempotencyKey: payload.event_id` for Slack events — and a redelivered event converges on the original submission instead of running a second turn: same receipt (marked `deduplicated: true`), at most one answer. The key names the delivery, not the outcome, and reusing it with a different payload rejects with a 409 `submission_conflict`. Carrying the id in signal `attributes` as well keeps it visible for tracing.
+- **Verify before parsing.** Signatures cover the exact bytes the provider sent, so read the raw body, verify it, and only then parse it.
+- **Acknowledge quickly.** `dispatch(...)` resolves as soon as the message is stored, and the agent answers in the background. Providers retry slow acknowledgements, so dispatch and respond without waiting for agent output.
+- **Deliveries can repeat.** Providers retry failed requests and may deliver an event more than once. Pass the provider's stable delivery id as the dispatch `requestId` (`payload.event_id` for Slack events), and a redelivered event returns the original submission's receipt without delivering the message again. Carrying the id in signal `attributes` as well keeps it visible for tracing.
 
 ## Mounting
 
-A channel serves HTTP only where `app.ts` mounts it. The channel object exposes a `route()` factory — a pure, mountable sub-router serving the channel's declared routes relative to the mount point:
+A channel serves HTTP only where `app.ts` mounts it, like any other Hono router:
 
 ```ts title="src/app.ts"
-import { channel as slack } from './channels/slack.ts';
+import { slack } from './channels/slack.ts';
 
-app.route('/channels/slack', slack.route());
+app.route('/channels/slack', slack);
 // Slack's Events API endpoint is now POST /channels/slack/events
 ```
 
-`/channels/<provider>` is a convention, not a requirement — the suffixes shift with whatever mount you choose, and the URL you register with the provider is the mount plus the suffix. The dispatch-target agent needs no mount of its own: the `'use agent'` directive registers it, and registration is all `dispatch(...)` requires. See [Dispatch-only agents](/docs/guide/routing/#dispatch-only-agents) in the Routing guide for how channel mounts sit alongside the rest of the route map.
+`/channels/<provider>` is a convention. The suffixes follow whatever mount you choose, and the URL you register with the provider is the mount plus the suffix. The agent the route dispatches to needs no mount of its own, since the `'use agent'` directive registers it and `dispatch(...)` requires only registration. See [Dispatch-only agents](/docs/guide/routing/#dispatch-only-agents) in the Routing guide for how channel mounts sit alongside the rest of the route map.
 
-Unlike agent mounts, channel routes need no additional authentication middleware for the provider traffic itself — verification against the provider's secret is the authentication, and it happens inside the channel before your handler runs.
+Channel routes need no extra authentication middleware for the provider traffic itself. Verification against the provider's secret authenticates each request before the route dispatches anything.
 
-## Delivering into a conversation
+## Delivering into an instance
 
-The `dispatch(...)` call in a channel handler makes three decisions: which conversation receives the event, what the message says, and what the conversation is about.
+The `dispatch(...)` call in a channel route makes three decisions: which instance receives the event, what the message says, and what the conversation is about.
 
-### The conversation id
+### The instance id
 
-Every delivery dispatched to the same `id` lands in the same durable conversation, so the id determines which events share history. For conversation-shaped providers — a Slack thread, a GitHub issue, a Teams chat — the natural mapping is one agent conversation per provider destination, and those channels expose an `instanceId()` helper that derives a canonical, collision-free id from the destination's identifying fields:
+Every delivery dispatched to the same `id` reaches the same agent instance, so the id determines which events share history. For providers organized as conversations, such as a Slack thread, a GitHub issue, or a Teams chat, the usual mapping is one agent instance per provider destination, with an id built from the destination's identifying fields:
 
 ```ts
-channel.instanceId({ teamId, channelId, threadTs }); // "slack:v1:T0123:C0456:1721760000.123456"
+`slack:v1:${teamId}:${channelId}:${threadTs}`; // "slack:v1:T0123:C0456:1721760000.123456"
 ```
 
-The id identifies the conversation; it does not authorize access to it — protect mounted conversations as described in [Protecting your agents](/docs/guide/routing/#protecting-your-agents). `parseInstanceId(id)` recovers the destination fields from a canonical id, but it is an escape hatch: prefer passing structured facts through `initialData` (below) over parsing them back out of the id.
+Each blueprint derives its ids this way, encoding each field so ids cannot collide. The id identifies the instance and grants no access to it, so protect mounted agents as described in [Protecting your agents](/docs/guide/routing/#protecting-your-agents). Pass the structured facts the agent needs through `initialData` (below) instead of parsing them back out of the id.
 
-Event-feed providers — Stripe, Shopify, Notion, Resend — have no inherent conversation shape, so their channels have no `instanceId()` helper. Choose the id from the event yourself: per customer, per order, per occurrence — the same choice a [schedule](/docs/guide/schedules/) makes.
+Event-feed providers, such as Stripe, Shopify, Notion, and Resend, have no conversation structure. Choose the id from the event yourself, per customer, per order, or per occurrence, the same choice a [schedule](/docs/guide/schedules/) makes.
 
 ### Signals
 
-Channel deliveries are dispatched as `kind: 'signal'` messages, not `kind: 'user'`. A Slack thread or GitHub issue is a multi-participant surface the agent joins as one member — a `user` message would present every participant as the agent's own user, where a signal carries the event with its metadata intact:
+Channel deliveries are dispatched as `kind: 'signal'` messages. A Slack thread or GitHub issue has many participants, and the agent joins it as one member. A `kind: 'user'` message would present every participant as the agent's own user, and a signal carries the event with its metadata intact:
 
-- `type` — a namespaced event name you choose (`'slack.app_mention'`, `'github.issue_comment.created'`).
-- `body` — the message content, a plain string.
-- `attributes` — a string-to-string map of structured facts your verified handler attaches: sender, delivery id, resource identifiers.
+- `type` is a namespaced event name you choose (`'slack.app_mention'`, `'github.issue_comment.created'`).
+- `body` is the message content, a plain string.
+- `attributes` is a string-to-string map of structured facts your verified route attaches, such as the sender, delivery id, and resource identifiers.
 
-Keep short-lived provider capabilities — interaction tokens, `response_url` values — out of the dispatched message: signals enter model context and durable history, and those values belong only in immediate request handling. The full message shape is [`DeliveredMessage`](/docs/reference/agent-api/#deliveredmessage) in the Agent API.
+Keep short-lived provider credentials, such as interaction tokens and `response_url` values, out of the dispatched message. Signals enter model context and stored history, and those values belong only in immediate request handling. The full `DeliveredMessage` shape is in the [Agent API reference](/docs/reference/agent-api/).
 
 ### Creation data
 
-`initialData` is recorded once, when the dispatch creates the conversation, and ignored by every later send. It carries the facts that define what the conversation _is_ — the thread, the repository, the ticket — as opposed to what each message _says_. When the agent declares an `initialData` schema static, the value is validated at admission, so a creating dispatch that omits or malforms it fails instead of seeding a broken conversation. See [Passing data to the agent](/docs/guide/agent-hooks/#passing-data-to-the-agent).
+`initialData` is stored once, when the dispatch creates the instance, and ignored by every later send. It carries the facts that define the conversation, such as the thread, the repository, or the ticket, while each message carries what happened. When the agent declares an `initialData` schema static, the value is validated when the instance is created, so a creating dispatch with missing or malformed data fails instead of creating a broken instance. See [Passing data to the agent](/docs/guide/agent-hooks/#passing-data-to-the-agent).
 
 ## Reading deliveries in the agent
 
-Two hooks read these inputs inside the agent: [`useInitialData()`](/docs/reference/agent-hooks-api/#useinitialdata) returns the creation data, and [`useDelivery()`](/docs/reference/agent-hooks-api/#usedelivery) returns the message currently in front of the model as the same `DeliveredMessage` the channel dispatched:
+Two hooks read these inputs inside the agent. `useInitialData()` returns the creation data, and `useDelivery()` returns the message the model is currently answering, as the same `DeliveredMessage` the channel route dispatched:
 
 ```ts title="src/agents/assistant.ts"
 'use agent';
@@ -152,11 +144,11 @@ Assistant.initialData = v.object({
 });
 ```
 
-Because the schema static is required here, a conversation cannot exist without valid creation data, and no `undefined` narrowing is needed. Both hooks give _code_ the same access the model has: the thread facts bind the reply tool without the model choosing a destination, and signal `attributes` carry identifiers your tools can trust because verified channel code attached them — the authorization pattern covered in [Protect access](/docs/guide/tools/#protect-access) in the Tools guide.
+Because the schema static is required here, an instance cannot exist without valid creation data. Both hooks give your code the same access the model has. The thread facts bind the reply tool without the model choosing a destination, and signal `attributes` carry identifiers your tools can trust because verified channel code attached them. [Protect access](/docs/guide/tools/#protect-access) in the Tools guide covers this authorization pattern.
 
 ## Use provider SDKs
 
-Channels are ingress-only: Flue has no outbound messaging API, no reply routing, and no send-message abstraction over providers. Outbound behavior belongs to your application, written against the provider's own SDK — the blueprint installs one and exports a configured client from the channel module:
+Channels handle ingress only. Flue has no outbound messaging API, reply routing, or send-message abstraction over providers. Outbound behavior belongs to your application, written against the provider's own SDK. The blueprint installs one and exports a configured client from the channel module:
 
 ```ts title="src/channels/slack.ts"
 import { WebClient } from '@slack/web-api';
@@ -164,7 +156,7 @@ import { WebClient } from '@slack/web-api';
 export const client = new WebClient(process.env.SLACK_BOT_TOKEN);
 ```
 
-Application code calls the client directly, with the provider's full documented surface. OAuth installation flows, token storage, and rotation are likewise application concerns, outside the channel package. To let the _model_ act on the provider, wrap exactly the actions the application needs as [tools](/docs/guide/tools/), binding the destination in trusted code:
+Application code calls the client directly, with the provider's full documented surface. OAuth installation flows, token storage, and rotation are likewise application concerns. To let the model act on the provider, wrap the actions the application needs as [tools](/docs/guide/tools/), binding the destination in trusted code:
 
 ```ts title="src/channels/slack.ts"
 import { defineTool } from '@flue/runtime';
@@ -181,78 +173,73 @@ export function replyInThread(ref: { channelId: string; threadTs: string }) {
         thread_ts: ref.threadTs,
         text: data.text,
       });
-      return { output: { ts: result.ts ?? null } };
+      return JSON.stringify({ ts: result.ts ?? null });
     },
   });
 }
 ```
 
-The model selects the reply text; it cannot select the workspace, the thread, the credential, or the Web API method — those are fixed by the factory argument the agent supplied from its creation data. Avoid generic provider tools that expose arbitrary destinations or API methods unless the application has an explicit authorization design for them.
+The model selects the reply text. The workspace, the thread, the credential, and the Web API method are fixed by the factory argument the agent supplied from its creation data. Avoid generic provider tools that expose arbitrary destinations or API methods unless the application has an explicit authorization design for them.
 
-Because the SDK is the provider's own, everything it documents is available without waiting for framework support — Slack's assistant status and streaming-reply APIs, Octokit's full GitHub surface, Stripe's typed event handling — from tools, from [event hooks](/docs/guide/agent-hooks/#event-hooks), or from any other application code.
+Because the SDK is the provider's own, everything it documents is available to tools, [event hooks](/docs/guide/agent-hooks/#event-hooks), and other application code, including Slack's assistant status and streaming-reply APIs, Octokit's full GitHub surface, and Stripe's typed event handling.
 
 ## The channel catalog
 
-Flue publishes ingress packages and blueprints for these providers; each [ecosystem page](/docs/ecosystem/#channels) documents the provider's routes, payload types, environment variables, and caveats. The packages are built on Fetch and Web Crypto and run on both the Node and Cloudflare targets. Each blueprint installs its provider's ingress package (`@flue/slack`, `@flue/github`, …), named on the ecosystem page:
+Flue publishes blueprints for these providers, and each [ecosystem page](/docs/ecosystem/) documents the provider's routes, environment variables, and mount. Each blueprint writes the channel with Fetch and Web Crypto, so it runs on both the Node and Cloudflare targets. Pass the blueprint name to `flue add channel`:
 
-| Provider                                                                           | Blueprint                    |
-| ---------------------------------------------------------------------------------- | ---------------------------- |
-| [Slack](/docs/ecosystem/channels/slack/)                                           | `slack`                      |
-| [Discord](/docs/ecosystem/channels/discord/)                                       | `discord`                    |
-| [Microsoft Teams](/docs/ecosystem/channels/teams/)                                 | `teams`                      |
-| [Google Chat](/docs/ecosystem/channels/google-chat/)                               | `google-chat`                |
-| [Telegram](/docs/ecosystem/channels/telegram/)                                     | `telegram`                   |
-| [WhatsApp](/docs/ecosystem/channels/whatsapp/)                                     | `whatsapp`                   |
-| [Facebook Messenger](/docs/ecosystem/channels/messenger/)                          | `messenger`                  |
-| [Twilio](/docs/ecosystem/channels/twilio/)                                         | `twilio`                     |
-| [GitHub](/docs/ecosystem/channels/github/)                                         | `github`                     |
-| [Linear](/docs/ecosystem/channels/linear/)                                         | `linear`                     |
-| [Notion](/docs/ecosystem/channels/notion/)                                         | `notion`                     |
-| [Intercom](/docs/ecosystem/channels/intercom/)                                     | `intercom`                   |
-| [Zendesk](/docs/ecosystem/channels/zendesk/)                                       | `zendesk`                    |
-| [Stripe](/docs/ecosystem/channels/stripe/)                                         | `stripe`                     |
-| [Shopify](/docs/ecosystem/channels/shopify/)                                       | `shopify`                    |
-| [Resend](/docs/ecosystem/channels/resend/)                                         | `resend`                     |
-| [Salesforce Marketing Cloud](/docs/ecosystem/channels/salesforce-marketing-cloud/) | `salesforce-marketing-cloud` |
+- [Slack](/docs/ecosystem/channels/slack/): `slack`
+- [Discord](/docs/ecosystem/channels/discord/): `discord`
+- [Microsoft Teams](/docs/ecosystem/channels/teams/): `teams`
+- [Google Chat](/docs/ecosystem/channels/google-chat/): `google-chat`
+- [Telegram](/docs/ecosystem/channels/telegram/): `telegram`
+- [WhatsApp](/docs/ecosystem/channels/whatsapp/): `whatsapp`
+- [Facebook Messenger](/docs/ecosystem/channels/messenger/): `messenger`
+- [Twilio](/docs/ecosystem/channels/twilio/): `twilio`
+- [GitHub](/docs/ecosystem/channels/github/): `github`
+- [Linear](/docs/ecosystem/channels/linear/): `linear`
+- [Notion](/docs/ecosystem/channels/notion/): `notion`
+- [Intercom](/docs/ecosystem/channels/intercom/): `intercom`
+- [Zendesk](/docs/ecosystem/channels/zendesk/): `zendesk`
+- [Stripe](/docs/ecosystem/channels/stripe/): `stripe`
+- [Shopify](/docs/ecosystem/channels/shopify/): `shopify`
+- [Resend](/docs/ecosystem/channels/resend/): `resend`
+- [Salesforce Marketing Cloud](/docs/ecosystem/channels/salesforce-marketing-cloud/): `salesforce-marketing-cloud`
 
 ### Providers without a blueprint
 
-For any other provider, pass a documentation URL and the generic channel blueprint guides your coding agent through the same shape — verified ingress as project source, the provider's SDK for outbound, narrow application-owned tools:
+For any other provider, pass a documentation URL, and the generic channel blueprint guides your coding agent through the same structure: verified ingress as project source, the provider's SDK for outbound calls, and narrow application-owned tools:
 
 ```sh
 flue add channel https://developers.provider.example/webhooks
 ```
 
-A channel is an object with declarative routes, so you can also write one by hand. `createChannelRouter(routes)` from `@flue/runtime` builds the same mountable sub-router the packaged channels' `route()` returns:
+A channel is a plain route, so you can also write one by hand:
 
 ```ts title="src/channels/acme.ts"
-import type { Handler } from 'hono';
+import { Hono } from 'hono';
 
-const webhook: Handler = async (c) => {
-  const rawBody = await c.req.text();
-  // Verify the provider's signature against the raw bytes before parsing,
-  // then dispatch into an agent exactly like a packaged channel.
+export const acme = new Hono();
+
+acme.post('/webhook', async (c) => {
+  const body = new Uint8Array(await c.req.arrayBuffer());
+  // Verify the provider's signature against these exact bytes before parsing,
+  // then dispatch into an agent exactly like a blueprint channel.
   return c.body(null, 200);
-};
-
-export const channel = {
-  routes: [{ method: 'POST', path: '/webhook', handler: webhook }],
-};
+});
 ```
 
 ```ts title="src/app.ts"
-import { createChannelRouter } from '@flue/runtime';
-import { channel as acme } from './channels/acme.ts';
+import { acme } from './channels/acme.ts';
 
-app.route('/channels/acme', createChannelRouter(acme.routes));
+app.route('/channels/acme', acme);
 ```
 
-Verify signatures against the exact unconsumed request body, keep every route suffix a non-empty path beginning with `/`, and test both valid and invalid signatures along with the provider's protocol handshakes. Channels model verified HTTP delivery; long-lived sockets, polling loops, and provider-managed background transports stay in application-owned infrastructure.
+Verify signatures against the exact unconsumed request body, and test both valid and invalid signatures along with the provider's protocol handshakes. Channels model verified HTTP delivery, so long-lived sockets, polling loops, and provider-managed background transports stay in application-owned infrastructure.
 
 ## Next steps
 
-- [Routing](/docs/guide/routing/) — the `app.ts` route map that channel mounts live in.
-- [Agents](/docs/guide/building-agents/#dispatch) — `dispatch(...)`, receipts, and the other ways to reach an agent.
-- [Tools](/docs/guide/tools/#protect-access) — binding trusted identifiers so the model can act without selecting destinations.
-- [Agent API](/docs/reference/agent-api/) — `useDelivery()`, `useInitialData()`, and the `DeliveredMessage` shape.
-- [Slack](/docs/ecosystem/channels/slack/) and the other [ecosystem channel pages](/docs/ecosystem/#channels) — per-provider setup, payloads, and configuration.
+- [Routing](/docs/guide/routing/): the `app.ts` route map that channel mounts live in.
+- [Agents](/docs/guide/building-agents/#dispatch): `dispatch(...)`, receipts, and the other ways to reach an agent.
+- [Tools](/docs/guide/tools/#protect-access): binding trusted identifiers so the model can act without selecting destinations.
+- [Agent API](/docs/reference/agent-api/): `useDelivery()`, `useInitialData()`, and the `DeliveredMessage` shape.
+- [Slack](/docs/ecosystem/channels/slack/) and the other [ecosystem channel pages](/docs/ecosystem/): per-provider routes and configuration.

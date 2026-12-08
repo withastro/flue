@@ -20,11 +20,11 @@ The blueprint guides your coding agent through installing the test dependencies,
 
 The generated harness:
 
-- prompts a mounted agent conversation through `@flue/sdk` (`createFlueClient({ url })`);
-- gives each eval case a fresh conversation id;
-- captures the prompt's event sequence using its server-provided offset and submission ID;
-- records response text, model usage, costs, and tool calls in the normalized eval result;
-- supports local servers and deployed applications through `FLUE_BASE_URL`.
+- sends each eval case to a mounted agent through `@flue/sdk` (`createFlueClient({ url })`) and waits for the settled reply;
+- gives each eval case a fresh agent instance id under the agent's mount URL;
+- reads the instance's conversation with `view()` and projects it with `conversationMessages()`;
+- records the reply text, token usage, cost, and tool calls in the normalized eval result;
+- supports local servers and deployed applications through `FLUE_AGENT_URL`.
 
 The blueprint does not mount an agent automatically. Confirm that `app.ts` mounts the agent with `createAgentRouter(...)` and that its authentication middleware is appropriate before evaluating it over HTTP.
 
@@ -42,10 +42,10 @@ After the server is ready, run evals in another terminal:
 pnpm run evals
 ```
 
-The server process needs the application's normal model-provider credentials. To evaluate a deployment, set its base URL:
+The server process needs the application's normal model-provider credentials. To evaluate a deployment, point the harness at the agent's mount URL on that deployment:
 
 ```sh
-FLUE_BASE_URL=https://preview.example.com pnpm run evals
+FLUE_AGENT_URL=https://preview.example.com/agents/service-status pnpm run evals
 ```
 
 Configure a token or request headers in the SDK client when the target is protected. Never commit provider or application credentials.
@@ -59,8 +59,6 @@ pnpm exec vitest-evals serve vitest-results.json
 ```
 
 The same artifact can be published by the `getsentry/vitest-evals` GitHub Action. Reports can contain prompts, outputs, tool arguments and results, errors, and application metadata; review retention and access requirements before uploading them.
-
-`vitest-evals` does not include a Braintrust reporter. Flue's [Braintrust integration](/docs/ecosystem/tooling/braintrust/) can independently trace the application execution, but those traces do not replace eval cases, assertions, judges, or CI gates.
 
 ## Next steps
 

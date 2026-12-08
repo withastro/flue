@@ -1,11 +1,9 @@
 {
 	"$schema": "https://unpkg.com/knip@6/schema.json",
 	"ignore": ["demo/**"],
-	"ignoreDependencies": ["@flue/cli", "agents", "wrangler", "cloudflare"],
+	"ignoreDependencies": ["@flue/cli", "agents", "wrangler"],
 	"ignoreIssues": {
-		"packages/runtime/src/runtime/schemas.ts": ["duplicates"],
-		"packages/runtime/src/sandbox.ts": ["duplicates"],
-		"examples/cloudflare/src/sandboxes/cloudflare-computer.ts": ["exports", "types"]
+		"packages/runtime/src/sandbox.ts": ["duplicates"]
 	},
 	"workspaces": {
 		".": {
@@ -24,19 +22,26 @@
 			"project": ["src/**/*.ts", "*.ts"]
 		},
 
+		"apps/docs": {
+			"entry": ["src/worker.ts"]
+		},
+		"apps/docs-worker": {
+			"entry": ["cloudflare.config.ts", "wrangler.config.ts"]
+		},
 		"apps/www": {
 			"entry": [
+				"cloudflare.config.ts",
 				"src/homepage-shaders.ts",
 				"src/pages/**/*.{astro,md,mdx}",
 				"src/layouts/**/*.astro"
 			]
 		},
 		"packages/runtime": {
-			"entry": ["test/fixtures/durable-boundary-child.mjs", "test/**/*.test-d.ts"],
+			"entry": ["test/**/*.test-d.ts"],
 			"ignoreDependencies": ["@hono/node-server"]
 		},
 		"packages/vite": {
-			"ignoreDependencies": ["@earendil-works/pi-ai"]
+			"ignoreDependencies": ["@earendil-works/pi-ai", "@flue/sdk"]
 		}
 	}
 }

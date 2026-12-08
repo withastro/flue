@@ -1,100 +1,124 @@
 ---
 title: Cloudflare Sandbox
-description: Run Flue agent work inside Cloudflare container-backed sandboxes.
-lastReviewedAt: 2026-09-16
+description: Give each agent instance on Cloudflare its own Linux container, run by the agent's Durable Object.
+lastReviewedAt: 2026-10-20
 ---
 
 import CopyPrompt from '../../../../components/docs/CopyPrompt.astro';
 
-Cloudflare Sandbox uses `@cloudflare/sandbox` to provide a container-backed Linux environment to a Flue application deployed on Cloudflare. This integration is platform-native: it is not an adapter module for a Node-target application.
+Cloudflare Sandbox gives an agent on the Cloudflare target a Linux container for shell commands and files. Each agent instance is its own Durable Object, and Cloudflare lets a Durable Object start and drive a container through `ctx.container`. `cloudflareSandbox()` from `@flue/runtime/cloudflare` turns that container into the agent's sandbox, so every agent instance gets its own container and no extra Durable Object or package is involved.
 
 ## Quickstart
 
-Add container-backed Linux sandbox capability to an existing Flue project with the [Cloudflare Sandbox](https://developers.cloudflare.com/sandbox) blueprint.
+Add a Cloudflare Sandbox to an existing Flue project with the blueprint.
 
 <CopyPrompt text="Run `flue add sandbox cloudflare` and follow the blueprint to add a Cloudflare Sandbox to this Flue project." />
 
-Copy this prompt into your coding agent. The blueprint the agent fetches is an implementation guide, not an installer — the agent reads it, then inspects and modifies your project. It may:
+Copy this prompt into your coding agent. The blueprint is an implementation guide, not an installer: the agent reads it, then inspects and modifies your project. It may:
 
-- Install `@cloudflare/sandbox`.
-- Add or update `cloudflare.ts` in the Flue source root.
-- Add the Sandbox Durable Object binding and a new migration entry to `wrangler.jsonc`.
-- Create or update the container `Dockerfile`.
-- Modify your Flue agent to obtain the sandbox with `getSandbox(...)` and attach it with `useSandbox(...)`.
-- Inspect the existing project structure and avoid overwriting incompatible setup.
+- Add a `containers` entry for the agent's generated Durable Object class to `wrangler.jsonc`.
+- Create a project-root `Dockerfile`.
+- Attach the sandbox in the agent with `useSandbox(...)`.
 
-If your project currently targets Node, the blueprint will stop and confirm with you before migrating the whole project to the Cloudflare target — Cloudflare Sandbox only runs inside a Worker.
+If your project targets Node, the blueprint stops and confirms with you before moving the project to the Cloudflare target, because the container only runs inside a Worker.
 
 Before you start, check two prerequisites:
 
-- **Workers Paid plan.** Cloudflare Sandbox runs on [Containers](https://developers.cloudflare.com/containers/), which is a Workers Paid feature. See [Sandbox pricing](https://developers.cloudflare.com/sandbox/platform/pricing/).
-- **Docker for local development.** `vite dev` builds and runs the sandbox container image locally, so the Docker daemon must be installed and running. Deployed Workers do not need Docker.
+- **Workers Paid plan.** Containers are a Workers Paid feature. See [Containers pricing](https://developers.cloudflare.com/containers/platform/pricing/).
+- **Docker for local development.** `vite dev` builds and runs the container locally, so the Docker daemon must be running. Deployed Workers don't need Docker.
 
 ## Overview
 
-Cloudflare Sandbox is a Cloudflare target integration rather than a generated adapter. In a Cloudflare-targeted project, the blueprint installs `@cloudflare/sandbox`; the agent function obtains the bound Durable Object with `getSandbox(...)`, wraps it with Flue's `cloudflareSandbox(...)`, and attaches it with `useSandbox(...)`.
+The container belongs to the agent's generated Durable Object class, which `wrangler.jsonc` declares with a `containers` entry. The `Assistant` agent's class is `FlueAssistantAgent`:
 
-```ts title="src/agents/coding-agent.ts (excerpt)"
-'use agent';
-import { env } from 'cloudflare:workers';
-import { type AgentProps, useModel, useSandbox } from '@flue/runtime';
-import { cloudflareSandbox } from '@flue/runtime/cloudflare';
-import { getSandbox } from '@cloudflare/sandbox';
-
-interface Env {
-	Sandbox: DurableObjectNamespace;
-}
-
-export function CodingAgent({ id }: AgentProps) {
-	useModel('anthropic/claude-opus-4-7');
-	const { Sandbox } = env as unknown as Env;
-	useSandbox(cloudflareSandbox(getSandbox(Sandbox, id)));
+```jsonc title="wrangler.jsonc (excerpt)"
+{
+	"containers": [
+		{
+			"class_name": "FlueAssistantAgent",
+			"scheduling_policy": "durable_object",
+			"images": {
+				"sandbox": { "dockerfile": "./Dockerfile" },
+			},
+		},
+	],
 }
 ```
 
-The blueprint also exports `Sandbox` from the source-root `cloudflare.ts`, adds its Durable Object binding, a new migration entry, and its container declaration to `wrangler.jsonc`, and creates a project-root `Dockerfile` whose image tag matches the installed package version. Agent shell and file operations run in the container-backed sandbox keyed by the agent instance id. Cloudflare's direct delete API does not expose recursive or force controls, so `cloudflareSandbox()` implements either option by running `rm` in the container, matching Node's `fs.rm` semantics. A Node-targeted project must migrate to the Cloudflare target before using this integration.
+The agent attaches the sandbox with `cloudflareSandbox()`. Its options are those of Cloudflare's [`ctx.container.start()`](https://developers.cloudflare.com/containers/api/durable-object-container/#start), plus `inactivityTimeoutMs` and `cwd`. Wrangler builds each named image and exposes it on the container's `images` map, which `getDurableObjectContainer()` returns from inside the agent's Durable Object, so the factory is created in the `useSandbox()` function:
+
+```ts title="src/agents/assistant.ts"
+'use agent';
+import { useModel, useSandbox } from '@flue/runtime';
+import { cloudflareSandbox, getDurableObjectContainer } from '@flue/runtime/cloudflare';
+
+export function Assistant() {
+	useModel('anthropic/claude-sonnet-4-6');
+	useSandbox(
+		() =>
+			cloudflareSandbox({
+				image: getDurableObjectContainer().images.sandbox,
+				enableInternet: true,
+				inactivityTimeoutMs: 10 * 60 * 1000,
+				cwd: '/workspace',
+			}),
+		[],
+	);
+	return 'You complete tasks in your Linux sandbox.';
+}
+```
+
+The first sandbox call starts the container. Commands and file operations then run in it through `ctx.container.exec()`, using bash and GNU coreutils from the image. Every conversation of the agent instance, including delegated ones, shares the container.
+
+The image is yours. Its main process must keep running, and it needs bash and GNU coreutils, which Debian and Node images include:
+
+```dockerfile title="Dockerfile"
+FROM node:24-trixie-slim
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl git python3 \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN mkdir -p /workspace
+CMD ["sleep", "infinity"]
+```
+
+When the agent needs nothing beyond Node.js on Debian, Cloudflare's managed `cloudflare/debian-trixie` image works without a Dockerfile or an `images` entry. That factory needs nothing from the Durable Object, so it can live at module scope:
+
+```ts
+const sandbox = cloudflareSandbox({
+	image: 'cloudflare/debian-trixie',
+	entrypoint: ['sleep', 'infinity'],
+	enableInternet: false,
+	inactivityTimeoutMs: 10 * 60 * 1000,
+});
+
+export function Assistant() {
+	useSandbox(sandbox);
+	return '…';
+}
+```
+
+## Lifetime and files
+
+The container keeps running while the agent's Durable Object is active, then for `inactivityTimeoutMs` (at most 6 hours). After that, Cloudflare stops it, and its files and processes end with it. The next sandbox call starts a fresh container from the image. Keep anything that must outlive the container somewhere else, such as R2 or the instance's [SQLite database](/docs/guide/cloudflare-target/#the-instances-sqlite-database). See Cloudflare's [Sandbox lifetime](https://developers.cloudflare.com/sandbox/concepts/lifetime/).
+
+## Network access
+
+`enableInternet` decides whether commands can reach the Internet. `true` allows `git clone` and `npm install`, and also lets anything the sandbox can read leave it. With `false`, only hosts that an outbound handler in your Worker intercepts are reachable. See Cloudflare's [Credentials and network access](https://developers.cloudflare.com/sandbox/network/) and [Sandbox security](https://developers.cloudflare.com/sandbox/concepts/security/).
 
 ## Configure
 
-| Requirement                                  | Purpose                                                                                                                      |
-| -------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| Cloudflare target                            | **Required** — Runs the platform-native sandbox integration.                                                                 |
-| Workers Paid plan                            | **Required** — Containers, which back the sandbox, are a Workers Paid feature.                                               |
-| Docker (local development only)              | **Required for `vite dev`** — Builds and runs the container image locally; not needed for deployed Workers.                  |
-| `@cloudflare/sandbox` package                | **Required** — Provides the Sandbox Durable Object and RPC client.                                                           |
-| Container image                              | **Required** — Defines the Linux filesystem and command environment.                                                         |
-| Durable Object/container binding             | **Required on Cloudflare** — Exposes the sandbox through Wrangler platform configuration; it is not an environment variable. |
-| Stable sandbox identity and retention policy | **Required** — Controls lifecycle and reuse for the application.                                                             |
-| Environment-variable credentials             | **Not required** — The platform integration uses Cloudflare bindings and deployment configuration instead.                   |
+| Requirement                       | Purpose                                                                                |
+| --------------------------------- | -------------------------------------------------------------------------------------- |
+| Cloudflare target                 | **Required** — The container attaches to the agent's Durable Object.                   |
+| Workers Paid plan                 | **Required** — Containers are a Workers Paid feature.                                  |
+| `containers` entry                | **Required** — Names the agent's generated class with the `durable_object` policy.     |
+| Image with bash and GNU coreutils | **Required** — A Dockerfile under `images`, or the managed `cloudflare/debian-trixie`. |
+| Docker (local development only)   | **Required for `vite dev`** — Builds and runs the image locally.                       |
 
-Cloudflare Sandbox requires a Worker deployment, Durable Object/container configuration, and a container image. Add the dependency to a Cloudflare-targeted project and export its Durable Object class from your Cloudflare deployment module:
-
-```ts
-// <source-root>/cloudflare.ts
-export { Sandbox } from '@cloudflare/sandbox';
-```
-
-Declare the sandbox binding in Wrangler configuration, then wrap the RPC stub returned by `getSandbox(...)` with `cloudflareSandbox(...)` and pass it to an agent:
-
-```ts
-import { env } from 'cloudflare:workers';
-import { getSandbox } from '@cloudflare/sandbox';
-import { type AgentProps, useModel, useSandbox } from '@flue/runtime';
-import { cloudflareSandbox } from '@flue/runtime/cloudflare';
-
-interface Env {
-	Sandbox: DurableObjectNamespace;
-}
-
-export function Assistant({ id }: AgentProps) {
-	useModel('anthropic/claude-sonnet-4-6');
-	const { Sandbox } = env as unknown as Env;
-	useSandbox(cloudflareSandbox(getSandbox(Sandbox, id)), { cwd: '/workspace' });
-}
-```
+See [`cloudflareSandbox()`](/docs/reference/sandbox-api/#cloudflaresandbox) for every option.
 
 ## Choose this integration when
 
-Use Cloudflare Sandbox when an agent on Cloudflare needs git, package installation, native binaries, or other Linux tooling. Prefer Cloudflare Shell instead when a durable workspace with Workspace-oriented operations is sufficient and a Linux toolchain is unnecessary.
-
-Treat network egress, mounted data, credentials, and side effects as application security decisions. See [Sandboxes](/docs/guide/sandboxes/#remote-sandboxes) and [Deploy on Cloudflare](/docs/ecosystem/deploy/cloudflare/).
+Use Cloudflare Sandbox when an agent on Cloudflare needs git, package installation, native binaries, or other Linux tooling, with one container per agent instance.

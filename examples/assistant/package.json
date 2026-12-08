@@ -3,18 +3,18 @@
 	"private": true,
 	"type": "module",
 	"dependencies": {
-		"@cloudflare/sandbox": "*",
 		"@flue/runtime": "workspace:*",
-		"hono": "^4.12.32"
+		"hono": "^4.13.13"
 	},
 	"devDependencies": {
-		"@cloudflare/vite-plugin": "^1.39.2",
-		"@cloudflare/workers-types": "^5.20260721.1",
+		"@cloudflare/vite-plugin": "^1.64.0",
+		"@cloudflare/workers-types": "^5.20261019.1",
 		"@flue/cli": "workspace:*",
 		"@flue/vite": "workspace:*",
-		"vite": "^8.0.14"
+		"vite": "^8.3.4"
 	},
 	"scripts": {
-		"build": "vite build"
+		"build": "vite build",
+		"check:types": "tsc --noEmit"
 	}
 }

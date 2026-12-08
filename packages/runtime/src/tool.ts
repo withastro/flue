@@ -1,362 +1,422 @@
+import { type Context, withoutAbortSignal } from '@earendil-works/chord/context';
+import type { JsonValue } from '@earendil-works/chord/json';
+import type { ImageContent, TextContent } from '@earendil-works/pi-ai';
+import { type ToolExecutionApi, type ToolRegistration, ToolTask } from '@earendil-works/pi-durable';
+import { imageDataLength, MAX_IMAGE_DATA_LENGTH } from './entries.ts';
+import { formatIssues } from './errors.ts';
+import { createFlueHarness, type PromptHost } from './harness.ts';
+import { type RenderHost, requireRenderFrame } from './render.ts';
+import { report } from './report.ts';
+import { sandboxAccessor } from './sandbox.ts';
+import { LiveCall } from './state.ts';
+import type { ToolDefinition, ToolInputSchema, ToolStructuredOutputSchema } from './types.ts';
 import {
-	ToolInputValidationError,
-	ToolOutputSerializationError,
-	ToolOutputValidationError,
-} from './errors.ts';
-import { composeTimeoutSignal, raceToolWithDeadline } from './abort.ts';
-import { cloneJsonSerializable } from './json-snapshot.ts';
-import type { McpToolAnnotations } from './mcp-types.ts';
-import { generateToolCallId } from './runtime/ids.ts';
-import { isTopLevelObjectSchema, isValibotSchema, parseValibot } from './schema.ts';
-import type {
-	ToolContext,
-	ToolDefinition,
-	ToolInputSchema,
-	ToolOutput,
-	ToolOutputSchema,
-	ToolStep,
-} from './tool-types.ts';
-import type { FlueHarness, FlueLogger } from './types.ts';
+	assertKnownKeys,
+	assertNonEmptyString,
+	isObjectJsonSchema,
+	isPlainObject,
+	isRecord,
+	isStandardSchema,
+	parseSchema,
+	schemaToJsonSchema,
+	toJson,
+} from './util.ts';
 
+/**
+ * Validate a tool definition and return it frozen. Agents mount it with
+ * `useTool()`.
+ */
 export function defineTool<
 	const TInput extends ToolInputSchema | undefined = undefined,
-	const TOutput extends ToolOutputSchema | undefined = undefined,
+	const TStructuredOutput extends ToolStructuredOutputSchema | undefined = undefined,
 	const THarness extends boolean = false,
-	const TDurable extends boolean = false,
->(options: {
-	name: string;
-	description: string;
-	input?: TInput;
-	output?: TOutput;
-	harness?: THarness;
-	durable?: TDurable;
-	timeoutMs?: number;
-	/**
-	 * MCP tool annotations, when adapting a tool from an MCP connection or
-	 * mirroring one in a wrapper. The runtime ignores the field; application
-	 * code reads the hints (`readOnlyHint`, `destructiveHint`, ...) to gate
-	 * calls.
-	 */
-	annotations?: McpToolAnnotations;
-	run: ToolDefinition<TInput, TOutput, THarness, TDurable>['run'];
-}): ToolDefinition<TInput, TOutput, THarness, TDurable> {
-	assertToolDefinition(options, 'defineTool()');
-	return Object.freeze({
-		name: options.name,
-		description: options.description,
-		input: options.input as TInput,
-		output: options.output as TOutput,
-		harness: options.harness as THarness,
-		durable: options.durable as TDurable,
-		...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
-		...(options.annotations === undefined
-			? {}
-			: { annotations: Object.freeze({ ...options.annotations }) }),
-		run: options.run,
-	});
+	const TReplay extends ToolRegistration['replay'] = undefined,
+	const TSandbox extends boolean = false,
+>(
+	definition: ToolDefinition<TInput, TStructuredOutput, THarness, TReplay, TSandbox>,
+): ToolDefinition<TInput, TStructuredOutput, THarness, TReplay, TSandbox> {
+	assertToolDefinition(definition, 'defineTool()');
+	// `assertToolDefinition` rejected unknown keys, so a frozen copy is the definition.
+	return Object.freeze({ ...definition });
 }
 
 const TOOL_DEFINITION_FIELDS = new Set([
 	'name',
 	'description',
 	'input',
-	'output',
+	'structuredOutput',
 	'harness',
-	'durable',
-	'timeoutMs',
-	'annotations',
+	'sandbox',
+	'replay',
 	'run',
 ]);
 
-const MCP_ANNOTATION_FIELDS = new Set([
-	'title',
-	'readOnlyHint',
-	'destructiveHint',
-	'idempotentHint',
-	'openWorldHint',
-]);
-
-export function assertToolDefinition(
+function assertToolDefinition(
 	value: unknown,
 	label: string,
 ): asserts value is ToolDefinition {
-	if (!value || typeof value !== 'object' || Array.isArray(value)) {
+	if (!isRecord(value)) {
 		throw new Error(`[flue] ${label} requires a tool definition object.`);
 	}
 	// Reject unknown fields like the other authoring surfaces (useModel,
 	// useSandbox) do: a `harnes: true` typo must not silently produce a pure
 	// tool whose run crashes on ctx.harness at model-call time.
-	for (const key of Object.keys(value)) {
-		if (!TOOL_DEFINITION_FIELDS.has(key)) {
-			throw new Error(
-				`[flue] ${label} received unknown field "${key}". Tool definitions accept: ${[...TOOL_DEFINITION_FIELDS].join(', ')}.`,
-			);
-		}
-	}
+	assertKnownKeys(value, TOOL_DEFINITION_FIELDS, label);
 	const tool = value as Partial<ToolDefinition>;
 	assertNonEmptyString(tool.name, `${label} name`);
 	assertNonEmptyString(tool.description, `${label} description`);
+	// Both schemas reach the model as JSON Schema; converting them here fails a
+	// schema the model cannot read at declaration, and caches what the bridge sends.
 	if (tool.input !== undefined) {
-		if (!isValibotSchema(tool.input)) {
-			throw new Error(`[flue] ${label} input must be a Valibot schema.`);
+		if (!isStandardSchema(tool.input)) {
+			throw new Error(
+				`[flue] ${label} input must be a Standard Schema (Valibot, Zod, ArkType, ...).`,
+			);
 		}
-		if (!isTopLevelObjectSchema(tool.input)) {
+		if (!isObjectJsonSchema(schemaToJsonSchema(tool.input, 'input', `${label} input`))) {
 			throw new Error(`[flue] ${label} input must be a top-level object schema.`);
 		}
 	}
-	if (tool.output !== undefined && !isValibotSchema(tool.output)) {
-		throw new Error(`[flue] ${label} output must be a Valibot schema.`);
+	if (tool.structuredOutput !== undefined) {
+		if (!isStandardSchema(tool.structuredOutput)) {
+			throw new Error(
+				`[flue] ${label} structuredOutput must be a Standard Schema (Valibot, Zod, ArkType, ...).`,
+			);
+		}
+		schemaToJsonSchema(tool.structuredOutput, 'output', `${label} structuredOutput`);
 	}
 	if (tool.harness !== undefined && typeof tool.harness !== 'boolean') {
 		throw new Error(`[flue] ${label} harness must be a boolean.`);
 	}
-	if (tool.durable !== undefined && typeof tool.durable !== 'boolean') {
-		throw new Error(`[flue] ${label} durable must be a boolean.`);
+	if (tool.sandbox !== undefined && typeof tool.sandbox !== 'boolean') {
+		throw new Error(`[flue] ${label} sandbox must be a boolean.`);
 	}
-	if (tool.annotations !== undefined) {
-		const annotations = tool.annotations;
-		if (typeof annotations !== 'object' || annotations === null || Array.isArray(annotations)) {
-			throw new Error(`[flue] ${label} annotations must be an object.`);
-		}
-		for (const key of Object.keys(annotations)) {
-			if (!MCP_ANNOTATION_FIELDS.has(key)) {
-				throw new Error(
-					`[flue] ${label} annotations received unknown field "${key}". Accepted fields: ${[...MCP_ANNOTATION_FIELDS].join(', ')}.`,
-				);
-			}
-		}
-		const typed = annotations as Partial<McpToolAnnotations>;
-		if (typed.title !== undefined && typeof typed.title !== 'string') {
-			throw new Error(`[flue] ${label} annotations.title must be a string.`);
-		}
-		for (const hint of [
-			'readOnlyHint',
-			'destructiveHint',
-			'idempotentHint',
-			'openWorldHint',
-		] as const) {
-			if (typed[hint] !== undefined && typeof typed[hint] !== 'boolean') {
-				throw new Error(`[flue] ${label} annotations.${hint} must be a boolean.`);
-			}
-		}
+	if (tool.replay !== undefined && tool.replay !== 'safe' && tool.replay !== 'unsafe') {
+		throw new Error(`[flue] ${label} replay must be 'safe' or 'unsafe'.`);
 	}
 	if (typeof tool.run !== 'function') {
 		throw new Error(`[flue] ${label} run must be a function.`);
 	}
 }
 
-/** Runtime facilities the executing session injects into {@link ToolContext}. */
-export interface ToolRunFacilities {
-	log: FlueLogger;
-	/** The model turn's tool-call id; synthesized when absent (standalone runs). */
-	toolCallId?: string;
-	/** Present only for `harness: true` tools, created per invocation. */
-	harness?: FlueHarness;
-	/** Present only for `durable: true` tools, created per invocation. */
-	step?: ToolStep;
-}
-
-export function parseToolInput<TTool extends ToolDefinition>(
-	tool: TTool,
-	data?: unknown,
-	signal?: AbortSignal,
-	facilities?: ToolRunFacilities,
-): { context: Parameters<TTool['run']>[0]; data: unknown } {
-	const base: Record<string, unknown> = {
-		signal,
-		log: facilities?.log ?? NOOP_LOGGER,
-		toolCallId: facilities?.toolCallId ?? generateToolCallId(),
-		...(facilities?.harness ? { harness: facilities.harness } : {}),
-		// A durable tool always sees `step`. Outside a session (standalone
-		// runs, evals) nothing is durable to begin with, so the step executes
-		// without recording — same semantics, no persistence.
-		...(tool.durable ? { step: facilities?.step ?? createEphemeralToolStep(tool.name) } : {}),
-	};
-	if (!tool.input) return { context: base as Parameters<TTool['run']>[0], data: undefined };
-	const parsed = parseValibot(tool.input, data === undefined ? {} : data);
+/** A call's arguments parsed by the tool's `input` schema; a mismatch is a model-facing error. */
+async function parseToolArgs(
+	tool: ToolDefinition,
+	input: ToolInputSchema,
+	args: unknown,
+): Promise<unknown> {
+	const parsed = await parseSchema(input, args === undefined ? {} : args);
 	if (!parsed.success) {
-		throw new ToolInputValidationError({ tool: tool.name, issues: parsed.issues });
-	}
-	return {
-		context: { ...base, data: parsed.output } as Parameters<TTool['run']>[0],
-		data: parsed.output,
-	};
-}
-
-/** Standalone runs have no conversation stream to log into. */
-const NOOP_LOGGER: FlueLogger = {
-	info: () => {},
-	warn: () => {},
-	error: () => {},
-};
-
-/**
- * Guard one invocation's step names: non-empty, and never reused — a reused
- * name would silently alias two steps onto one memo, which only surfaces as
- * wrong values during recovery. Shared by the session's durable step and the
- * ephemeral one so the contract is identical everywhere.
- */
-export function claimStepName(name: unknown, toolName: string, used: Set<string>): string {
-	if (typeof name !== 'string' || name.trim().length === 0) {
-		throw new Error(`[flue] Tool "${toolName}" step.do() requires a non-empty step name.`);
-	}
-	if (used.has(name)) {
 		throw new Error(
-			`[flue] Tool "${toolName}" ran step.do("${name}") twice in one call. Step names ` +
-				'identify the logical work for replay — derive a distinct name per step ' +
-				'(e.g. "item:" + id).',
+			`Arguments for tool "${tool.name}" do not match the required schema: ${formatIssues(parsed.issues)}. ` +
+				'Call the tool again with corrected arguments.',
 		);
 	}
-	used.add(name);
-	return name;
+	return parsed.output;
 }
 
-/** Clone a step value, enforcing the JSON-serializability contract. */
-export function cloneStepValue(value: unknown, toolName: string, stepName: string): unknown {
-	return cloneJsonSerializable(value, `Tool "${toolName}" step "${stepName}" value`);
-}
+const TOOL_RESULT_FIELDS = new Set(['output', 'structuredOutput', 'isError', 'control']);
 
 /**
- * The `step` a durable tool sees outside an agent session: identical
- * semantics (name discipline, JSON-serializable values), no persistence —
- * a standalone run has no durability for the memo to extend.
+ * The errors {@link resolveToolRun} throws for a bug in the tool's code,
+ * not in the model's call. The model reads them as the call's error result,
+ * and the bridge also reports them, since the tool's author would not.
  */
-function createEphemeralToolStep(toolName: string): ToolStep {
-	const used = new Set<string>();
-	return {
-		async do(name, fn) {
-			const stepName = claimStepName(name, toolName, used);
-			return cloneStepValue(await fn(), toolName, stepName) as Awaited<ReturnType<typeof fn>>;
-		},
-	};
+const authoringErrors = new WeakSet<Error>();
+
+function authoringError(message: string): Error {
+	const error = new Error(message);
+	authoringErrors.add(error);
+	return error;
 }
 
-const TOOL_RUN_ENVELOPE_FIELDS = new Set(['output', 'terminate']);
+/** A tool result as the bridge hands it to Pi, `structuredOutput` parsed and JSON-cloned. */
+export interface ResolvedToolResult {
+	output?: (TextContent | ImageContent)[];
+	structuredOutput?: JsonValue;
+	isError?: true;
+	control?: { terminate: true };
+}
 
 /**
- * Resolve a tool run's raw return value into the canonical
- * `{ output, terminate }` envelope, then validate `output` exactly as before.
- * The single resolution point for every executor of a `ToolDefinition.run`
- * (live custom tools, durable recovery re-execution, standalone runs), so the
- * sugar and the rejections can never drift between them:
+ * Resolve a tool run's return value into Pi's tool result fields:
  *
- * - `undefined`/no return → `{ output: undefined }` (legal only without an
- *   `output` schema, the pre-envelope rule).
- * - bare `string` → `{ output: <string> }` (kept for ergonomics; a declared
- *   non-string schema rejects it with the normal validation error).
- * - plain object → MUST be the envelope; unknown keys and a non-boolean
- *   `terminate` are authoring errors, thrown loudly.
- * - anything else (number, boolean, array, null, class instance) → a
- *   deliberate migration error: wrap it — `return { output: <value> }` —
- *   which is what makes plain-object returns unambiguous.
+ * - nothing returned → `{}`, the empty result.
+ * - a string → `{ output: [{ type: 'text', text }] }`.
+ * - a plain object → a {@link ToolResult}: `output` (text and image
+ *   blocks), `structuredOutput`, `isError`, `control: { terminate: true }`.
+ *   Other keys are authoring errors, thrown loudly; `details` belongs to
+ *   `useDataWriter`.
+ * - anything else → an authoring error.
+ *
+ * With a `structuredOutput` schema, `structuredOutput` is parsed by it
+ * (required unless `isError`); without one, it throws.
  */
-export function resolveToolRun<TTool extends ToolDefinition>(
-	tool: TTool,
-	result: unknown,
-): { output: ToolOutput<TTool>; terminate: boolean } {
-	const envelope = coerceToolRunEnvelope(tool.name, result);
-	return {
-		output: validateToolOutput(tool, envelope.output),
-		terminate: envelope.terminate === true,
-	};
+export async function resolveToolRun(
+	tool: ToolDefinition,
+	returned: unknown,
+): Promise<ResolvedToolResult> {
+	if (returned === undefined) return checkStructuredOutput(tool, {}, undefined);
+	if (typeof returned === 'string') {
+		return checkStructuredOutput(tool, { output: [{ type: 'text', text: returned }] }, undefined);
+	}
+	if (!isPlainObject(returned)) {
+		throw authoringError(
+			`[flue] Tool "${tool.name}" run() returned a bare ${describeToolRunValue(returned)}. ` +
+				'run() returns a string (text for the model) or a tool result ' +
+				'`{ output?, structuredOutput?, isError?, control? }`.',
+		);
+	}
+	for (const key of Object.keys(returned)) {
+		if (key === 'details') {
+			throw authoringError(
+				`[flue] Tool "${tool.name}" run() returned \`details\`. A tool's details are its ` +
+					'useDataWriter() writes: write the data through useDataWriter instead.',
+			);
+		}
+		if (!TOOL_RESULT_FIELDS.has(key)) {
+			throw authoringError(
+				`[flue] Tool "${tool.name}" run() returned a result with unexpected key "${key}". ` +
+					'Tool results accept: output, structuredOutput, isError, control.',
+			);
+		}
+	}
+	const result: ResolvedToolResult = {};
+	if (returned.output !== undefined) result.output = checkOutput(tool.name, returned.output);
+	if (returned.isError !== undefined) {
+		if (typeof returned.isError !== 'boolean') {
+			throw authoringError(`[flue] Tool "${tool.name}" run() returned a non-boolean \`isError\`.`);
+		}
+		if (returned.isError) result.isError = true;
+	}
+	if (returned.control !== undefined) {
+		const control = returned.control;
+		if (
+			!isPlainObject(control) ||
+			Object.keys(control).some((key) => key !== 'terminate') ||
+			(control.terminate !== undefined && control.terminate !== true)
+		) {
+			throw authoringError(
+				`[flue] Tool "${tool.name}" run() returned an invalid \`control\`. ` +
+					'Tool results accept `control: { terminate: true }`.',
+			);
+		}
+		if (control.terminate) result.control = { terminate: true };
+	}
+	return checkStructuredOutput(tool, result, returned.structuredOutput);
 }
 
-function coerceToolRunEnvelope(
-	toolName: string,
-	result: unknown,
-): { output?: unknown; terminate?: boolean } {
-	if (result === undefined) return {};
-	if (typeof result === 'string') return { output: result };
-	if (isPlainObject(result)) {
-		for (const key of Object.keys(result)) {
-			if (!TOOL_RUN_ENVELOPE_FIELDS.has(key)) {
-				throw new Error(
-					`[flue] Tool "${toolName}" run() returned an object with unexpected key "${key}". ` +
-						'run() results are `{ output?, terminate? }` envelopes — to return the object ' +
-						'itself as the tool output, wrap it: `return { output: <value> }`.',
-				);
-			}
-		}
-		if ('terminate' in result && typeof result.terminate !== 'boolean') {
-			throw new Error(
-				`[flue] Tool "${toolName}" run() returned a non-boolean \`terminate\` ` +
-					`(${describeToolRunValue(result.terminate)}). \`terminate\` must be a boolean.`,
+/** Light shape checks on content blocks; Pi stores them as given. */
+function checkOutput(toolName: string, output: unknown): (TextContent | ImageContent)[] {
+	const valid =
+		Array.isArray(output) &&
+		output.every(
+			(block) =>
+				isPlainObject(block) &&
+				((block.type === 'text' && typeof block.text === 'string') ||
+					(block.type === 'image' &&
+						typeof block.data === 'string' &&
+						typeof block.mimeType === 'string')),
+		);
+	if (!valid) {
+		throw authoringError(
+			`[flue] Tool "${toolName}" run() returned an invalid \`output\`. \`output\` is a list of ` +
+				"content blocks: `{ type: 'text', text }` or `{ type: 'image', data, mimeType }`. " +
+				'Return a string for text alone, or `structuredOutput` (with a schema) for a value.',
+		);
+	}
+	const content = output as (TextContent | ImageContent)[];
+	// An error result the model reads, so it can retry with smaller images.
+	if (imageDataLength(content) > MAX_IMAGE_DATA_LENGTH) {
+		throw new Error(
+			`Tool "${toolName}" returned images over the ${MAX_IMAGE_DATA_LENGTH} character limit ` +
+				"on a tool result's base64 image data. Return fewer or smaller images.",
+		);
+	}
+	return content;
+}
+
+async function checkStructuredOutput(
+	tool: ToolDefinition,
+	result: ResolvedToolResult,
+	structuredOutput: unknown,
+): Promise<ResolvedToolResult> {
+	const schema = tool.structuredOutput;
+	if (!schema) {
+		if (structuredOutput !== undefined) {
+			throw authoringError(
+				`[flue] Tool "${tool.name}" run() returned \`structuredOutput\` without a ` +
+					'`structuredOutput` schema. Declare the schema on the tool, or return the value as ' +
+					'text: `return JSON.stringify(value)`.',
 			);
 		}
 		return result;
 	}
-	throw new Error(
-		`[flue] Tool "${toolName}" run() returned a bare ${describeToolRunValue(result)}. ` +
-			'run() results are `{ output?, terminate? }` envelopes — wrap the value: ' +
-			'`return { output: <value> }`. (A bare string remains shorthand for `{ output: <string> }`.)',
-	);
+	// An error result may carry no value.
+	if (result.isError && structuredOutput === undefined) return result;
+	const parsed = await parseSchema(schema, structuredOutput);
+	if (!parsed.success) {
+		throw new Error(
+			`Tool "${tool.name}" structuredOutput does not match the required schema: ${formatIssues(parsed.issues)}.`,
+		);
+	}
+	if (parsed.output === undefined) {
+		throw new Error(`Tool "${tool.name}" structuredOutput parses to undefined through its schema.`);
+	}
+	try {
+		result.structuredOutput = toJson(parsed.output, `Tool "${tool.name}" structuredOutput`);
+	} catch (cause) {
+		throw new Error(`Tool "${tool.name}" structuredOutput is not JSON-serializable.`, { cause });
+	}
+	return result;
 }
 
-/** The envelope contract is a plain-object contract: anything with a foreign
- *  prototype (Date, Map, class instances) is a value to wrap, not an envelope. */
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-	if (typeof value !== 'object' || value === null) return false;
-	const proto: unknown = Object.getPrototypeOf(value);
-	return proto === Object.prototype || proto === null;
-}
-
+/** Name a returned value's type for an error message: `null`, `array`, or its `typeof`. */
 function describeToolRunValue(value: unknown): string {
 	if (value === null) return 'null';
 	if (Array.isArray(value)) return 'array';
 	return typeof value;
 }
 
-function validateToolOutput<TTool extends ToolDefinition>(
-	tool: TTool,
-	result: unknown,
-): ToolOutput<TTool> {
-	let output: unknown = result;
-	if (tool.output) {
-		const parsedOutput = parseValibot(tool.output, result);
-		if (!parsedOutput.success) {
-			throw new ToolOutputValidationError({ tool: tool.name, issues: parsedOutput.issues });
-		}
-		output = parsedOutput.output;
-	}
-	if (output === undefined && !tool.output) return undefined as ToolOutput<TTool>;
-	if (output === undefined) throw new ToolOutputSerializationError({ tool: tool.name });
-	try {
-		return cloneJsonSerializable(output, `Tool "${tool.name}" output`) as ToolOutput<TTool>;
-	} catch (cause) {
-		throw new ToolOutputSerializationError({ tool: tool.name, cause });
-	}
+/**
+ * Mount a model-callable tool for the current render: a `defineTool()` value
+ * or an inline definition, validated here. Throws outside an agent render.
+ */
+export function useTool<
+	const TInput extends ToolInputSchema | undefined = undefined,
+	const TStructuredOutput extends ToolStructuredOutputSchema | undefined = undefined,
+	const THarness extends boolean = false,
+	const TReplay extends ToolRegistration['replay'] = undefined,
+	const TSandbox extends boolean = false,
+>(tool: ToolDefinition<TInput, TStructuredOutput, THarness, TReplay, TSandbox>): void;
+// A definition whose schema generics are already erased to the defaults
+// (adapter-produced tools, `ToolDefinition`-typed collections): its `run`
+// return unions both envelope branches, which no single inferred
+// instantiation of the literal overload above accepts.
+export function useTool(tool: ToolDefinition): void;
+export function useTool(tool: object): void {
+	const frame = requireRenderFrame('useTool');
+	assertToolDefinition(tool, 'useTool()');
+	frame.tools.push(tool);
 }
 
-export async function validateAndRunTool<TTool extends ToolDefinition>(
-	tool: TTool,
-	data?: unknown,
-	signal?: AbortSignal,
-): Promise<ToolOutput<TTool>> {
-	if (tool.harness) {
-		throw new Error(
-			`[flue] Tool "${tool.name}" declares \`harness: true\` and can only run inside an agent session — a standalone run has no harness.`,
-		);
-	}
-	// The merged signal carries the per-tool deadline (when declared) so the
-	// tool's `context.signal` aborts on expiry; the race settles the deadline
-	// with a distinguishable ToolTimeoutError like the harness path does.
-	const { mergedSignal } = composeTimeoutSignal(tool.timeoutMs, signal);
-	const parsed = parseToolInput(tool, data, mergedSignal);
-	// `terminate` is a turn-loop concern; a standalone run has no turn to end,
-	// so only the resolved output survives here.
-	return resolveToolRun(
-		tool,
-		await raceToolWithDeadline(
-			() => tool.run(parsed.context),
-			mergedSignal,
-			tool.timeoutMs,
-			tool.name,
-		),
-	).output;
+/**
+ * Flue `ToolDefinition`s as Pi tools. Each call is its own Pi tool task; the
+ * definition (and the closures it captured) comes from the newest render
+ * when the task's phase starts, so a tool runs against the agent as it is now.
+ */
+
+const EMPTY_PARAMETERS = { type: 'object', properties: {}, additionalProperties: false };
+
+/** What a bridged tool's call reads of the instance: its log and root conversation, and what its `harness` prompts with. */
+export type ToolHost = PromptHost & Pick<RenderHost, 'log' | 'root'>;
+
+/** Bridge one tool; the writes its `run` makes go to the call. */
+export function bridgeTool(tool: ToolDefinition, host: ToolHost): ToolRegistration {
+	return {
+		name: tool.name,
+		label: tool.name,
+		description: tool.description,
+		parameters: (tool.input
+			? schemaToJsonSchema(tool.input, 'input', `Tool "${tool.name}" input`)
+			: EMPTY_PARAMETERS) as never,
+		// Pi re-checks a result's `structuredOutput` against this: the values the schema produces.
+		...(tool.structuredOutput
+			? {
+					structuredOutputSchema: schemaToJsonSchema(
+						tool.structuredOutput,
+						'output',
+						`Tool "${tool.name}" structuredOutput`,
+					),
+				}
+			: {}),
+		...(tool.replay !== undefined ? { replay: tool.replay } : {}),
+		async execute(args: unknown, api: ToolExecutionApi, context: Context) {
+			// State writes commit when `run` settles and before each memo store. Data writes
+			// are the call's details: Pi copies each value when reported, and the result
+			// carries the last one even when its throttled commit has not run yet.
+			const call = new LiveCall(
+				async (change) => {
+					try {
+						await api.commit(change, context);
+					} catch (error) {
+						// Pi refuses an aborted call's own commits. Abort is one way a call ends, so the
+						// writes its `run` made commit on the root once it settles. A closing Harness
+						// refuses that commit too: the call reruns or settles interrupted.
+						if (call.open || !context.abortSignal?.aborted) throw error;
+						await host.root.commit(change, withoutAbortSignal(context));
+					}
+				},
+				api.conversationId === host.root.id
+					? (details) => {
+							// Pi reports a failed progress commit itself; the next report or the result writes the value.
+							api.details(details, context).catch(() => {});
+						}
+					: undefined,
+			);
+			// The `run` context: the parsed input (`data`) plus the bridge's facilities.
+			const runContext: Record<string, unknown> = {
+				context,
+				log: host.log,
+				toolCallId: api.callId,
+				taskId: api.taskId,
+				...(tool.harness
+					? { harness: createFlueHarness({ host, context, api, sandbox: tool.sandbox === true }) }
+					: {}),
+				...(tool.replay === 'safe' ? { memo: settlingMemo(api, () => call.settle()) } : {}),
+			};
+			if (tool.input) runContext.data = await parseToolArgs(tool, tool.input, args);
+			if (tool.sandbox) {
+				// Pi builds the conversation's environment for every tool call. A getter,
+				// so a tool that never reads `sandbox` runs in a sandbox-less agent.
+				const sandbox = sandboxAccessor(api.env);
+				Object.defineProperty(runContext, 'sandbox', { get: sandbox, enumerable: true });
+			}
+			let resolved: ResolvedToolResult;
+			try {
+				resolved = await resolveToolRun(
+					tool,
+					await call.run(() => tool.run(runContext as Parameters<typeof tool.run>[0])),
+				);
+			} catch (error) {
+				// The state written before the failure stays; the failure is what the result reports.
+				await call.close().catch(() => {});
+				// Pi reports a tool's invalid structured output the same way.
+				if (error instanceof Error && authoringErrors.has(error)) {
+					report({
+						kind: 'extension_error',
+						task: {
+							id: api.taskId,
+							kind: ToolTask.definition.name,
+							conversationId: api.conversationId,
+						},
+						error,
+					});
+				}
+				throw error;
+			}
+			await call.close();
+			// Without `output`, the model reads the structured output as JSON text.
+			if (resolved.output === undefined && resolved.structuredOutput !== undefined) {
+				resolved.output = [{ type: 'text', text: JSON.stringify(resolved.structuredOutput) }];
+			}
+			return resolved;
+		},
+	} as ToolRegistration;
 }
 
-function assertNonEmptyString(value: unknown, label: string): asserts value is string {
-	if (typeof value !== 'string' || value.trim().length === 0) {
-		throw new Error(`[flue] ${label} must be a non-empty string.`);
-	}
+/**
+ * Pi's memo for a replay-safe call. A store first commits the call's pending
+ * state writes (`settle`), so a memo never lands ahead of writes made before
+ * it; a rerun that skips the memoized work keeps them. Reads do not flush.
+ */
+function settlingMemo(
+	api: ToolExecutionApi,
+	settle: () => Promise<void>,
+): ToolExecutionApi['memo'] {
+	return (async (name: string, ...rest: [Context] | [JsonValue, Context]) => {
+		if (rest.length === 1) return api.memo(name, rest[0]);
+		await settle();
+		return api.memo(name, rest[0], rest[1]);
+	}) as ToolExecutionApi['memo'];
 }

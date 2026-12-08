@@ -6,7 +6,7 @@ lastReviewedAt: 2026-09-14
 
 Build and deploy Flue agents on Cloudflare Workers. This guide walks you through the different kinds of agents you can build — from simple prompt-and-response endpoints to full coding agents backed by persistent storage and remote sandboxes.
 
-By the end, you will have a Flue agent running on Cloudflare Workers, and you will know how to add subagents, R2-backed context, Cloudflare sandboxes, and Durable Object-backed sessions.
+By the end, you will have a Flue agent running on Cloudflare Workers, and you will know how to add subagents, R2-backed context, Cloudflare sandboxes, and Durable Object storage.
 
 On Cloudflare, Flue is two Vite plugins side by side: `flue()` from `@flue/vite` plus the official `@cloudflare/vite-plugin`. `flue()` scans your `'use agent'` modules, generates the Worker entry (one Durable Object class per agent), and merges its contributions into your Wrangler config; the Cloudflare plugin owns workerd dev and the deployable Worker output.
 
@@ -23,7 +23,7 @@ npm install @flue/runtime hono
 npm install -D @flue/vite @cloudflare/vite-plugin vite wrangler
 ```
 
-Flue builds on `agents`, Cloudflare's Agents SDK — it uses the SDK's Durable Object base class and native lifecycle capabilities while retaining ownership of application routing. `@flue/vite` ships the SDK as its own dependency, so each Flue release runs against the SDK minor it was tested with and your project doesn't declare it. To run a different SDK version, add your own `agents` dependency — a copy installed in your project always wins; the generated worker checks at runtime that the SDK provides the durability API Flue relies on (such as `runFiber`) and fails with an explicit error if it does not. If you also need a remote sandbox, additionally install `@cloudflare/sandbox` (see [Connecting a remote sandbox](#connecting-a-remote-sandbox) below).
+Flue builds on `agents`, Cloudflare's Agents SDK: each generated Durable Object is the SDK's `Agent` class hosting one agent instance on the SDK's `PiHarness`, while Flue keeps ownership of application routing. `@flue/vite` ships the SDK as its own dependency, so each Flue release runs against the SDK version it was tested with and your project doesn't declare it. To run a different SDK version, add your own `agents` dependency; a copy installed in your project always wins.
 
 ```ts title="vite.config.ts"
 import { cloudflare } from '@cloudflare/vite-plugin';
@@ -66,7 +66,7 @@ export function Translator() {
 }
 ```
 
-Agents that need a filesystem can attach an in-memory [virtual sandbox](/docs/guide/sandboxes/#the-virtual-sandbox) powered by [just-bash](https://github.com/vercel-labs/just-bash) — no container needed.
+Agents that need a filesystem attach one with `useSandbox(...)`. The lightest option is an in-memory sandbox powered by [just-bash](https://github.com/vercel-labs/just-bash), which needs no container; see [Sandboxes](/docs/guide/sandboxes/).
 
 ### 3. Create app.ts — the route map
 
@@ -85,7 +85,7 @@ app.get('/api/ping', (c) => c.text('pong'));
 export default app;
 ```
 
-The mount path is yours to choose; the exported function's name (the agent's durable identity) is what keys conversations and the Durable Object class. See [Routing](/docs/guide/routing/).
+The mount path is yours to choose; the exported function's name (the agent's durable identity) is what keys its agent instances and the Durable Object class. See [Routing](/docs/guide/routing/).
 
 ### 4. Configure Durable Object migrations
 
@@ -141,22 +141,23 @@ For CI or a managed deployment pipeline, `wrangler deploy --secrets-file <path>`
 npx vite dev
 ```
 
-Then talk to the agent — a conversation lives at the mount path plus any id you choose:
+Then talk to the agent. An agent instance lives at the mount path plus any id you choose, and each instance is one Durable Object:
 
 ```bash
 curl -X POST 'http://localhost:5173/agents/translator/demo-1' \
   -H "Content-Type: application/json" \
-  -d '{"kind": "user", "body": "Translate to French: Hello world"}'
-# → 202 { "streamUrl": "...", "offset": "...", "submissionId": "..." }
+  -d '{"message": "Translate to French: Hello world"}'
+# → 202 { "submissionId": 1 }
 
-curl 'http://localhost:5173/agents/translator/demo-1'   # read the conversation
+# wait up to 30 seconds for the settled reply
+curl 'http://localhost:5173/agents/translator/demo-1/submissions/<submissionId>?wait=30'
 ```
 
-Application code should use the [Flue Agent SDK](/docs/sdk/overview/) — `createFlueClient({ url }).send(...)` plus `wait()`/`observe()` handles admission and streaming.
+Application code should use the [Flue Agent SDK](/docs/sdk/overview/). `createFlueClient({ url }).dispatch(...)` admits the message, `read()` resolves with the settled reply, and `watch()` follows the conversation.
 
 Adding or removing an agent file regenerates the Worker entry and wrangler config automatically; body edits inside an agent are ordinary hot updates.
 
-Route middleware (plain Hono middleware applied at the agent's mount path in `app.ts`, before the `createAgentRouter(...)` mount) sees the original inbound HTTP request before Flue forwards accepted work into its Durable Object. Durable agent processing is a later boundary: after admission, Flue uses a deterministic internal request and does not persist or reconstruct the caller's original headers, cookies, query parameters, URL, or body. Authenticate before admission and carry any non-secret correlation you need later in application-owned input or storage.
+Route middleware (plain Hono middleware applied at the agent's mount path in `app.ts`, before the `createAgentRouter(...)` mount) sees the original inbound HTTP request before Flue forwards it to the agent's Durable Object. Agent processing happens after admission and does not persist or reconstruct the caller's original headers, cookies, query parameters, URL, or body. Authenticate before admission and carry any non-secret correlation you need later in application-owned input or storage.
 
 `flue run` does not emulate Cloudflare: it is Node-local, and agent modules that import `cloudflare:*` fail under it with a pointer at `vite dev`.
 
@@ -169,7 +170,7 @@ npx wrangler deploy
 
 `vite build` writes the Workers-compatible artifact plus its finalized Wrangler config into `dist/`, and the Cloudflare Vite plugin records a deploy redirect so `wrangler deploy` (and `wrangler dev`) read that built output — deploy from the project root with no `--config` flag. Run `wrangler deploy --dry-run` first to validate.
 
-Flue never rewrites your authored `wrangler.jsonc`. It reads it, layers its contributions (the generated `main`, one Durable Object binding per scanned agent) into a generated, gitignored Vite input config (`.flue-vite.wrangler.jsonc`), and hands that to the Cloudflare plugin. Migration history passes through from your file unchanged. Durable-object bindings whose names collide with Flue's generated `FLUE_*_AGENT` names are a build error.
+Flue never rewrites your authored `wrangler.jsonc`. The Cloudflare plugin reads it, and `flueWorkerConfig()` layers Flue's contributions into the resolved config: the generated `main`, the `nodejs_compat` flag, and one Durable Object binding per scanned agent. Migration history passes through from your file unchanged. A Durable Object binding that reuses one of Flue's generated `FLUE_*_AGENT` names for a different class is a build error.
 
 ### Serving assets from the same Worker
 
@@ -188,51 +189,9 @@ Workers static assets are served before your Worker script unless `assets.run_wo
 
 Adjust the prefixes to match your `app.ts` route map.
 
-### Extending generated Cloudflare Durable Objects
-
-Flue normally owns each generated agent Durable Object class. When an agent needs native Cloudflare Agents SDK capabilities such as `onStart()`, `schedule()`, `scheduleEvery()`, or `queue()`, export a `cloudflare` extension descriptor from its module:
-
-```ts title="src/agents/heartbeat.ts"
-'use agent';
-import { useModel } from '@flue/runtime';
-import { extend } from '@flue/runtime/cloudflare';
-
-export function Heartbeat() {
-  useModel('anthropic/claude-sonnet-4-6');
-}
-
-export const cloudflare = extend({
-  base: (Base) =>
-    class extends Base {
-      async onStart() {
-        await this.scheduleEvery(60, 'heartbeat');
-      }
-
-      async heartbeat() {
-        this.setState({ ...this.state, lastHeartbeatAt: Date.now() });
-      }
-    },
-});
-```
-
-This is an advanced Cloudflare-only extension point. Flue applies `base` first, then defines its own Durable Object subclass with the generated binding and class identity. For the `Heartbeat` agent, authored Worker code can access the namespace as `env.FLUE_HEARTBEAT_AGENT`, and Wrangler binds that name to `FlueHeartbeatAgent`. Use `base` for native SDK lifecycle hooks and additional named methods. Do not override `fetch()`, `onRequest()`, `onFiberRecovered()`, or `alarm()`: Flue and the Agents SDK use those methods for routing, interruption recovery, and alarm multiplexing.
-
-Use `wrap` when an integration needs to wrap the final Flue-generated Durable Object class:
-
-```ts
-import * as Sentry from '@sentry/cloudflare';
-
-export const cloudflare = extend({
-  wrap: (Final) =>
-    Sentry.instrumentDurableObjectWithSentry((env: Env) => ({ dsn: env.SENTRY_DSN }), Final),
-});
-```
-
-Both `base` and `wrap` are optional. This module-local export is distinct from the optional source-root `cloudflare.ts` deployment module below. Native SDK callbacks run as Durable Object activity: they do not receive a Flue harness or session automatically.
-
 ### Extending the Worker
 
-Add an optional `src/cloudflare.ts` module (path configurable via the `cloudflare` field in `flue.config.ts`) when your deployment needs native Cloudflare capabilities outside Flue's generated classes. Named exports become top-level Worker exports, which lets the same Worker define application-owned Durable Objects:
+Add an optional `src/cloudflare.ts` module (path configurable via the `cloudflare` field in `flue.config.ts`) when your deployment needs native Cloudflare capabilities outside Flue's generated agent classes. Named exports become top-level Worker exports, which lets the same Worker define application-owned Durable Objects:
 
 ```ts title="src/cloudflare.ts"
 import { DurableObject } from 'cloudflare:workers';
@@ -294,211 +253,129 @@ export function Assistant() {
 
 ## Using the sandbox
 
-By default, the virtual sandbox starts empty — no files, no skills, no context. This is fine for stateless prompt-and-response agents like the translator above. But many agents need files to work with.
-
-Because the agent has shell access, it can set up its own workspace on the fly, and a harness-connected tool (`useTool({ harness: true })`) can seed context before prompting:
+An agent without `useSandbox(...)` has no filesystem or shell tools, which is fine for stateless prompt-and-response agents like the translator above. Agents that need files can attach an in-memory [just-bash](https://github.com/vercel-labs/just-bash) sandbox, which runs inside the Worker with no container. A tool declared with `sandbox: true` receives the sandbox and can seed it with context:
 
 ```typescript title="src/agents/support.ts"
 'use agent';
-import { useModel, useTool } from '@flue/runtime';
-import * as v from 'valibot';
+import { bash, useModel, useSandbox, useTool } from '@flue/runtime';
+import { Bash } from 'just-bash';
+
+const articles = bash(() => new Bash());
 
 export function Support() {
   useModel('anthropic/claude-sonnet-4-6');
+  useSandbox(articles);
   useTool({
-    name: 'answer',
-    description: 'Answer one support request using the workspace articles.',
-    input: v.object({ message: v.string() }),
-    harness: true,
-    async run({ harness, data }) {
-      await harness.sandbox.writeFile(
+    name: 'load_articles',
+    description: 'Load the help-center articles into /workspace/articles.',
+    sandbox: true,
+    async run({ sandbox, context }) {
+      const created = await sandbox.createDir('/workspace/articles', { recursive: true }, context);
+      if (!created.ok) throw created.error;
+      const written = await sandbox.writeFile(
         '/workspace/articles/reset-password.md',
         '# Reset your password\n\nUse the account settings page to request a password reset email.',
+        context,
       );
-
-      const { text } = await harness.prompt(
-        `Search the workspace for articles relevant to this request, then write a helpful response.\n\nCustomer: ${data.message}`,
-      );
-      return text;
+      if (!written.ok) throw written.error;
+      return 'The articles are in /workspace/articles.';
     },
   });
-  return 'For each support request, call the `answer` tool with the customer message.';
+  return 'Before answering a support request, call `load_articles`, search the articles, and answer from them.';
 }
 ```
 
-The agent can use its built-in tools — grep, glob, read — to search and read these files. This is still running on a virtual sandbox (no container), so it's fast and cheap. If an application needs durable external storage or a full Linux environment, choose and own a sandbox adapter appropriate to that requirement.
+The agent searches and reads these files with its built-in `read` and `bash` tools. A just-bash sandbox is fast and cheap. Its filesystem lives in memory, so seed it again whenever the agent needs the files. If an application needs durable external storage or a full Linux environment, choose and own a sandbox adapter appropriate to that requirement.
 
-## Connecting a remote sandbox
+## Adding a Cloudflare Sandbox
 
-The examples above all run on virtual sandboxes — no container needed. But for agents that need a full Linux environment — git, Node.js, a browser, system packages — you want a remote sandbox.
+For agents that need a full Linux environment with git, Node.js, Python, or system packages, run a [Cloudflare Sandbox](/docs/ecosystem/sandboxes/cloudflare/): a container on the agent's own Durable Object, one per agent instance.
 
-Cloudflare has native container support via [`@cloudflare/sandbox`](https://developers.cloudflare.com/containers/). Each session gets its own isolated container with a persistent filesystem, shell, and full Linux userspace.
+If you'd rather connect to an external provider, such as Daytona, see [Connect a Daytona Sandbox](/docs/ecosystem/sandboxes/daytona/).
 
-If you'd rather connect to an external provider — e.g. Daytona — instead of running the sandbox on Cloudflare, see [Connect a Daytona Sandbox](/docs/ecosystem/sandboxes/daytona/).
+Containers are a [Workers Paid](https://developers.cloudflare.com/containers/platform/pricing/) feature, and `vite dev` needs the Docker daemon running to build and start the image.
 
-### Setup
-
-Containers are a [Workers Paid](https://developers.cloudflare.com/sandbox/platform/pricing/) feature, and local development with `vite dev` needs the Docker daemon running to build and start the container image.
-
-You own the container config. That means four things:
-
-1. Install `@cloudflare/sandbox`: `npm install @cloudflare/sandbox`.
-2. Export the Sandbox class from `src/cloudflare.ts`.
-3. Declare the Durable Object binding, migration, and container image in your `wrangler.jsonc` at the project root.
-4. Commit a `Dockerfile` at the path your `containers[].image` points to.
-
-Append the Sandbox migration to the same top-level history you use for generated Flue classes; do not replace migrations that have already been deployed.
-
-### Example
-
-```ts title="src/cloudflare.ts"
-export { Sandbox } from '@cloudflare/sandbox';
-```
-
-`wrangler.jsonc` (at the project root, alongside `package.json`):
+Add a `containers` entry for the agent's generated class to `wrangler.jsonc`. The class already has its binding and migration:
 
 ```jsonc
 {
-  "$schema": "./node_modules/wrangler/config-schema.json",
-  "name": "my-agent",
-  "compatibility_date": "2026-06-01",
-  "compatibility_flags": ["nodejs_compat"],
-  "durable_objects": {
-    "bindings": [{ "class_name": "Sandbox", "name": "Sandbox" }],
-  },
-  "migrations": [
-    { "tag": "v1", "new_sqlite_classes": ["FlueAssistantAgent"] },
-    { "tag": "v2", "new_sqlite_classes": ["Sandbox"] },
+  "containers": [
+    {
+      "class_name": "FlueAssistantAgent",
+      "scheduling_policy": "durable_object",
+      "images": { "sandbox": { "dockerfile": "./Dockerfile" } },
+    },
   ],
-  "containers": [{ "class_name": "Sandbox", "image": "./Dockerfile" }],
 }
 ```
 
-`Dockerfile` (at the project root):
+Commit a `Dockerfile` at the project root. Its main process must keep running, and the image needs bash and GNU coreutils:
 
 ```dockerfile
-FROM docker.io/cloudflare/sandbox:0.9.2
+FROM node:24-trixie-slim
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl git python3 \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN mkdir -p /workspace
+CMD ["sleep", "infinity"]
 ```
 
-The base image is published by Cloudflare and bundles the control-plane HTTP server that `@cloudflare/sandbox` needs to communicate with the container, along with `node`, `git`, `curl`, and a working directory at `/workspace`. Pin the tag to match the `@cloudflare/sandbox` version in your `package.json` — they're versioned together. Add your own `RUN` lines to install extra tools as needed.
+Attach the container in the agent. The named image is read with `getDurableObjectContainer()` inside the `useSandbox()` function:
 
 ```typescript title="src/agents/assistant.ts"
 'use agent';
-import { env } from 'cloudflare:workers';
-import { type AgentProps, useModel, useSandbox } from '@flue/runtime';
-import { cloudflareSandbox } from '@flue/runtime/cloudflare';
-import { getSandbox } from '@cloudflare/sandbox';
+import { useModel, useSandbox } from '@flue/runtime';
+import { cloudflareSandbox, getDurableObjectContainer } from '@flue/runtime/cloudflare';
 
-interface Env {
-  Sandbox: DurableObjectNamespace;
-}
-
-export function Assistant({ id }: AgentProps) {
+export function Assistant() {
   useModel('anthropic/claude-opus-4-7');
-  const { Sandbox } = env as unknown as Env;
-  useSandbox(cloudflareSandbox(getSandbox(Sandbox, id)));
+  useSandbox(
+    () =>
+      cloudflareSandbox({
+        image: getDurableObjectContainer().images.sandbox,
+        enableInternet: true,
+        inactivityTimeoutMs: 10 * 60 * 1000,
+        cwd: '/workspace',
+      }),
+    [],
+  );
   return 'You have a full Linux sandbox. Use it to complete whatever the user asks.';
 }
 ```
 
-### Multiple sandboxes
+Each agent that needs a sandbox gets its own `containers` entry, so different agents can run different images. To keep credentials out of the container, keep `enableInternet: false` and route requests through an outbound handler in your Worker; see Cloudflare's [Credentials and network access](https://developers.cloudflare.com/sandbox/network/).
 
-Different agents can use different container images. Export a separate alias for each Sandbox class, then declare each binding and container entry:
+### When to use a Cloudflare Sandbox
 
-```ts title="src/cloudflare.ts"
-export { Sandbox as PyBoxSandbox } from '@cloudflare/sandbox';
-export { Sandbox as NodeSandbox } from '@cloudflare/sandbox';
-```
+A **just-bash sandbox** starts in milliseconds, works from files the agent or its tools write, provides the file tools and a basic shell, and suits high-traffic, high-scale agents. A **Cloudflare Sandbox** takes seconds to start in exchange for a full Linux environment (git, Node.js, Python, browsers), whose files last as long as its container keeps running.
 
-```jsonc
-{
-  "durable_objects": {
-    "bindings": [
-      { "class_name": "PyBoxSandbox", "name": "PyBox" },
-      { "class_name": "NodeSandbox", "name": "NodeBox" },
-    ],
-  },
-  "migrations": [
-    { "tag": "v1", "new_sqlite_classes": ["FlueAssistantAgent"] },
-    { "tag": "v2", "new_sqlite_classes": ["PyBoxSandbox", "NodeSandbox"] },
-  ],
-  "containers": [
-    { "class_name": "PyBoxSandbox", "image": "./docker/python.Dockerfile" },
-    { "class_name": "NodeSandbox", "image": "./docker/node.Dockerfile" },
-  ],
-}
-```
-
-Each agent grabs the sandbox it needs: `cloudflareSandbox(getSandbox(env.PyBox, id))` or `cloudflareSandbox(getSandbox(env.NodeBox, id))`.
-
-### Secure egress with outbound Workers
-
-When your agent runs in a container, it may need to call external APIs — GitHub, npm registries, internal services. The traditional approach is to inject API tokens as environment variables, but that means the agent (and the LLM) has direct access to those secrets.
-
-Cloudflare Sandboxes solve this with [outbound Workers](https://blog.cloudflare.com/sandbox-auth/) — a programmable egress proxy that intercepts outgoing HTTP/HTTPS requests from the container. Secrets are injected at the proxy layer, so the container never sees them. This is configured on the Cloudflare Sandbox class, outside of your Flue agent code:
-
-```typescript
-import { Sandbox } from '@cloudflare/sandbox';
-
-export class MySandbox extends Sandbox {
-  static outboundByHost = {
-    'api.github.com': (request, env, ctx) => {
-      const headers = new Headers(request.headers);
-      headers.set('Authorization', `Bearer ${env.GITHUB_TOKEN}`);
-      return fetch(request, { headers });
-    },
-  };
-}
-```
-
-This is a zero-trust model — no token is ever granted to the untrusted sandbox. The proxy runs on the same machine as the container, so latency is minimal. You can also use outbound Workers to log requests, block specific domains, or enforce dynamic policies that change over the lifetime of a session.
-
-For full details, see the [outbound Workers documentation](https://developers.cloudflare.com/containers/platform-details/outbound-traffic/).
-
-### When to use a remote sandbox
-
-A **virtual sandbox** starts in milliseconds, works from R2 or inline files, provides grep, glob, read, and a basic shell, and suits high-traffic, high-scale agents. A **remote sandbox** takes seconds to start (cached images are faster) in exchange for a full Linux environment — git, Node.js, Python, browsers — and a real persistent filesystem, which coding agents and complex dev environments need.
-
-Most agents don't need a remote sandbox. Start with a virtual sandbox and only move to a remote sandbox when you need the full environment.
+Most agents don't need a container. Start with a just-bash sandbox, or none, and only add a Cloudflare Sandbox when you need the full environment.
 
 ## Conversation persistence
 
-Generated Cloudflare applications store one append-only canonical conversation stream per agent instance in Durable Object SQLite, with attachment bytes in a separate immutable store. Sessions select conversations from that stream; there is no second session transcript or persisted conversation snapshot. `db.ts` is a Node-only convention — on Cloudflare, Durable Object SQLite is the persistence layer.
+Each agent instance is one Durable Object, and everything Flue stores for it (conversations, submissions, and agent state) lives in that object's SQLite database. `db.ts` is a Node-only convention; on Cloudflare, Durable Object SQLite is the storage, and a `db.ts` in the source root is a build error.
 
-Filesystem durability remains a separate decision. The default lightweight sandbox uses an in-memory filesystem and must not be treated as durable merely because conversation state is stored in a Durable Object. Use a durable workspace or container-backed integration when files or installed artifacts must survive later activity.
+Filesystem durability remains a separate decision. A just-bash sandbox keeps its filesystem in memory and must not be treated as durable because conversation state is stored in a Durable Object. A Cloudflare Sandbox keeps its files while its container runs; files that must outlive the container belong in storage such as R2.
 
-Clients read materialized history or projected updates with a `GET` on the conversation URL; see the [Streaming Protocol](/docs/reference/streaming-protocol/).
+Clients read the conversation snapshot with a `GET` on the instance URL, or follow its events as Server-Sent Events; see the [HTTP Protocol](/docs/reference/http-protocol/).
 
 ## Interruption and recovery semantics
 
-A deployment or code update can reset a Durable Object while an operation is running. Flue handles interrupted Cloudflare operations conservatively:
+A deployment or code update can reset a Durable Object while an agent is running. Accepted messages are stored in the object's SQLite before they run, and the Agents SDK's `PiHarness` schedules a wake-up that restarts an evicted object to finish its work, so the interrupted run continues without a new request. Direct HTTP messages and dispatched input to one agent instance share one queue. Losing an HTTP response does not cancel accepted work; read its reply later with the receipt's `submissionId`.
 
-| Operation                   | After interruption                                                                                                                                                                                                                                                            |
-| --------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Direct attached HTTP prompt | The accepted prompt remains queued independently of its transport. Flue requeues only when canonical input is provably absent, recognizes provably completed canonical output, and otherwise records a visible terminal interruption without blindly replaying provider work. |
-| Dispatched agent input      | Durable delivery and internal deduplication are keyed by `submissionId` and persisted submission state. Direct and dispatched inputs to one agent instance share one accepted order. Reconciliation uses the same conservative replay rules.                                  |
+A tool call that was running when the object reset reruns only when the tool is declared `replay: 'safe'`. Any other interrupted tool call ends with an interrupted error result that the model sees, and the run continues from there. External effects remain application-owned: a rerun replay-safe tool or an explicit caller retry can repeat them, so correlate effects with `submissionId` or an application-level idempotency key.
 
-Cloudflare direct prompts and dispatched inputs enter one SQLite-backed submission queue owned by the target agent Durable Object. The attached transport observes accepted backend work but does not own it: losing an HTTP response does not cancel the accepted submission. Conversation records are durably stored and the conversation stream can be replayed from any offset via the Durable Streams protocol.
+Submitted messages are durable application data and are retained with the conversation. Treat them as sensitive: do not submit secrets unless your application retention and access policy permits storing them.
 
-Before provider processing starts, Flue persists canonical submitted input and records an operational input-application boundary. After interruption, Flue retries only when it can prove provider work did not cross that boundary. If replay safety is uncertain, it appends a framework interruption advisory to canonical session history and terminalizes the operational submission instead of risking duplicate model work or external effects. Later prompts to the same agent instance can see that factual advisory.
-
-External effects remain application-owned. An interruption can leave the outcome of already-started model or tool activity uncertain, and an explicit caller retry can repeat effects. For dispatched agent work, correlate effects with `submissionId` or an application-level idempotency key.
-
-Submission payloads are durable application data while queued and running. Settled submission data is retained indefinitely. Dispatch receipt rows persist indefinitely as well, providing duplicate-delivery protection for repeated forwarding of one `submissionId`; there is no public submission lookup API. Treat persisted inputs as sensitive: do not submit secrets unless your application retention and access policy permits storing them.
-
-Flue does not automatically propagate a trace carrier with dispatched input or preserve the original attached direct request after durable admission. For trace interpretation and application-owned HTTP extraction, see [OpenTelemetry](/docs/ecosystem/tooling/opentelemetry/#propagation-and-recovery).
-
-For jobs that require durable step-level continuation, implement those steps with [Cloudflare Workflows](https://developers.cloudflare.com/workflows/).
-
-### Persisted-format boundary
-
-Flue stamps every Durable Object database with its persisted format version in a one-row `flue_meta` table the first time it opens it, and refuses to open a database stamped by an unknown or newer format version (for example, after rolling back a deploy). There is no in-place format migration: state stamped by a different format version must be cleared, or its class retired. KV-backed Durable Object classes remain outside this boundary because Cloudflare cannot convert them to SQLite in place — generated Flue agent classes must be introduced with `new_sqlite_classes`.
+For jobs that require durable step-level continuation outside an agent, implement those steps with [Cloudflare Workflows](https://developers.cloudflare.com/workflows/).
 
 ## Sandbox context
 
-`AGENTS.md` and skills are optional workspace-context files that the agent reads from its sandbox at `init()` time. They live at conventional paths inside whatever sandbox the agent is using — Flue looks for `<cwd>/AGENTS.md` and `<cwd>/.agents/skills/<name>/SKILL.md`. Whatever's there gets loaded; whatever isn't, doesn't. Most agents don't need either to do useful work.
+`AGENTS.md` and skills are optional workspace-context files that the agent reads from its sandbox. They live at conventional paths inside whatever sandbox the agent is using: Flue looks for `<cwd>/AGENTS.md` (or `CLAUDE.md`) and `<cwd>/.agents/skills/<name>/SKILL.md`. Whatever's there gets loaded; whatever isn't, doesn't. Most agents don't need either to do useful work.
 
-If you want to use them, put them in your sandbox. How you do that depends on which sandbox you're using: write them in via `harness.sandbox` for the virtual sandbox, or `COPY` them in for a container.
+If you want to use them, put them in your sandbox. How you do that depends on which sandbox you're using: write them in through a `sandbox: true` tool for a just-bash sandbox, or `COPY` them in for a container.
 
 **Skills** are reusable agent tasks defined as markdown files in `.agents/skills/`:
 
@@ -514,15 +391,9 @@ Given the name provided in the arguments, generate a warm, personalized
 greeting. Keep it to one or two sentences.
 ```
 
-**`AGENTS.md`** at the root of the sandbox is the agent's system prompt — it provides global context about the project.
+**`AGENTS.md`** in the sandbox's working directory joins the agent's system prompt and provides global context about the project.
 
-Direct a skill from an Action or tool body with `harness.prompt(...)` — it shares the agent's own conversation context, so naming the skill is enough for the model to activate it:
-
-```typescript
-const { data } = await harness.prompt('Apply the greet skill for the name "World".', {
-  result: v.object({ greeting: v.string() }),
-});
-```
+The model loads a skill with its `activate_skill` tool when a request matches the skill's description, and the agent's instructions can name a skill to direct it.
 
 ## Building and deploying
 
@@ -538,41 +409,36 @@ npx wrangler secret put ANTHROPIC_API_KEY
 npx wrangler deploy
 ```
 
-Every mounted agent's conversations are addressable at your chosen mount path:
+Every mounted agent's instances are addressable at your chosen mount path:
 
 ```bash
 curl -X POST 'https://my-agent.<your-subdomain>.workers.dev/agents/translator/customer-123' \
   -H "Content-Type: application/json" \
-  -d '{"kind": "user", "body": "Translate to French: Hello world"}'
+  -d '{"message": "Translate to French: Hello world"}'
 ```
 
-Read the conversation with `GET .../agents/translator/customer-123` (history), or follow live updates with `?view=updates&offset=...&live=sse` (see the [Streaming Protocol](/docs/reference/streaming-protocol/)).
+Read the conversation snapshot with `GET .../agents/translator/customer-123`, or send `Accept: text/event-stream` to follow its events live (see the [HTTP Protocol](/docs/reference/http-protocol/)).
 
 ### Choosing a sandbox strategy
 
 Here's the progression of sandbox types available on Cloudflare, from simplest to most powerful:
 
-1. **Empty virtual sandbox** — an agent function with just `useModel(...)`. Fast, cheap, stateless. Good for prompt-and-response agents.
-2. **Virtual sandbox with shell setup** — Use `harness.sandbox` to write files and configure the workspace. Still fast and cheap, good for agents that need small amounts of static context.
-3. **Container sandbox** — Full Linux environment via `@cloudflare/sandbox`. For coding agents, complex dev environments, and anything that needs real system tools.
+1. **No sandbox**: an agent function without `useSandbox(...)`. The agent has no file or shell tools. Good for prompt-and-response agents.
+2. **just-bash sandbox**: `useSandbox(() => bash(() => new Bash()), [])`, with an in-memory filesystem and shell. Use a `sandbox: true` tool's `sandbox` to write files and configure the workspace. Fast and cheap, good for agents that need small amounts of static context.
+3. **Cloudflare Sandbox**: a full Linux container on the agent's own Durable Object, via `cloudflareSandbox()`. For coding agents, complex dev environments, and anything that needs real system tools.
 
 Start simple. Move up when you need to.
 
-## Observability
+## Logs
 
-Enable Cloudflare's observability products for the deployed Worker in `wrangler.jsonc`:
+Enable [Workers Logs](https://developers.cloudflare.com/workers/observability/logs/workers-logs/) for the deployed Worker in `wrangler.jsonc`:
 
 ```jsonc title="wrangler.jsonc"
 {
   "observability": {
     "enabled": true,
-    "traces": { "enabled": true },
   },
 }
 ```
 
-With logs enabled, tool and hook logs from agent work appear in the [Workers Observability](https://developers.cloudflare.com/workers/observability/) dashboard, attributed to the work that wrote them. With traces enabled (open beta), each agent response produces one trace — the Durable Object invocation that ran the response end to end, with Workers AI calls and other subrequests as spans inside it.
-
-With traces enabled, each trace also carries agent-level spans — `invoke_agent`, `chat` per model turn, `execute_tool` per tool call — with conversation content included; [`createCloudflareTracing()`](/docs/guide/cloudflare-target/#createcloudflaretracing) covers customizing content capture, and [`tracing: false`](/docs/reference/configuration/#tracing) opts out. See Cloudflare's [Workers Logs](https://developers.cloudflare.com/workers/observability/logs/workers-logs/) and [Traces](https://developers.cloudflare.com/workers/observability/traces/) documentation for sampling, retention, and pricing.
-
-For the runtime-level view — token usage, tool payloads, settlements, and exporters like Sentry and OpenTelemetry — see [Observability](/docs/guide/observability/#cloudflare). For how agent execution maps onto platform invocations, see the [Cloudflare target guide](/docs/guide/cloudflare-target/#durable-agent-execution).
+Console output from `app.ts`, agent tools, and the agent Durable Objects then appears in the [Workers Observability](https://developers.cloudflare.com/workers/observability/) dashboard. See Cloudflare's documentation for sampling, retention, and pricing.

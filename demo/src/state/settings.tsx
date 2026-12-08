@@ -17,14 +17,9 @@ function normalizeConnection(stored: unknown): Connection {
 	if (stored && typeof stored === 'object') {
 		const value = stored as Partial<Connection>;
 		if (typeof value.agentUrl === 'string' && value.agentUrl.trim()) {
-			// Conversation observation supports SSE (default) and long-poll. Older
-			// stored values (`true` / `false`) fall back to the default transport.
-			const live =
-				value.live === 'long-poll' || value.live === 'sse' ? value.live : DEFAULT_CONNECTION.live;
 			return {
 				agentUrl: value.agentUrl,
 				token: typeof value.token === 'string' ? value.token : undefined,
-				live,
 			};
 		}
 	}

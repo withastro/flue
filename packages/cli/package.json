@@ -1,6 +1,6 @@
 {
 	"name": "@flue/cli",
-	"version": "2.3.1",
+	"version": "3.0.0-beta.1",
 	"type": "module",
 	"license": "Apache-2.0",
 	"homepage": "https://flueframework.com/",
@@ -29,21 +29,20 @@
 	},
 	"dependencies": {
 		"@flue/runtime": "workspace:*",
+		"@flue/sdk": "workspace:*",
 		"@flue/vite": "workspace:*",
-		"@vercel/detect-agent": "^1.2.3",
-		"cac": "^7.0.0",
+		"@vercel/detect-agent": "^1.2.7",
+		"cac": "^7.1.0",
 		"minisearch": "^7.2.0",
 		"picocolors": "^1.1.1",
 		"prompts": "^2.4.2",
-		"ulidx": "^2.4.1",
-		"vite": "^8.1.2"
+		"vite": "^8.3.4"
 	},
 	"devDependencies": {
-		"@flue/sdk": "workspace:*",
 		"@types/prompts": "^2.4.9",
-		"tsdown": "^0.22.7",
-		"tsx": "^4.19.2",
+		"tsdown": "^0.23.1",
+		"tsx": "^4.23.15",
 		"typescript": "^7.0.2",
-		"vitest": "^4.1.6"
+		"vitest": "^5.0.5"
 	}
 }

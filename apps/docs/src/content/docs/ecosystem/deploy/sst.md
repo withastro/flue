@@ -73,7 +73,7 @@ Linking the secret grants the service permission to read it; the `environment` e
 
 ## Persistence
 
-On a single Fargate task, Flue's canonical conversations, attachments, and accepted submissions live in memory, so they are lost when the task restarts or redeploys. Back them with Postgres when state must survive replacement or be available to replacement tasks. Shared storage does not enable active-active agent execution: route each agent instance to one live task.
+On a single Fargate task, Flue's agent instances live in memory by default, so they are lost when the task restarts or redeploys. Back them with Postgres when state must survive replacement or be available to replacement tasks. Shared storage does not enable active-active agent execution: route each agent instance to one live task.
 
 The `sst.aws.Postgres` component provisions an RDS Postgres instance in the VPC and exposes its connection parts as outputs (`host`, `port`, `username`, `password`, `database`). Construct a `DATABASE_URL` from those with `$interpolate` and pass it through `environment`:
 
@@ -93,24 +93,13 @@ new sst.aws.Service('Flue', {
 });
 ```
 
-Install `@flue/postgres` and add a `db.ts` that wraps your configured `pg` pool and reads `DATABASE_URL` — see [Postgres](/docs/ecosystem/databases/postgres/) for the full bring-your-own-driver runner:
+Flue has no built-in Postgres storage, so build one for your project with the database blueprint and have it read `DATABASE_URL`:
 
-```typescript title="src/db.ts (abridged)"
-import { postgres } from '@flue/postgres';
-import { Pool } from 'pg';
-
-const pool = new Pool({ connectionString: process.env.DATABASE_URL });
-
-export default postgres({
-  query: async (text, params) => (await pool.query(text, params)).rows,
-  transaction: async (fn) => {
-    /* one checked-out client per transaction; see the Postgres guide */
-  },
-  close: () => pool.end(),
-});
+```bash
+flue add database https://node-postgres.com
 ```
 
-Flue discovers `db.ts` at build time and wires it into the generated server. The adapter handles schema creation, canonical conversation streams, immutable attachments, and durable submission state. Because the Postgres instance and the service share the VPC, the service reaches the database over the private network. See [Database](/docs/guide/database/) for the adapter contract and other backends.
+Flue discovers `db.ts` at build time and wires it into the generated server. Because the Postgres instance and the service share the VPC, the service reaches the database over the private network. See [Database](/docs/guide/database/) for `db.ts` and the storage contract.
 
 ## Health and streaming
 
@@ -127,7 +116,7 @@ loadBalancer: {
 
 `sst.aws.Service` also accepts a container-level `health` command (run by ECS, e.g. `{ command: ['CMD-SHELL', 'curl -f http://localhost:8080/health || exit 1'] }`) if you prefer an ECS health check.
 
-Agent conversations hold long-lived `GET` reads open on the conversation URL (long-poll or SSE). Load balancer idle timeouts can cut these off; for slow work, retain the admission's `streamUrl` and `offset`, raise the idle timeout, and resume the conversation stream rather than holding one blocking request. See the [Streaming Protocol](/docs/reference/streaming-protocol/).
+Clients observe a conversation with a long-lived `GET` on the instance URL that streams Server-Sent Events. Load balancer idle timeouts can cut these off; for slow work, raise the idle timeout and keep the receipt's `submissionId` to wait on the submission URL, which holds each request for up to 30 seconds, rather than holding one blocking request. A reconnecting stream starts again from the current conversation view. See the [HTTP Protocol](/docs/reference/http-protocol/).
 
 ## Going further
 

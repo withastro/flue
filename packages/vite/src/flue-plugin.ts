@@ -56,8 +56,11 @@ import {
 	isAgentModulePath,
 	scanAgents,
 } from './agent-scan.ts';
-import { cloudflareAgentsResolverPlugin } from './cloudflare-agents-resolver.ts';
-import { generateCloudflareEntry } from './cloudflare-entry.ts';
+import {
+	cloudflareAgentsResolverPlugin,
+	projectReachesAgents,
+} from './cloudflare-agents-resolver.ts';
+import { cloudflareEntryOptimizeDeps, generateCloudflareEntry } from './cloudflare-entry.ts';
 import {
 	cloudflareOrderingError,
 	type FlueWorkerConfigSource,
@@ -66,8 +69,10 @@ import {
 } from './cloudflare-worker-config.ts';
 import {
 	type DependencyResolverState,
+	flueCloudflareRuntimeDependencyResolverPlugin,
 	flueDependencyResolverPlugin,
 	getUserExternals,
+	isRuntimeInstalled,
 } from './dependency-resolver.ts';
 import { applyDevEnv } from './dev-env.ts';
 import { stackless } from './diagnostics.ts';
@@ -153,18 +158,18 @@ const AUTHORED_WRANGLER_BASENAMES = ['wrangler.jsonc', 'wrangler.json', 'wrangle
 
 /**
  * Dev-server CORS defaults: allow credentialed requests from localhost-family
- * origins only (Vite's own default origin set), and expose the durable-stream
- * coordination headers so separate-origin local SPAs can resume stream
- * offsets. Reflecting arbitrary origins with credentials would let any
+ * origins only (Vite's own default origin set), so separate-origin local
+ * SPAs can reach the agent API. Reflecting arbitrary origins with credentials would let any
  * website drive and read the local agent API through ambient credentials
  * (SameSite=None cookies, cached Basic auth). Non-localhost clients need an
  * explicit `server.cors` override. Deployed servers keep CORS as an
- * application concern.
+ * application concern. `flue-protocol` is exposed so a cross-origin
+ * `@flue/sdk` client can check the server's protocol version.
  */
 const DEV_CORS = {
 	origin: defaultAllowedOrigins,
 	credentials: true,
-	exposedHeaders: ['Stream-Next-Offset', 'Stream-Up-To-Date', 'Location'],
+	exposedHeaders: ['flue-protocol'],
 	maxAge: 86400,
 };
 
@@ -356,11 +361,12 @@ export function flue(config: FlueConfig = {}): Plugin[] {
 				// entry is a virtual module resolved against the user's project
 				// root, so its bare imports resolve from the user's node_modules
 				// natively (the Agents SDK additionally falls back to this
-				// package's pinned copy — see cloudflare-agents-resolver.ts),
+				// package's pinned copy — see cloudflare-agents-resolver.ts;
+				// the pi-ai provider factories resolve through the runtime's
+				// install — see flueCloudflareRuntimeDependencyResolverPlugin),
 				// and externalization would break the workerd module graph. Dev
 				// CORS matches the Node target: workerd requests flow
-				// through Vite's middleware stack, and separate-origin local
-				// clients need the durable-stream coordination headers exposed.
+				// through Vite's middleware stack.
 				return {
 					resolve: { dedupe: RUNTIME_DEDUPE },
 					...(isBuild ? {} : { server: { cors: userConfig.server?.cors ?? DEV_CORS } }),
@@ -429,6 +435,30 @@ export function flue(config: FlueConfig = {}): Plugin[] {
 				resolve: { dedupe: RUNTIME_DEDUPE },
 				server: { cors: userConfig.server?.cors ?? DEV_CORS },
 			} satisfies UserConfig;
+		},
+
+		configEnvironment(_name, environmentConfig, env) {
+			// The sibling plugin seeds each Worker environment's scan entries
+			// with its `main`; the one pointing at the generated entry needs the
+			// real files behind it (see cloudflareEntryOptimizeDeps). Its
+			// `config` hook has already contributed the environments, so this
+			// runs against them.
+			if (!state.cloudflarePrepared || env.command === 'build') return;
+			const entries = environmentConfig.optimizeDeps?.entries;
+			if (!(Array.isArray(entries) ? entries : [entries]).includes(VIRTUAL_WORKER_ENTRY)) return;
+			const app = state.project.app;
+			if (!app) return;
+			return {
+				optimizeDeps: cloudflareEntryOptimizeDeps({
+					root: state.root,
+					appEntry: app,
+					cloudflareEntry: state.project.cloudflare,
+					agents: state.agents,
+					providers: state.project.providers,
+					runtimeInstalled: isRuntimeInstalled(state.root),
+					projectReachesAgents: projectReachesAgents(state.root),
+				}),
+			};
 		},
 
 		configResolved(resolved) {
@@ -553,7 +583,6 @@ export function flue(config: FlueConfig = {}): Plugin[] {
 					cloudflareEntry: state.project.cloudflare,
 					agents: state.agents,
 					providers: state.project.providers,
-					tracing: state.project.tracing,
 				});
 			}
 			return undefined;
@@ -625,10 +654,20 @@ export function flue(config: FlueConfig = {}): Plugin[] {
 			const originalClose = server.close.bind(server);
 			server.close = async () => {
 				closedServers.add(server);
+				process.off('SIGINT', closeOnSigint);
 				await controller.close();
 				await state.watchQueue.settled();
 				await originalClose();
 			};
+			// Vite closes the server on SIGTERM but leaves SIGINT to Node's
+			// default, which exits without closing it. Sandbox commands run in
+			// their own process group, so a SIGINT to this process never reaches
+			// them: close the server, and with it every open instance and its
+			// running commands, before exiting. A second SIGINT exits at once.
+			const closeOnSigint = (): void => {
+				void server.close().finally(() => process.exit(130));
+			};
+			if (!server.config.server.middlewareMode) process.once('SIGINT', closeOnSigint);
 
 			const rescan = (): Promise<void> =>
 				state.watchQueue.schedule(async () => {
@@ -717,6 +756,7 @@ export function flue(config: FlueConfig = {}): Plugin[] {
 		markdownImportPlugin(),
 		importTrace.plugin,
 		flueDependencyResolverPlugin(resolverState),
+		flueCloudflareRuntimeDependencyResolverPlugin(state, [RESOLVED_PROVIDERS]),
 		cloudflareAgentsResolverPlugin(state),
 	];
 }
@@ -941,7 +981,7 @@ function generateScannedAgentsModule(agents: readonly AgentScanResult[]): string
 	const entries = agents
 		.map(
 			(agent) =>
-				`\t{ identity: ${JSON.stringify(agent.identity)}, agent: ${varByPath.get(normalizePath(agent.filePath))}[${JSON.stringify(agent.exportName)}] },`,
+				`\t{ agentName: ${JSON.stringify(agent.agentName)}, agent: ${varByPath.get(normalizePath(agent.filePath))}[${JSON.stringify(agent.exportName)}] },`,
 		)
 		.join('\n');
 	return `// Generated by @flue/vite — the scanned 'use agent' agent set.\n${imports}\nexport const scannedAgents = [\n${entries}\n];\n`;
@@ -956,7 +996,7 @@ function agentSetChanged(
 		(agent, index) =>
 			agent.filePath !== next[index]?.filePath ||
 			agent.exportName !== next[index]?.exportName ||
-			agent.identity !== next[index]?.identity,
+			agent.agentName !== next[index]?.agentName,
 	);
 }
 

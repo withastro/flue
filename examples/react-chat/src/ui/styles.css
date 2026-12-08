@@ -97,6 +97,9 @@ section {
 	border-radius: 0.75rem;
 	background: #f5f7f5;
 }
+.load-earlier {
+	justify-self: center;
+}
 .message {
 	width: fit-content;
 	max-width: 80%;

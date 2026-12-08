@@ -1,7 +1,7 @@
 ---
 {
   "kind": "sandbox",
-  "version": 1,
+  "version": 2,
   "website": "https://modal.com"
 }
 ---
@@ -26,7 +26,7 @@ A few things worth knowing about Modal that shape this adapter:
   code so it conforms to Flue's `SandboxDriver.exec` shape.
 - Modal's filesystem API (`sandbox.filesystem`) exposes whole-file reads
   and writes, which map directly onto Flue's `readFile`/`writeFile`. The
-  adapter implements `mkdir`, `rm`, `stat`, `readdir`, and `exists` by
+  adapter implements `mkdir`, `rm`, `stat`, and `readdir` by
   shelling out (the same pattern the boxd adapter uses), which keeps
   Flue's `FileStat` semantics exact.
   This means the user's image needs `bash` and basic GNU coreutils
@@ -58,7 +58,7 @@ Write this file verbatim. Do not "improve" it — it conforms to the published
 `SandboxDriver` contract.
 
 ```ts
-// flue-blueprint: sandbox/modal@1
+// flue-blueprint: sandbox/modal@2
 /**
  * Modal adapter for Flue.
  *
@@ -75,10 +75,9 @@ Write this file verbatim. Do not "improve" it — it conforms to the published
  *
  * export function Assistant() {
  *   useModel('anthropic/claude-sonnet-4-6');
- *   useSandbox({
- *     // Lazy, per the SandboxFactory contract: constructing this object is
- *     // cheap; the expensive Modal sandbox creation happens once, inside
- *     // createSandbox(), at initialization — never on a re-render.
+ *   useSandbox(() => ({
+ *     // With `[]` deps, the factory is created once per agent instance, so
+ *     // the Modal sandbox is created on first use, not on every render.
  *     async createSandbox(options) {
  *       const client = new ModalClient();
  *       const app = await client.apps.fromName('my-app', { createIfMissing: true });
@@ -86,13 +85,13 @@ Write this file verbatim. Do not "improve" it — it conforms to the published
  *       const sandbox = await client.sandboxes.create(app, image);
  *       return modal(sandbox).createSandbox(options);
  *     },
- *   });
+ *   }), []);
  *   return 'You are a helpful assistant with a full sandbox.';
  * }
  * ```
  */
 import { sandboxFromDriver, SandboxDiedError } from '@flue/runtime';
-import type { SandboxDriver, SandboxFactory, Sandbox, FileStat } from '@flue/runtime';
+import type { SandboxDriver, SandboxFactory, ExecutionEnv } from '@flue/runtime';
 import type { Sandbox as ModalSandbox } from 'modal';
 
 export interface ModalAdapterOptions {
@@ -104,13 +103,6 @@ export interface ModalAdapterOptions {
 	 * Defaults to "/".
 	 */
 	cwd?: string;
-}
-
-/**
- * Quote a string for safe inclusion in a `bash -lc` command.
- */
-function shellQuote(value: string): string {
-	return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
 /** How often the death detector polls sandbox liveness while a call is pending. */
@@ -138,9 +130,10 @@ const PROBE_SILENCE_MS = 10_000;
  * command on a healthy sandbox is never interrupted.
  *
  * Liveness only: this never races the caller's abort signal. Caller-facing
- * cancellation is owned one layer up, by `sandboxFromDriver`'s `exec`
- * abort race — it rejects promptly on abort and consumes this promise's
- * eventual settlement once the caller has already been released.
+ * cancellation is owned one layer up, by the execution environment
+ * `sandboxFromDriver` builds on this driver — it rejects promptly on abort
+ * and consumes this promise's eventual settlement once the caller has
+ * already been released.
  */
 function raceSandboxDeath<T>(
 	sandbox: ModalSandbox,
@@ -199,10 +192,10 @@ function raceSandboxDeath<T>(
  * Implements SandboxDriver by wrapping the Modal JS SDK's Sandbox class.
  *
  * Modal's surface is intentionally thin: `sandbox.exec()` for processes
- * and `sandbox.filesystem` for whole-file reads and writes. `mkdir`, `rm`,
- * `readdir`, `stat`, and `exists` are implemented via `bash -lc`
- * shell-outs (the same pattern the boxd adapter uses), which keeps Flue's
- * `FileStat` semantics exact.
+ * and `sandbox.filesystem` for whole-file reads and writes. The driver
+ * omits `stat`, `readdir`, `mkdir`, and `rm`, so the Flue environment runs
+ * them through `exec`, which needs GNU coreutils in the image (Debian,
+ * Ubuntu, and `python:*-slim` images have them).
  *
  * Every Modal call is awaited through the death detector (see
  * `raceSandboxDeath` above) so a call that is in flight when the sandbox
@@ -215,11 +208,7 @@ class ModalSandboxDriver implements SandboxDriver {
 		return raceSandboxDeath(this.sandbox, operation, call);
 	}
 
-	async readFile(path: string): Promise<string> {
-		return this.guarded('readFile', this.sandbox.filesystem.readText(path));
-	}
-
-	async readFileBuffer(path: string): Promise<Uint8Array> {
+	async readFile(path: string): Promise<Uint8Array> {
 		return this.guarded('readFile', this.sandbox.filesystem.readBytes(path));
 	}
 
@@ -231,89 +220,6 @@ class ModalSandboxDriver implements SandboxDriver {
 				? this.sandbox.filesystem.writeText(content, path)
 				: this.sandbox.filesystem.writeBytes(content, path),
 		);
-	}
-
-	async stat(path: string): Promise<FileStat> {
-		// Try GNU stat first (works on Debian/Ubuntu/python:3.13-slim).
-		// Fall back to BusyBox stat (Alpine). The format string differs:
-		//   GNU:     %F gives "regular file" / "directory" / "symbolic link"
-		//   BusyBox: %F gives the same words but is positional only with `-c`.
-		// Both implementations accept `stat -c '%F|%s|%Y' <path>`.
-		const result = await this.runShell(
-			'stat',
-			`stat -c '%F|%s|%Y' ${shellQuote(path)} 2>/dev/null`,
-		);
-		if (result.exitCode !== 0 || !result.stdout.trim()) {
-			throw new Error(
-				`[flue:modal] stat failed for ${path}: ` +
-					(result.stderr || result.stdout || `exit ${result.exitCode}`),
-			);
-		}
-		const fields = result.stdout.trim().split('|');
-		const [type, sizeStr, mtimeStr] = fields;
-		const size = Number(sizeStr);
-		const mtimeSecs = Number(mtimeStr);
-		const mtime = new Date(mtimeSecs * 1000);
-		if (
-			fields.length !== 3 ||
-			!sizeStr ||
-			!mtimeStr ||
-			!Number.isSafeInteger(size) ||
-			size < 0 ||
-			!Number.isSafeInteger(mtimeSecs) ||
-			!Number.isFinite(mtime.getTime())
-		) {
-			throw new Error(`[flue:modal] malformed stat output for ${path}`);
-		}
-		return {
-			isFile: type === 'regular file' || type === 'regular empty file',
-			isDirectory: type === 'directory',
-			isSymbolicLink: type === 'symbolic link',
-			size,
-			mtime,
-		};
-	}
-
-	async readdir(path: string): Promise<string[]> {
-		// `ls -A1` excludes . and .. but lists dotfiles, one per line.
-		const result = await this.runShell('readdir', `ls -A1 ${shellQuote(path)}`);
-		if (result.exitCode !== 0) {
-			throw new Error(
-				`[flue:modal] readdir failed for ${path}: ` +
-					(result.stderr || result.stdout || `exit ${result.exitCode}`),
-			);
-		}
-		return result.stdout.split('\n').filter((line) => line.length > 0);
-	}
-
-	async exists(path: string): Promise<boolean> {
-		const result = await this.runShell('exists', `test -e ${shellQuote(path)}`);
-		return result.exitCode === 0;
-	}
-
-	async mkdir(path: string, options?: { recursive?: boolean }): Promise<void> {
-		const cmd = options?.recursive
-			? `mkdir -p ${shellQuote(path)}`
-			: `mkdir ${shellQuote(path)}`;
-		const result = await this.runShell('mkdir', cmd);
-		if (result.exitCode !== 0) {
-			throw new Error(
-				`[flue:modal] mkdir failed for ${path}: ` +
-					(result.stderr || result.stdout || `exit ${result.exitCode}`),
-			);
-		}
-	}
-
-	async rm(path: string, options?: { recursive?: boolean; force?: boolean }): Promise<void> {
-		const flags = `${options?.recursive ? 'r' : ''}${options?.force ? 'f' : ''}`;
-		const flagArg = flags ? ` -${flags}` : '';
-		const result = await this.runShell('rm', `rm${flagArg} ${shellQuote(path)}`);
-		if (result.exitCode !== 0) {
-			throw new Error(
-				`[flue:modal] rm failed for ${path}: ` +
-					(result.stderr || result.stdout || `exit ${result.exitCode}`),
-			);
-		}
 	}
 
 	async exec(
@@ -343,9 +249,9 @@ class ModalSandboxDriver implements SandboxDriver {
 		// accept them. `pipe` for stdout/stderr is required to read them
 		// back; the default `ignore` discards output. Modal's exec options
 		// have no AbortSignal, so `options?.signal` is deliberately not
-		// forwarded here — sandboxFromDriver (which this adapter builds
-		// on) owns caller-facing abort and rejects promptly while the
-		// sandbox keeps running the command.
+		// forwarded here — the execution environment built on this driver
+		// owns caller-facing abort and rejects promptly while the sandbox
+		// keeps running the command.
 		const proc = await this.guarded(
 			operation,
 			this.sandbox.exec(['bash', '-lc', command], {
@@ -376,10 +282,12 @@ class ModalSandboxDriver implements SandboxDriver {
  */
 export function modal(sandbox: ModalSandbox, options?: ModalAdapterOptions): SandboxFactory {
 	return {
-		async createSandbox(): Promise<Sandbox> {
+		async createSandbox(request): Promise<ExecutionEnv> {
 			const sandboxCwd = options?.cwd ?? '/';
 			const driver = new ModalSandboxDriver(sandbox);
-			return sandboxFromDriver(driver, sandboxCwd);
+			// `sandboxFromDriver` builds the Pi execution environment over the
+			// driver, at `sandboxCwd`.
+			return sandboxFromDriver(driver, sandboxCwd).createSandbox(request);
 		},
 	};
 }
@@ -441,10 +349,9 @@ import { modal } from '../sandboxes/modal'; // adjust path to match the user's l
 
 export function Assistant() {
 	useModel('anthropic/claude-sonnet-4-6');
-	useSandbox({
-		// Lazy, per the SandboxFactory contract: constructing this object is
-		// cheap; the expensive Modal sandbox creation happens once, inside
-		// createSandbox(), at initialization — never on a re-render.
+	useSandbox(() => ({
+		// With `[]` deps, the factory is created once per agent instance, so
+		// the Modal sandbox is created on first use, not on every render.
 		async createSandbox(options) {
 			// ModalClient reads MODAL_TOKEN_ID / MODAL_TOKEN_SECRET (or
 			// ~/.modal.toml) automatically.
@@ -454,7 +361,7 @@ export function Assistant() {
 			const sandbox = await client.sandboxes.create(app, image);
 			return modal(sandbox).createSandbox(options);
 		},
-	});
+	}), []);
 	return 'You are a helpful assistant with a full sandbox.';
 }
 ```
@@ -484,6 +391,92 @@ When updating an existing integration, inspect and compare it against this compl
 
 ## Upgrade Guide
 
-### Version 1 — 2026-06-14
+### Version 1 — 2026-10-16
 
 Initial version.
+
+### Version 2 — 2026-11-18
+
+Flue's sandbox contract changed. `SandboxFactory.createSandbox()` returns Pi's `ExecutionEnv` directly, and `SandboxEnvironments` is gone. `SandboxDriver` has seven methods: `readFile` returns the file's bytes, in place of the string `readFile` and `readFileBuffer`, and `exists` is gone. The environment answers existence checks from `stat`, so `stat` rejects a missing path with an error Flue reads as not found (`code: 'ENOENT'`, or, with no `code`, a message containing `No such file or directory`); any other `stat` failure propagates. Upgrade `@flue/runtime` to the version with this contract.
+
+```diff
+--- a/src/sandboxes/modal.ts
++++ b/src/sandboxes/modal.ts
+@@ -1,4 +1,4 @@
+-// flue-blueprint: sandbox/modal@1
++// flue-blueprint: sandbox/modal@2
+ /**
+  * Modal adapter for Flue.
+  *
+@@ -31,7 +31,7 @@
+  * ```
+  */
+ import { sandboxFromDriver, SandboxDiedError } from '@flue/runtime';
+-import type { SandboxDriver, SandboxFactory, SandboxEnvironments, FileStat } from '@flue/runtime';
++import type { SandboxDriver, SandboxFactory, ExecutionEnv, FileStat } from '@flue/runtime';
+ import type { Sandbox as ModalSandbox } from 'modal';
+ 
+ export interface ModalAdapterOptions {
+@@ -140,7 +140,7 @@
+  *
+  * Modal's surface is intentionally thin: `sandbox.exec()` for processes
+  * and `sandbox.filesystem` for whole-file reads and writes. `mkdir`, `rm`,
+- * `readdir`, `stat`, and `exists` are implemented via `bash -lc`
++ * `readdir`, and `stat` are implemented via `bash -lc`
+  * shell-outs (the same pattern the boxd adapter uses), which keeps Flue's
+  * `FileStat` semantics exact.
+  *
+@@ -155,11 +155,7 @@
+ 		return raceSandboxDeath(this.sandbox, operation, call);
+ 	}
+ 
+-	async readFile(path: string): Promise<string> {
+-		return this.guarded('readFile', this.sandbox.filesystem.readText(path));
+-	}
+-
+-	async readFileBuffer(path: string): Promise<Uint8Array> {
++	async readFile(path: string): Promise<Uint8Array> {
+ 		return this.guarded('readFile', this.sandbox.filesystem.readBytes(path));
+ 	}
+ 
+@@ -181,8 +177,10 @@
+ 		// Both implementations accept `stat -c '%F|%s|%Y' <path>`.
+ 		const result = await this.runShell(
+ 			'stat',
+-			`stat -c '%F|%s|%Y' ${shellQuote(path)} 2>/dev/null`,
+-		);
++			`stat -c '%F|%s|%Y' ${shellQuote(path)}`,
++		);
++		// stat's stderr (`No such file or directory`) is how the environment
++		// tells a missing path, which answers its existence checks.
+ 		if (result.exitCode !== 0 || !result.stdout.trim()) {
+ 			throw new Error(
+ 				`[flue:modal] stat failed for ${path}: ` +
+@@ -224,11 +222,6 @@
+ 			);
+ 		}
+ 		return result.stdout.split('\n').filter((line) => line.length > 0);
+-	}
+-
+-	async exists(path: string): Promise<boolean> {
+-		const result = await this.runShell('exists', `test -e ${shellQuote(path)}`);
+-		return result.exitCode === 0;
+ 	}
+ 
+ 	async mkdir(path: string, options?: { recursive?: boolean }): Promise<void> {
+@@ -316,11 +309,11 @@
+  */
+ export function modal(sandbox: ModalSandbox, options?: ModalAdapterOptions): SandboxFactory {
+ 	return {
+-		async createSandbox(request): Promise<SandboxEnvironments> {
++		async createSandbox(request): Promise<ExecutionEnv> {
+ 			const sandboxCwd = options?.cwd ?? '/';
+ 			const driver = new ModalSandboxDriver(sandbox);
+-			// `sandboxFromDriver` builds the Pi execution environments over the
+-			// driver, one per working directory, based at `sandboxCwd`.
++			// `sandboxFromDriver` builds the Pi execution environment over the
++			// driver, at `sandboxCwd`.
+ 			return sandboxFromDriver(driver, sandboxCwd).createSandbox(request);
+ 		},
+ 	};
+```

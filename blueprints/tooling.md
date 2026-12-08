@@ -7,9 +7,9 @@
 ## Goal
 
 You are an AI coding agent adding a developer tool to a Flue project. Tooling is
-a catchall for integrations such as observability, evaluation, debugging,
-security, and operational services that do not belong to the channel, database,
-or sandbox contracts.
+a catchall for integrations such as evaluation, debugging, security, and
+operational services that do not belong to the channel, database, or sandbox
+contracts.
 
 The user invoked `flue add tooling <url>` or `flue update tooling <url>` with
 this research starting point:
@@ -37,7 +37,7 @@ Before editing:
    deployment configuration, and secret conventions.
 5. Determine which runtime boundaries the tool must cover. Node runs in one
    process; Cloudflare uses an outer Worker and a separate Durable Object
-   isolate for each agent.
+   isolate for each agent instance.
 
 ## Research the integration
 
@@ -66,22 +66,19 @@ integration surfaces include:
 
 - a source-root `app.ts` — the route map that mounts each HTTP-reachable agent
   via `app.route(...)` — for application initialization and HTTP middleware;
-- `observe(...)` from `@flue/runtime` for isolate-local structured activity;
-- module-local `cloudflare = extend({ base, wrap })` exports from
-  `@flue/runtime/cloudflare` when a Cloudflare integration must extend or wrap
-  generated agent Durable Object classes.
+- Flue Hooks inside the agent body for per-instance activity:
+  `useAgentStart`/`useAgentFinish`, `useResponseStart`/`useResponseFinish`,
+  and `useTool` from `@flue/runtime`;
+- `useExtension(...)` from `@flue/runtime` to mount a Pi Durable extension
+  (tools, system prompt sections, hooks, and tool wrappers) when the tool
+  ships one or when the integration needs to wrap tool execution;
+- `@flue/sdk`, the HTTP client for one agent instance, when the tool evaluates
+  or drives the application from outside its process.
 
-Register `observe(...)` once at module scope. Its callbacks receive every event,
-run synchronously on the event path, are not awaited, and must remain cheap and
-non-throwing. Branch on `event.type` and return immediately for activity the
-integration does not consume. Events correlate through fields such as
-`instanceId`, `dispatchId`, `submissionId`, `harness`, `session`,
-`parentSession`, `operationId`, and `taskId`.
-
-Treat telemetry as an export boundary. Collect only what the integration needs,
-sanitize sensitive fields, and keep prompts, model output, tool arguments,
-credentials, and provider capabilities out unless the user explicitly chooses
-to export them.
+Treat exported data as an export boundary. Collect only what the integration
+needs, sanitize sensitive fields, and keep prompts, model output, tool
+arguments, credentials, and provider capabilities out unless the user
+explicitly chooses to export them.
 
 ## Verify
 
@@ -89,8 +86,8 @@ to export them.
 2. Build it with `vite build` for its configured Flue target.
 3. Run the integration in the target's real runtime, not only a Node-based unit
    test or bundler.
-4. Trigger one successful operation and one controlled failure; confirm expected
-   telemetry and correlation fields without duplicate reports.
+4. Trigger one successful operation and one controlled failure; confirm the
+   tool observes both without duplicate reports.
 5. Confirm the application still works when credentials are absent if the
    integration is intended to be optional.
 6. Inspect emitted data for secrets and sensitive model content.
@@ -99,6 +96,6 @@ to export them.
 
 ## Upgrade Guide
 
-### Version 1 — 2026-06-15
+### Version 1 — 2026-10-16
 
 Initial version.

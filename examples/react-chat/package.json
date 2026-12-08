@@ -9,23 +9,23 @@
 		"check:types": "tsc --noEmit"
 	},
 	"dependencies": {
-		"@earendil-works/pi-ai": "^1.5.0",
+		"@earendil-works/pi-ai": "^1.8.0",
 		"@flue/react": "workspace:*",
 		"@flue/runtime": "workspace:*",
 		"@flue/sdk": "workspace:*",
-		"@hono/node-server": "^2.0.3",
-		"hono": "^4.12.32",
-		"react": "^19.1.1",
-		"react-dom": "^19.2.6",
-		"valibot": "^1.0.0"
+		"@hono/node-server": "^2.1.5",
+		"hono": "^4.13.13",
+		"react": "^19.3.1",
+		"react-dom": "^19.3.1",
+		"valibot": "^1.5.0"
 	},
 	"devDependencies": {
 		"@flue/cli": "workspace:*",
 		"@flue/vite": "workspace:*",
-		"@types/node": "^26.1.1",
-		"@types/react": "^19.1.8",
-		"@types/react-dom": "^19.1.6",
+		"@types/node": "^26.6.5",
+		"@types/react": "^19.3.0",
+		"@types/react-dom": "^19.3.0",
 		"typescript": "^7.0.2",
-		"vite": "^8.1.2"
+		"vite": "^8.3.4"
 	}
 }

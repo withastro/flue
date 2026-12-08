@@ -60,24 +60,30 @@ Write this file verbatim. Do not "improve" it — it conforms to the published
  *
  * export function Assistant() {
  *   useModel('anthropic/claude-sonnet-4-6');
- *   useSandbox({
- *     // Lazy, per the SandboxFactory contract: constructing this object is
- *     // cheap; the expensive E2B sandbox creation happens once, inside
- *     // createSandbox(), at initialization — never on a re-render.
+ *   useSandbox(() => ({
+ *     // With `[]` deps, the factory is created once per agent instance, so
+ *     // the E2B sandbox is created on first use, not on every render.
  *     // E2B reads E2B_API_KEY from the environment automatically.
  *     async createSandbox(options) {
  *       const sandbox = await Sandbox.create();
  *       return e2b(sandbox).createSandbox(options);
  *     },
- *   });
+ *   }), []);
  *   return 'You are a helpful assistant with a full sandbox.';
  * }
  * ```
  */
-import { sandboxFromDriver, SandboxOperationUnsupportedError } from '@flue/runtime';
-import type { SandboxDriver, SandboxFactory, Sandbox, FileStat } from '@flue/runtime';
+import { sandboxFromDriver } from '@flue/runtime';
+import type { SandboxDriver, SandboxFactory, ExecutionEnv, FileStat } from '@flue/runtime';
 import { CommandExitError } from 'e2b';
 import type { Sandbox as E2BSandbox } from 'e2b';
+
+/** A missing path, as an errno-style error the Flue environment reads as not found. */
+function notFound(path: string, cause: unknown): Error {
+	return Object.assign(new Error(`ENOENT: no such file or directory, stat '${path}'`, { cause }), {
+		code: 'ENOENT',
+	});
+}
 
 /**
  * Implements SandboxDriver by wrapping the E2B v2 TypeScript SDK.
@@ -86,8 +92,8 @@ import type { Sandbox as E2BSandbox } from 'e2b';
  * (`read`, `write`, `makeDir`, `remove`, `list`, `exists`, `getInfo`) so we
  * use those rather than shelling out. `makeDir` is always recursive on E2B,
  * so the `recursive: false` case maps to the same call. `remove` has no
- * recursive/force flags, so the adapter explicitly rejects either option
- * before calling the provider.
+ * recursive or force flags, so the driver omits `rm` and the Flue
+ * environment runs it through `exec`.
  *
  * `commands.run()` returns `{ stdout, stderr, exitCode }` for a zero exit and
  * throws `CommandExitError`, which carries the same fields, for a non-zero
@@ -98,11 +104,7 @@ import type { Sandbox as E2BSandbox } from 'e2b';
 class E2BSandboxDriver implements SandboxDriver {
 	constructor(private sandbox: E2BSandbox) {}
 
-	async readFile(path: string): Promise<string> {
-		return this.sandbox.files.read(path);
-	}
-
-	async readFileBuffer(path: string): Promise<Uint8Array> {
+	async readFile(path: string): Promise<Uint8Array> {
 		return this.sandbox.files.read(path, { format: 'bytes' });
 	}
 
@@ -122,7 +124,14 @@ class E2BSandboxDriver implements SandboxDriver {
 	}
 
 	async stat(path: string): Promise<FileStat> {
-		const info = await this.sandbox.files.getInfo(path);
+		let info: Awaited<ReturnType<E2BSandbox['files']['getInfo']>>;
+		try {
+			info = await this.sandbox.files.getInfo(path);
+		} catch (error) {
+			// The environment answers existence checks from a not-found stat.
+			if (!(await this.sandbox.files.exists(path))) throw notFound(path, error);
+			throw error;
+		}
 		const isDirectory = info.type === 'dir';
 		return {
 			isFile: info.type === 'file',
@@ -136,29 +145,10 @@ class E2BSandboxDriver implements SandboxDriver {
 		return entries.map((e) => e.name);
 	}
 
-	async exists(path: string): Promise<boolean> {
-		return this.sandbox.files.exists(path);
-	}
-
 	async mkdir(path: string, _options?: { recursive?: boolean }): Promise<void> {
 		// E2B's makeDir creates parents along the way unconditionally, so
 		// the `recursive` option doesn't change behavior here.
 		await this.sandbox.files.makeDir(path);
-	}
-
-	async rm(path: string, options?: { recursive?: boolean; force?: boolean }): Promise<void> {
-		const unsupported = [
-			options?.recursive ? 'recursive' : undefined,
-			options?.force ? 'force' : undefined,
-		].filter((option): option is string => option !== undefined);
-		if (unsupported.length > 0) {
-			throw new SandboxOperationUnsupportedError({
-				operation: 'rm',
-				provider: 'E2B',
-				options: unsupported,
-			});
-		}
-		await this.sandbox.files.remove(path);
 	}
 
 	async exec(
@@ -195,12 +185,14 @@ class E2BSandboxDriver implements SandboxDriver {
  */
 export function e2b(sandbox: E2BSandbox): SandboxFactory {
 	return {
-		async createSandbox(): Promise<Sandbox> {
+		async createSandbox(request): Promise<ExecutionEnv> {
 			// The E2B base template's default user is `user` with home
 			// directory /home/user.
 			const sandboxCwd = '/home/user';
 			const driver = new E2BSandboxDriver(sandbox);
-			return sandboxFromDriver(driver, sandboxCwd);
+			// `sandboxFromDriver` builds the Pi execution environment over the
+			// driver, at `sandboxCwd`.
+			return sandboxFromDriver(driver, sandboxCwd).createSandbox(request);
 		},
 	};
 }
@@ -256,16 +248,15 @@ import { e2b } from '../sandboxes/e2b'; // adjust path to match the user's layou
 
 export function Assistant() {
 	useModel('anthropic/claude-sonnet-4-6');
-	useSandbox({
-		// Lazy, per the SandboxFactory contract: constructing this object is
-		// cheap; the expensive E2B sandbox creation happens once, inside
-		// createSandbox(), at initialization — never on a re-render.
+	useSandbox(() => ({
+		// With `[]` deps, the factory is created once per agent instance, so
+		// the E2B sandbox is created on first use, not on every render.
 		// E2B reads E2B_API_KEY from the environment automatically.
 		async createSandbox(options) {
 			const sandbox = await Sandbox.create();
 			return e2b(sandbox).createSandbox(options);
 		},
-	});
+	}), []);
 	return 'You are a helpful assistant with a full sandbox.';
 }
 ```
@@ -295,35 +286,96 @@ When updating an existing integration, inspect and compare it against this compl
 
 ## Upgrade Guide
 
-### Version 1 — 2026-06-14
+### Version 1 — 2026-10-16
 
 Initial version.
 
-### Version 2 — 2026-10-12
+### Version 2 — 2026-11-18
 
-Return a non-zero exit as a result. E2B's `commands.run()` throws `CommandExitError` for a non-zero exit, so `exec()` rejected instead of returning `exitCode`.
+Flue's sandbox contract changed. `SandboxFactory.createSandbox()` returns Pi's `ExecutionEnv` directly, and `SandboxEnvironments` is gone. `SandboxDriver` has seven methods: `readFile` returns the file's bytes, in place of the string `readFile` and `readFileBuffer`, and `exists` is gone. The environment answers existence checks from `stat`, so `stat` rejects a missing path with an error Flue reads as not found (`code: 'ENOENT'`, or, with no `code`, a message containing `No such file or directory`); any other `stat` failure propagates. Upgrade `@flue/runtime` to the version with this contract.
 
 ```diff
 --- a/src/sandboxes/e2b.ts
 +++ b/src/sandboxes/e2b.ts
+@@ -1,4 +1,4 @@
 -// flue-blueprint: sandbox/e2b@1
 +// flue-blueprint: sandbox/e2b@2
-+import { CommandExitError } from 'e2b';
+ /**
+  * E2B adapter for Flue.
+  *
+@@ -29,9 +29,16 @@
+  * ```
+  */
+ import { sandboxFromDriver } from '@flue/runtime';
+-import type { SandboxDriver, SandboxFactory, SandboxEnvironments, FileStat } from '@flue/runtime';
++import type { SandboxDriver, SandboxFactory, ExecutionEnv, FileStat } from '@flue/runtime';
+ import { CommandExitError } from 'e2b';
  import type { Sandbox as E2BSandbox } from 'e2b';
-@@
--		const result = await this.sandbox.commands.run(command, {
--			cwd: options?.cwd,
--			envs: options?.env,
--			timeoutMs: options?.timeoutMs,
--		});
-+		const result = await this.sandbox.commands
-+			.run(command, {
-+				cwd: options?.cwd,
-+				envs: options?.env,
-+				timeoutMs: options?.timeoutMs,
-+			})
-+			.catch((error: unknown) => {
-+				if (error instanceof CommandExitError) return error;
-+				throw error;
-+			});
++
++/** A missing path, as an errno-style error the Flue environment reads as not found. */
++function notFound(path: string, cause: unknown): Error {
++	return Object.assign(new Error(`ENOENT: no such file or directory, stat '${path}'`, { cause }), {
++		code: 'ENOENT',
++	});
++}
+ 
+ /**
+  * Implements SandboxDriver by wrapping the E2B v2 TypeScript SDK.
+@@ -52,11 +59,7 @@
+ class E2BSandboxDriver implements SandboxDriver {
+ 	constructor(private sandbox: E2BSandbox) {}
+ 
+-	async readFile(path: string): Promise<string> {
+-		return this.sandbox.files.read(path);
+-	}
+-
+-	async readFileBuffer(path: string): Promise<Uint8Array> {
++	async readFile(path: string): Promise<Uint8Array> {
+ 		return this.sandbox.files.read(path, { format: 'bytes' });
+ 	}
+ 
+@@ -76,7 +79,14 @@
+ 	}
+ 
+ 	async stat(path: string): Promise<FileStat> {
+-		const info = await this.sandbox.files.getInfo(path);
++		let info: Awaited<ReturnType<E2BSandbox['files']['getInfo']>>;
++		try {
++			info = await this.sandbox.files.getInfo(path);
++		} catch (error) {
++			// The environment answers existence checks from a not-found stat.
++			if (!(await this.sandbox.files.exists(path))) throw notFound(path, error);
++			throw error;
++		}
+ 		const isDirectory = info.type === 'dir';
+ 		return {
+ 			isFile: info.type === 'file',
+@@ -88,10 +98,6 @@
+ 	async readdir(path: string): Promise<string[]> {
+ 		const entries = await this.sandbox.files.list(path);
+ 		return entries.map((e) => e.name);
+-	}
+-
+-	async exists(path: string): Promise<boolean> {
+-		return this.sandbox.files.exists(path);
+ 	}
+ 
+ 	async mkdir(path: string, _options?: { recursive?: boolean }): Promise<void> {
+@@ -149,13 +155,13 @@
+  */
+ export function e2b(sandbox: E2BSandbox): SandboxFactory {
+ 	return {
+-		async createSandbox(request): Promise<SandboxEnvironments> {
++		async createSandbox(request): Promise<ExecutionEnv> {
+ 			// The E2B base template's default user is `user` with home
+ 			// directory /home/user.
+ 			const sandboxCwd = '/home/user';
+ 			const driver = new E2BSandboxDriver(sandbox);
+-			// `sandboxFromDriver` builds the Pi execution environments over the
+-			// driver, one per working directory, based at `sandboxCwd`.
++			// `sandboxFromDriver` builds the Pi execution environment over the
++			// driver, at `sandboxCwd`.
+ 			return sandboxFromDriver(driver, sandboxCwd).createSandbox(request);
+ 		},
+ 	};
 ```

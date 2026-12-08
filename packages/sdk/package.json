@@ -1,6 +1,6 @@
 {
 	"name": "@flue/sdk",
-	"version": "2.3.1",
+	"version": "3.0.0-beta.1",
 	"type": "module",
 	"license": "Apache-2.0",
 	"homepage": "https://flueframework.com/",
@@ -27,12 +27,13 @@
 		"test": "vitest run"
 	},
 	"dependencies": {
-		"@durable-streams/client": "^0.2.6"
+		"@earendil-works/chord": "1.8.0",
+		"@earendil-works/pi-ai": "1.8.0",
+		"@earendil-works/pi-durable": "1.8.0"
 	},
 	"devDependencies": {
-		"@flue/runtime": "workspace:*",
-		"tsdown": "^0.22.7",
+		"tsdown": "^0.23.1",
 		"typescript": "^7.0.2",
-		"vitest": "^4.1.6"
+		"vitest": "^5.0.5"
 	}
 }

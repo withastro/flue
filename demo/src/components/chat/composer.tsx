@@ -35,7 +35,7 @@ export function Composer({
 
 	const submit = () => {
 		const trimmed = value.trim();
-		if (!trimmed || disabled || busy) return;
+		if (!trimmed || disabled) return;
 		onSend(trimmed);
 		setValue('');
 	};
@@ -44,10 +44,15 @@ export function Composer({
 		if (event.key === 'Enter' && !event.shiftKey) {
 			event.preventDefault();
 			submit();
+		} else if (event.key === 'Escape' && busy && !canceling && onCancel) {
+			event.preventDefault();
+			onCancel();
 		}
 	};
 
-	const buttonLabel = busy ? 'Stop response' : 'Send message';
+	// While busy, a typed message steers the running reply; an empty box offers Stop.
+	const stop = busy && value.trim().length === 0;
+	const buttonLabel = canceling ? 'Stopping response' : stop ? 'Stop response' : 'Send message';
 
 	return (
 		<div
@@ -69,13 +74,13 @@ export function Composer({
 				type="button"
 				size="icon"
 				className="size-9 shrink-0 rounded-xl"
-				disabled={disabled || (busy ? canceling || !onCancel : value.trim().length === 0)}
-				onClick={busy ? onCancel : submit}
+				disabled={disabled || canceling || (stop ? !onCancel : value.trim().length === 0)}
+				onClick={stop ? onCancel : submit}
 				aria-label={buttonLabel}
 			>
 				{canceling ? (
 					<Loader2 className="size-4 animate-spin" />
-				) : busy ? (
+				) : stop ? (
 					<Square className="size-3.5 fill-current" />
 				) : (
 					<ArrowUp className="size-4" />

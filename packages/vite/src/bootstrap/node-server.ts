@@ -6,34 +6,23 @@
  * (packages/cli/src/lib/build-plugin-node.ts `generateRuntimeEntryPoint`)
  * ported to a real, testable module. Instead of codegen splices it consumes
  * Flue's virtual modules: the user's app (`virtual:flue/app`), the optional
- * persistence adapter (`virtual:flue/db`), and the scanned `'use agent'` set
+ * storage (`virtual:flue/db`), and the scanned `'use agent'` set
  * (`virtual:flue/agents`).
  *
  * The registered agent set comes from the scan — `createAgentRouter()`
- * mounts in app.ts are pure routers over it. There are no workflows and no
- * channel-handler registry on this surface: mounting is the dispatch.
+ * mounts in app.ts are pure routers over it. There is no handler registry on
+ * this surface: mounting is the dispatch.
  */
 import { scannedAgents } from 'virtual:flue/agents';
 import userApp from 'virtual:flue/app';
-import userPersistenceAdapter from 'virtual:flue/db';
+import userStorage from 'virtual:flue/db';
 // Registers the configured (or default) provider set; user `setProvider()`
 // calls in app.ts win over it regardless of evaluation order.
 import 'virtual:flue/providers';
-import type { Agent } from '@flue/runtime';
-import type {
-	AssembledNodeAgentRuntime,
-	FlueAgentRegistration,
-	PersistenceAdapter,
-} from '@flue/runtime/internal';
-import {
-	adapterInUseByLiveRuntime,
-	assembleNodeAgentRuntime,
-	connectPersistenceAdapter,
-	createInstrumentationOwner,
-	installDevLifecycleLogger,
-	runWithInstrumentationOwner,
-} from '@flue/runtime/internal';
-import { sqlite } from '@flue/runtime/node';
+import type { Agent, FlueStorage } from '@flue/runtime';
+import type { FlueAgentRegistration } from '@flue/runtime/internal';
+import { assembleNodeAgentRuntime } from '@flue/runtime/internal';
+import { memory, sqlite } from '@flue/runtime/node';
 import { serve } from '@hono/node-server';
 import type {
 	FlueNodeServer,
@@ -43,17 +32,16 @@ import type {
 } from '../types.ts';
 
 export type {
-	FlueNodeActivityLease,
 	FlueNodeServer,
 	LoadedFlueNodeApplication,
 	LoadFlueNodeApplicationOptions,
 	StartFlueNodeServerOptions,
 } from '../types.ts';
 
-/** Build the identity-keyed registration records from the scanned agent set. */
+/** Build the name-keyed registration records from the scanned agent set. */
 function createAgentRegistrations(): FlueAgentRegistration[] {
-	return scannedAgents.map(({ identity, agent }) => ({
-		identity,
+	return scannedAgents.map(({ agentName, agent }) => ({
+		agentName,
 		agent: agent as Agent,
 	}));
 }
@@ -63,127 +51,47 @@ export async function loadFlueNodeApplication(
 ): Promise<LoadedFlueNodeApplication> {
 	const runtimeEnv = options.env ?? process.env;
 	const isLocalMode = options.local === true;
-	const instrumentationOwner = createInstrumentationOwner();
-	let devLifecycle: ReturnType<typeof installDevLifecycleLogger> | undefined;
-	let persistenceAdapter: PersistenceAdapter | undefined;
-	let assembled: AssembledNodeAgentRuntime | undefined;
-	try {
-		return await runWithInstrumentationOwner(instrumentationOwner, async () => {
-			devLifecycle = isLocalMode ? installDevLifecycleLogger() : undefined;
 
-			// ─── Persistence ──────────────────────────────────────────────
-			// Custom persistence from db.ts, or the Node default — in-memory
-			// SQLite, process lifetime. Under local dev, FLUE_DEV_SQLITE_PATH
-			// points the default at a disk file so conversation history
-			// survives reloads (the dev server resets that file on each cold
-			// start); ignored outside local mode, so deployed Node stays
-			// in-memory. Either way connect() is awaited once at startup so an
-			// unreachable or misconfigured database fails at boot, not inside
-			// the first request.
-			const adapter: PersistenceAdapter =
-				userPersistenceAdapter !== undefined
-					? (userPersistenceAdapter as PersistenceAdapter)
-					: sqlite(
-							isLocalMode && runtimeEnv.FLUE_DEV_SQLITE_PATH
-								? runtimeEnv.FLUE_DEV_SQLITE_PATH
-								: undefined,
-						);
-			const stores = await connectPersistenceAdapter(
-				adapter,
-				userPersistenceAdapter !== undefined ? 'db.ts' : 'the default sqlite adapter',
-			);
-			persistenceAdapter = adapter;
+	// ─── Persistence ──────────────────────────────────────────────
+	// db.ts's storage, or the Node default: in memory, process lifetime.
+	// Under local dev, FLUE_DEV_STORAGE_DIR points the default at a
+	// directory so conversations survive reloads (the dev server resets it
+	// on each cold start); ignored outside local mode.
+	const storage: FlueStorage =
+		userStorage !== undefined
+			? (userStorage as FlueStorage)
+			: isLocalMode && runtimeEnv.FLUE_DEV_STORAGE_DIR
+				? sqlite(runtimeEnv.FLUE_DEV_STORAGE_DIR)
+				: memory();
 
-			// ─── Runtime assembly ─────────────────────────────────────────
-			// The scan IS the registration: every 'use agent' module joins the
-			// app, replacing any previous registration wholesale (reload-safe).
-			// The shared assembly wires registration → coordinator → dispatch
-			// queue → runtime seed → startup reconciliation; it seeds the
-			// runtime before the application is installed into its listener,
-			// so routers mounted during app.ts evaluation read the
-			// configuration when requests arrive.
-			const runtime = await assembleNodeAgentRuntime({
-				agents: createAgentRegistrations(),
-				adapter,
-				stores,
-				env: runtimeEnv,
-				devMode: isLocalMode,
-			});
-			assembled = runtime;
-			const { activityGate } = runtime;
+	// ─── Runtime assembly ─────────────────────────────────────────
+	// The scan IS the registration: every 'use agent' module joins the app,
+	// replacing any previous registration wholesale (reload-safe). The
+	// runtime is seeded before app.ts serves, so routers mounted during its
+	// evaluation read the configuration when requests arrive. Instances open
+	// on first contact; nothing touches storage at boot.
+	const runtime = assembleNodeAgentRuntime({
+		agents: createAgentRegistrations(),
+		storage,
+		devMode: isLocalMode,
+	});
 
-			// ─── App composition ──────────────────────────────────────────
-			// The user's app.ts default export owns the entire request
-			// pipeline; we just verify it exposes a fetch method.
-			const flueApp = userApp;
-			if (!flueApp || typeof flueApp.fetch !== 'function') {
-				throw new Error(
-					'[flue] app.ts default export must be a Hono app or an object with a fetch(request) method.',
-				);
-			}
-
-			let disposing: Promise<void> | undefined;
-			return {
-				fetch: (request: Request, env?: unknown) => flueApp.fetch(request, env),
-				enterActivity() {
-					return activityGate.enter();
-				},
-				pauseAdmissions() {
-					activityGate.pause();
-				},
-				async stop(timeoutMs = 30_000) {
-					if (disposing) return disposing;
-					disposing = (async () => {
-						const errors: unknown[] = [];
-						try {
-							// Coordinator shutdown, runtime reset, adapter close.
-							await runtime.close(timeoutMs);
-						} catch (error) {
-							errors.push(error);
-						}
-						try {
-							await instrumentationOwner.dispose();
-						} catch (error) {
-							errors.push(error);
-						}
-						devLifecycle?.dispose();
-						if (errors.length === 1) throw errors[0];
-						if (errors.length > 1)
-							throw new AggregateError(errors, '[flue] Node application shutdown failed.');
-					})();
-					return disposing;
-				},
-				closeSync() {
-					devLifecycle?.dispose();
-				},
-			} satisfies LoadedFlueNodeApplication;
-		});
-	} catch (error) {
-		const cleanupErrors: unknown[] = [];
-		try {
-			// close() covers the coordinator AND the adapter; before assembly the
-			// connected adapter is closed directly — unless a still-serving
-			// application owns the same instance (a cached db.ts module hands
-			// every dev reload the same adapter).
-			if (assembled) await assembled.close();
-			else if (persistenceAdapter?.close && !adapterInUseByLiveRuntime(persistenceAdapter))
-				await persistenceAdapter.close();
-		} catch (cleanupError) {
-			cleanupErrors.push(cleanupError);
-		}
-		try {
-			await instrumentationOwner.dispose();
-		} catch (cleanupError) {
-			cleanupErrors.push(cleanupError);
-		}
-		devLifecycle?.dispose();
-		if (cleanupErrors.length)
-			throw new AggregateError(
-				[error, ...cleanupErrors],
-				'[flue] Node application startup failed.',
-			);
-		throw error;
+	// ─── App composition ──────────────────────────────────────────
+	// The user's app.ts default export owns the entire request pipeline.
+	const flueApp = userApp;
+	if (!flueApp || typeof flueApp.fetch !== 'function') {
+		await runtime.close();
+		throw new Error(
+			'[flue] app.ts default export must be a Hono app or an object with a fetch(request) method.',
+		);
 	}
+
+	return {
+		fetch: (request: Request, env?: unknown) => flueApp.fetch(request, env),
+		// Closing an instance interrupts its running work without settling it;
+		// the work resumes when the instance's storage is next opened.
+		stop: () => runtime.close(),
+	} satisfies LoadedFlueNodeApplication;
 }
 
 export async function startFlueNodeServer(
@@ -258,7 +166,6 @@ export async function startFlueNodeServer(
 		closeSync() {
 			server.closeAllConnections();
 			server.close();
-			application.closeSync();
 		},
 	};
 }

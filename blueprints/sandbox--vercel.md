@@ -1,7 +1,7 @@
 ---
 {
   "kind": "sandbox",
-  "version": 1,
+  "version": 2,
   "website": "https://vercel.com/sandbox",
   "aliases": ["@vercel/sandbox"]
 }
@@ -35,7 +35,7 @@ Write this file verbatim. Do not "improve" it — it conforms to the published
 `SandboxDriver` contract.
 
 ```ts
-// flue-blueprint: sandbox/vercel@1
+// flue-blueprint: sandbox/vercel@2
 /**
  * Vercel Sandbox adapter for Flue.
  *
@@ -52,22 +52,28 @@ Write this file verbatim. Do not "improve" it — it conforms to the published
  *
  * export function Assistant() {
  *   useModel('anthropic/claude-sonnet-4-6');
- *   useSandbox({
- *     // Lazy, per the SandboxFactory contract: constructing this object is
- *     // cheap; the expensive Vercel sandbox creation happens once, inside
- *     // createSandbox(), at initialization — never on a re-render.
+ *   useSandbox(() => ({
+ *     // With `[]` deps, the factory is created once per agent instance, so
+ *     // the Vercel sandbox is created on first use, not on every render.
  *     async createSandbox(options) {
  *       const sandbox = await Sandbox.create({ runtime: 'node24' });
  *       return vercel(sandbox).createSandbox(options);
  *     },
- *   });
+ *   }), []);
  *   return 'You are a helpful assistant with a full sandbox.';
  * }
  * ```
  */
 import { sandboxFromDriver } from '@flue/runtime';
-import type { SandboxDriver, SandboxFactory, Sandbox, FileStat } from '@flue/runtime';
+import type { SandboxDriver, SandboxFactory, ExecutionEnv, FileStat } from '@flue/runtime';
 import type { Sandbox as VercelSandbox } from '@vercel/sandbox';
+
+/** A missing path, as an errno-style error the Flue environment reads as not found. */
+function notFound(path: string, cause: unknown): Error {
+	return Object.assign(new Error(`ENOENT: no such file or directory, stat '${path}'`, { cause }), {
+		code: 'ENOENT',
+	});
+}
 
 /**
  * Implements SandboxDriver by wrapping the Vercel Sandbox SDK.
@@ -75,11 +81,7 @@ import type { Sandbox as VercelSandbox } from '@vercel/sandbox';
 class VercelSandboxDriver implements SandboxDriver {
 	constructor(private sandbox: VercelSandbox) {}
 
-	async readFile(path: string): Promise<string> {
-		return this.sandbox.fs.readFile(path, 'utf8');
-	}
-
-	async readFileBuffer(path: string): Promise<Uint8Array> {
+	async readFile(path: string): Promise<Uint8Array> {
 		const buffer = await this.sandbox.fs.readFile(path);
 		return new Uint8Array(buffer);
 	}
@@ -89,7 +91,14 @@ class VercelSandboxDriver implements SandboxDriver {
 	}
 
 	async stat(path: string): Promise<FileStat> {
-		const stat = await this.sandbox.fs.stat(path);
+		let stat: Awaited<ReturnType<VercelSandbox['fs']['stat']>>;
+		try {
+			stat = await this.sandbox.fs.stat(path);
+		} catch (error) {
+			// The environment answers existence checks from a not-found stat.
+			if (!(await this.sandbox.fs.exists(path))) throw notFound(path, error);
+			throw error;
+		}
 		return {
 			isFile: stat.isFile(),
 			isDirectory: stat.isDirectory(),
@@ -101,10 +110,6 @@ class VercelSandboxDriver implements SandboxDriver {
 
 	async readdir(path: string): Promise<string[]> {
 		return this.sandbox.fs.readdir(path);
-	}
-
-	async exists(path: string): Promise<boolean> {
-		return this.sandbox.fs.exists(path);
 	}
 
 	async mkdir(path: string, options?: { recursive?: boolean }): Promise<void> {
@@ -180,10 +185,12 @@ class VercelSandboxDriver implements SandboxDriver {
  */
 export function vercel(sandbox: VercelSandbox): SandboxFactory {
 	return {
-		async createSandbox(): Promise<Sandbox> {
+		async createSandbox(request): Promise<ExecutionEnv> {
 			const sandboxCwd = '/vercel/sandbox';
 			const driver = new VercelSandboxDriver(sandbox);
-			return sandboxFromDriver(driver, sandboxCwd);
+			// `sandboxFromDriver` builds the Pi execution environment over the
+			// driver, at `sandboxCwd`.
+			return sandboxFromDriver(driver, sandboxCwd).createSandbox(request);
 		},
 	};
 }
@@ -247,15 +254,14 @@ import { vercel } from '../sandboxes/vercel'; // adjust path to match the user's
 
 export function Assistant() {
 	useModel('anthropic/claude-sonnet-4-6');
-	useSandbox({
-		// Lazy, per the SandboxFactory contract: constructing this object is
-		// cheap; the expensive Vercel sandbox creation happens once, inside
-		// createSandbox(), at initialization — never on a re-render.
+	useSandbox(() => ({
+		// With `[]` deps, the factory is created once per agent instance, so
+		// the Vercel sandbox is created on first use, not on every render.
 		async createSandbox(options) {
 			const sandbox = await Sandbox.create({ runtime: 'node24' });
 			return vercel(sandbox).createSandbox(options);
 		},
-	});
+	}), []);
 	return 'You are a helpful assistant with a full sandbox.';
 }
 ```
@@ -281,6 +287,93 @@ When updating an existing integration, inspect and compare it against this compl
 
 ## Upgrade Guide
 
-### Version 1 — 2026-06-14
+### Version 1 — 2026-10-16
 
 Initial version.
+
+### Version 2 — 2026-11-18
+
+Flue's sandbox contract changed. `SandboxFactory.createSandbox()` returns Pi's `ExecutionEnv` directly, and `SandboxEnvironments` is gone. `SandboxDriver` has seven methods: `readFile` returns the file's bytes, in place of the string `readFile` and `readFileBuffer`, and `exists` is gone. The environment answers existence checks from `stat`, so `stat` rejects a missing path with an error Flue reads as not found (`code: 'ENOENT'`, or, with no `code`, a message containing `No such file or directory`); any other `stat` failure propagates. Upgrade `@flue/runtime` to the version with this contract.
+
+```diff
+--- a/src/sandboxes/vercel.ts
++++ b/src/sandboxes/vercel.ts
+@@ -1,4 +1,4 @@
+-// flue-blueprint: sandbox/vercel@1
++// flue-blueprint: sandbox/vercel@2
+ /**
+  * Vercel Sandbox adapter for Flue.
+  *
+@@ -28,8 +28,15 @@
+  * ```
+  */
+ import { sandboxFromDriver } from '@flue/runtime';
+-import type { SandboxDriver, SandboxFactory, SandboxEnvironments, FileStat } from '@flue/runtime';
++import type { SandboxDriver, SandboxFactory, ExecutionEnv, FileStat } from '@flue/runtime';
+ import type { Sandbox as VercelSandbox } from '@vercel/sandbox';
++
++/** A missing path, as an errno-style error the Flue environment reads as not found. */
++function notFound(path: string, cause: unknown): Error {
++	return Object.assign(new Error(`ENOENT: no such file or directory, stat '${path}'`, { cause }), {
++		code: 'ENOENT',
++	});
++}
+ 
+ /**
+  * Implements SandboxDriver by wrapping the Vercel Sandbox SDK.
+@@ -37,11 +44,7 @@
+ class VercelSandboxDriver implements SandboxDriver {
+ 	constructor(private sandbox: VercelSandbox) {}
+ 
+-	async readFile(path: string): Promise<string> {
+-		return this.sandbox.fs.readFile(path, 'utf8');
+-	}
+-
+-	async readFileBuffer(path: string): Promise<Uint8Array> {
++	async readFile(path: string): Promise<Uint8Array> {
+ 		const buffer = await this.sandbox.fs.readFile(path);
+ 		return new Uint8Array(buffer);
+ 	}
+@@ -51,7 +54,14 @@
+ 	}
+ 
+ 	async stat(path: string): Promise<FileStat> {
+-		const stat = await this.sandbox.fs.stat(path);
++		let stat: Awaited<ReturnType<VercelSandbox['fs']['stat']>>;
++		try {
++			stat = await this.sandbox.fs.stat(path);
++		} catch (error) {
++			// The environment answers existence checks from a not-found stat.
++			if (!(await this.sandbox.fs.exists(path))) throw notFound(path, error);
++			throw error;
++		}
+ 		return {
+ 			isFile: stat.isFile(),
+ 			isDirectory: stat.isDirectory(),
+@@ -63,10 +73,6 @@
+ 
+ 	async readdir(path: string): Promise<string[]> {
+ 		return this.sandbox.fs.readdir(path);
+-	}
+-
+-	async exists(path: string): Promise<boolean> {
+-		return this.sandbox.fs.exists(path);
+ 	}
+ 
+ 	async mkdir(path: string, options?: { recursive?: boolean }): Promise<void> {
+@@ -142,11 +148,11 @@
+  */
+ export function vercel(sandbox: VercelSandbox): SandboxFactory {
+ 	return {
+-		async createSandbox(request): Promise<SandboxEnvironments> {
++		async createSandbox(request): Promise<ExecutionEnv> {
+ 			const sandboxCwd = '/vercel/sandbox';
+ 			const driver = new VercelSandboxDriver(sandbox);
+-			// `sandboxFromDriver` builds the Pi execution environments over the
+-			// driver, one per working directory, based at `sandboxCwd`.
++			// `sandboxFromDriver` builds the Pi execution environment over the
++			// driver, at `sandboxCwd`.
+ 			return sandboxFromDriver(driver, sandboxCwd).createSandbox(request);
+ 		},
+ 	};
+```

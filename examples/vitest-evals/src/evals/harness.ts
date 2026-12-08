@@ -1,12 +1,22 @@
 // flue-blueprint: tooling/vitest-evals@1
-import { createFlueClient, type FlueConversationMessage } from '@flue/sdk';
-import { createHarness, type JsonValue, type TranscriptEvent } from 'vitest-evals';
+import {
+	type AssistantConversationMessage,
+	type ConversationMessage,
+	conversationMessages,
+	createFlueClient,
+} from '@flue/sdk';
+import {
+	createHarness,
+	type JsonValue,
+	type TranscriptEvent,
+	type UsageSummary,
+} from 'vitest-evals';
 
 export interface FlueAgentHarnessOptions {
 	/**
 	 * Absolute URL where the agent's routes are mounted (wherever the
-	 * application's app.ts mounts `createAgentRouter(...)`). Each eval case runs in a
-	 * fresh conversation at `<agentUrl>/eval-<uuid>`.
+	 * application's app.ts mounts `createAgentRouter(...)`). Each eval case runs
+	 * against a fresh agent instance at `<agentUrl>/eval-<uuid>`.
 	 */
 	agentUrl: string;
 	/** Harness display name; defaults to the agent URL's last path segment. */
@@ -15,86 +25,76 @@ export interface FlueAgentHarnessOptions {
 	headers?: Record<string, string>;
 }
 
-function lastAssistantMessage(
-	messages: FlueConversationMessage[],
-): FlueConversationMessage | undefined {
-	return messages.findLast((entry) => entry.role === 'assistant');
-}
-
-function messageText(message: FlueConversationMessage | undefined): string {
-	if (!message) return '';
-	return message.parts
-		.filter((part) => part.type === 'text')
+function textOf(content: readonly { type: string; text?: string }[]): string {
+	return content
+		.filter((part): part is { type: 'text'; text: string } => part.type === 'text')
 		.map((part) => part.text)
 		.join('');
 }
 
-/**
- * Message metadata is agent-authored. This harness reads the convention the
- * example agent follows: `useResponseFinish(({ response }) => ({ usage:
- * response.usage, model: '<provider>/<id>' }))`. Agents that attach nothing
- * simply report no usage.
- */
-interface EvalUsageMetadata {
-	input: number;
-	output: number;
-	totalTokens: number;
-	cost: { total: number };
+function assistantMessages(messages: ConversationMessage[]): AssistantConversationMessage[] {
+	return messages.filter(
+		(message): message is AssistantConversationMessage => message.type === 'assistant',
+	);
 }
 
-function readUsageMetadata(value: unknown): EvalUsageMetadata | undefined {
-	if (typeof value !== 'object' || value === null) return undefined;
-	const usage = value as Record<string, unknown>;
-	const cost = usage.cost as Record<string, unknown> | undefined;
-	if (
-		typeof usage.input !== 'number' ||
-		typeof usage.output !== 'number' ||
-		typeof usage.totalTokens !== 'number' ||
-		typeof cost?.total !== 'number'
-	) {
-		return undefined;
-	}
-	return {
-		input: usage.input,
-		output: usage.output,
-		totalTokens: usage.totalTokens,
-		cost: { total: cost.total },
-	};
-}
-
-// Flatten the conversation into vitest-evals transcript events: a `message`
-// event per turn with text, and a `tool_call`/`tool_result` pair per tool part.
-function toTranscriptEvents(messages: FlueConversationMessage[]): TranscriptEvent[] {
+// Flatten the instance's conversation into vitest-evals transcript events: a
+// `message` event per turn with text, and a `tool_call`/`tool_result` pair per
+// tool call.
+function toTranscriptEvents(messages: ConversationMessage[]): TranscriptEvent[] {
 	return messages.flatMap((message): TranscriptEvent[] => {
+		if (message.type === 'user') {
+			return [{ type: 'message', role: 'user', content: message.message.body }];
+		}
+		if (message.type !== 'assistant') return [];
 		const events: TranscriptEvent[] = [];
-		const text = messageText(message);
-		if (text) events.push({ type: 'message', role: message.role, content: text });
-		for (const part of message.parts) {
-			if (part.type !== 'dynamic-tool') continue;
+		const text = textOf(message.message.content);
+		if (text) events.push({ type: 'message', role: 'assistant', content: text });
+		for (const tool of message.tools) {
 			events.push({
 				type: 'tool_call',
-				id: part.toolCallId,
-				name: part.toolName,
-				arguments: part.input as Record<string, JsonValue> | undefined,
+				id: tool.callId,
+				name: tool.name,
+				arguments: tool.args as Record<string, JsonValue>,
 			});
-			if (part.state === 'output-error') {
-				events.push({
-					type: 'tool_result',
-					toolCallId: part.toolCallId,
-					name: part.toolName,
-					error: { message: part.errorText },
-				});
-			} else if (part.state === 'output-available') {
-				events.push({
-					type: 'tool_result',
-					toolCallId: part.toolCallId,
-					name: part.toolName,
-					content: part.output as JsonValue,
-				});
-			}
+			if (!tool.result) continue;
+			const output = textOf(tool.result.content);
+			events.push(
+				tool.result.isError
+					? {
+							type: 'tool_result',
+							toolCallId: tool.callId,
+							name: tool.name,
+							error: { message: output },
+						}
+					: { type: 'tool_result', toolCallId: tool.callId, name: tool.name, content: output },
+			);
 		}
 		return events;
 	});
+}
+
+// Token usage summed over every assistant message of the run; provider and
+// model are the last message's, which Pi reports on each assistant message.
+function usageOf(messages: AssistantConversationMessage[]): UsageSummary | undefined {
+	const last = messages.at(-1);
+	if (!last) return undefined;
+	const totals = { input: 0, output: 0, totalTokens: 0, cost: 0 };
+	for (const { message } of messages) {
+		totals.input += message.usage.input;
+		totals.output += message.usage.output;
+		totals.totalTokens += message.usage.totalTokens;
+		totals.cost += message.usage.cost.total;
+	}
+	return {
+		provider: last.message.provider,
+		model: last.message.model,
+		inputTokens: totals.input,
+		outputTokens: totals.output,
+		totalTokens: totals.totalTokens,
+		toolCalls: messages.reduce((count, message) => count + message.tools.length, 0),
+		metadata: { cost: totals.cost },
+	};
 }
 
 export function createFlueAgentHarness(options: FlueAgentHarnessOptions) {
@@ -104,44 +104,26 @@ export function createFlueAgentHarness(options: FlueAgentHarnessOptions) {
 	return createHarness<string, string>({
 		name: `flue-${agentName}-agent`,
 		run: async ({ input, signal }) => {
-			// A fresh conversation per case: the caller constructs the URL by
-			// appending a new id to the agent's mount URL.
-			const conversation = createFlueClient({
+			// A fresh instance per case: the client addresses one agent instance,
+			// so append a new id to the agent's mount URL.
+			const client = createFlueClient({
 				url: `${agentUrl}/eval-${crypto.randomUUID()}`,
 				token: options.token,
 				headers: options.headers,
 			});
-			const admission = await conversation.send({
-				message: { kind: 'user', body: input },
-				signal,
-			});
-			await conversation.wait(admission, { signal });
-			const history = await conversation.history({ signal });
-			const reply = lastAssistantMessage(history.messages);
-			const usage = readUsageMetadata(reply?.metadata?.usage);
-			const model = typeof reply?.metadata?.model === 'string' ? reply.metadata.model : undefined;
-			const [provider, ...modelId] = model?.split('/') ?? [];
+			const receipt = await client.dispatch({ message: input }, { signal });
+			const reply = await client.read(receipt, { signal });
+			if (reply.status !== 'done') {
+				throw new Error(`Flue agent submission ${reply.status}: ${reply.reason ?? 'no reply'}`);
+			}
+			// The settled instance's conversation, projected from its Pi view.
+			const messages = conversationMessages(await client.view({ signal }));
+			const usage = usageOf(assistantMessages(messages));
 
 			return {
-				output: messageText(reply),
-				events: toTranscriptEvents(history.messages),
-				// Usage/model come from the agent's own `useResponseFinish`
-				// producer — see the convention documented on readUsageMetadata.
-				...((usage ?? model)
-					? {
-							usage: {
-								...(provider && modelId.length > 0 ? { provider, model: modelId.join('/') } : {}),
-								...(usage
-									? {
-											inputTokens: usage.input,
-											outputTokens: usage.output,
-											totalTokens: usage.totalTokens,
-											metadata: { cost: usage.cost.total },
-										}
-									: {}),
-							},
-						}
-					: {}),
+				output: reply.text,
+				events: toTranscriptEvents(messages),
+				...(usage ? { usage } : {}),
 			};
 		},
 	});

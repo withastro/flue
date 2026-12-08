@@ -1,7 +1,7 @@
 ---
 {
   "kind": "sandbox",
-  "version": 1,
+  "version": 2,
   "website": "https://islo.dev"
 }
 ---
@@ -46,7 +46,7 @@ Write this file verbatim. Do not "improve" it — it conforms to the published
 `SandboxDriver` contract, and the shell quoting in particular is load-bearing.
 
 ```ts
-// flue-blueprint: sandbox/islo@1
+// flue-blueprint: sandbox/islo@2
 /**
  * islo adapter for Flue. Adapts a named islo sandbox to Flue's SandboxDriver
  * by shelling out to the islo CLI. The user owns the sandbox lifecycle.
@@ -59,14 +59,15 @@ Write this file verbatim. Do not "improve" it — it conforms to the published
  *
  * export function Assistant() {
  *   useModel('anthropic/claude-sonnet-4-6');
- *   useSandbox(islo('my-sandbox'));
+ *   useSandbox(() => islo('my-sandbox'), []);
  *   return 'You are a helpful assistant with a full sandbox.';
  * }
  * ```
  */
 import { spawn } from 'node:child_process';
+import { constants } from 'node:os';
 import { sandboxFromDriver } from '@flue/runtime';
-import type { SandboxDriver, SandboxFactory, Sandbox, FileStat } from '@flue/runtime';
+import type { SandboxDriver, SandboxFactory, ExecutionEnv } from '@flue/runtime';
 
 export interface IsloAdapterOptions {
 	/** Default cwd inside the sandbox. Defaults to `/workspace`. */
@@ -87,6 +88,8 @@ const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
  *
  * File ops route through `exec()`. Binary content goes via base64 inline
  * (single-quote-safe alphabet) because the CLI decodes stdout as UTF-8.
+ * The driver omits `stat`, `readdir`, `mkdir`, and `rm`, so the Flue
+ * environment runs them through `exec` with GNU coreutils.
  */
 class IsloSandboxDriver implements SandboxDriver {
 	constructor(
@@ -123,9 +126,9 @@ class IsloSandboxDriver implements SandboxDriver {
 
 		const args = ['--output', 'json', 'use', this.name, '--', 'bash', '-lc', remote];
 		// The islo CLI has no cancellation primitive, so `options?.signal` is
-		// deliberately not forwarded here — sandboxFromDriver (which
-		// this adapter builds on) owns caller-facing abort and rejects
-		// promptly on it. The spawned child becomes an orphan: it keeps
+		// deliberately not forwarded here — the execution environment built
+		// on this driver owns caller-facing abort and rejects promptly on
+		// it. The spawned child becomes an orphan: it keeps
 		// running to completion against the sandbox, and its result below is
 		// simply never observed by the caller that already moved on.
 		return new Promise((resolve, reject) => {
@@ -145,25 +148,20 @@ class IsloSandboxDriver implements SandboxDriver {
 					),
 				),
 			);
-			child.on('close', (code) => {
+			child.on('close', (code, signal) => {
 				resolve({
 					stdout: Buffer.concat(out).toString('utf-8'),
 					stderr: Buffer.concat(err)
 						.toString('utf-8')
 						.replace(/\n*Exit code: \d+\n?$/, ''),
-					exitCode: code ?? 0,
+					// A CLI ended by a signal reports 128 + the signal number, as a shell does.
+					exitCode: code ?? (signal ? 128 + constants.signals[signal] : 1),
 				});
 			});
 		});
 	}
 
-	async readFile(path: string): Promise<string> {
-		const r = await this.exec(`cat -- ${q(path)}`);
-		if (r.exitCode !== 0) throw new Error(`[flue:islo] readFile ${path}: ${r.stderr}`);
-		return r.stdout;
-	}
-
-	async readFileBuffer(path: string): Promise<Uint8Array> {
+	async readFile(path: string): Promise<Uint8Array> {
 		const r = await this.exec(`base64 < ${q(path)}`);
 		if (r.exitCode !== 0) throw new Error(`[flue:islo] readFile ${path}: ${r.stderr}`);
 		return Uint8Array.from(Buffer.from(r.stdout.replace(/\s+/g, ''), 'base64'));
@@ -177,52 +175,6 @@ class IsloSandboxDriver implements SandboxDriver {
 		);
 		if (r.exitCode !== 0) throw new Error(`[flue:islo] writeFile ${path}: ${r.stderr}`);
 	}
-
-	async stat(path: string): Promise<FileStat> {
-		const r = await this.exec(`stat -c '%F|%s|%Y' ${q(path)}`);
-		if (r.exitCode !== 0) throw new Error(`[flue:islo] stat ${path}: ${r.stderr}`);
-		const fields = r.stdout.trim().split('|');
-		const sizeValue = Number(fields[1]);
-		const mtimeValue = Number(fields[2]);
-		if (
-			fields.length !== 3 ||
-			!/^\d+$/.test(fields[1] ?? '') ||
-			!/^-?\d+$/.test(fields[2] ?? '') ||
-			!Number.isFinite(sizeValue) ||
-			!Number.isFinite(mtimeValue)
-		) {
-			throw new Error(`[flue:islo] malformed stat output for ${path}: ${r.stdout}`);
-		}
-		const type = fields[0]!;
-		return {
-			isFile: type.startsWith('regular'),
-			isDirectory: type === 'directory',
-			isSymbolicLink: type === 'symbolic link',
-			size: sizeValue,
-			mtime: new Date(mtimeValue * 1000),
-		};
-	}
-
-	async readdir(path: string): Promise<string[]> {
-		const r = await this.exec(`ls -A1 ${q(path)}`);
-		if (r.exitCode !== 0) throw new Error(`[flue:islo] readdir ${path}: ${r.stderr}`);
-		return r.stdout.split('\n').filter(Boolean);
-	}
-
-	async exists(path: string): Promise<boolean> {
-		return (await this.exec(`test -e ${q(path)}`)).exitCode === 0;
-	}
-
-	async mkdir(path: string, options?: { recursive?: boolean }): Promise<void> {
-		const r = await this.exec(`mkdir ${options?.recursive ? '-p ' : ''}${q(path)}`);
-		if (r.exitCode !== 0) throw new Error(`[flue:islo] mkdir ${path}: ${r.stderr}`);
-	}
-
-	async rm(path: string, options?: { recursive?: boolean; force?: boolean }): Promise<void> {
-		const flags = `${options?.recursive ? 'r' : ''}${options?.force ? 'f' : ''}`;
-		const r = await this.exec(`rm ${flags ? `-${flags} ` : ''}${q(path)}`);
-		if (r.exitCode !== 0) throw new Error(`[flue:islo] rm ${path}: ${r.stderr}`);
-	}
 }
 
 /**
@@ -233,10 +185,12 @@ class IsloSandboxDriver implements SandboxDriver {
 export function islo(name: string, options?: IsloAdapterOptions): SandboxFactory {
 	const cliPath = options?.cliPath ?? 'islo';
 	return {
-		async createSandbox(): Promise<Sandbox> {
+		async createSandbox(request): Promise<ExecutionEnv> {
 			const sandboxCwd = options?.cwd ?? '/workspace';
 			const driver = new IsloSandboxDriver(name, cliPath);
-			return sandboxFromDriver(driver, sandboxCwd);
+			// `sandboxFromDriver` builds the Pi execution environment over the
+			// driver, at `sandboxCwd`.
+			return sandboxFromDriver(driver, sandboxCwd).createSandbox(request);
 		},
 	};
 }
@@ -245,7 +199,7 @@ export function islo(name: string, options?: IsloAdapterOptions): SandboxFactory
 ## Required dependencies
 
 None. The adapter only uses `@flue/runtime` (already in the project) and
-Node's built-in `child_process`.
+Node's built-in `child_process` and `os`.
 
 ## Required runtime: the islo CLI
 
@@ -304,7 +258,7 @@ import { islo } from '../sandboxes/islo'; // adjust path to match the user's lay
 
 export function Assistant() {
 	useModel('anthropic/claude-sonnet-4-6');
-	useSandbox(islo('my-sandbox'));
+	useSandbox(() => islo('my-sandbox'), []);
 	return 'You are a helpful assistant with a full sandbox.';
 }
 ```
@@ -331,6 +285,71 @@ When updating an existing integration, inspect and compare it against this compl
 
 ## Upgrade Guide
 
-### Version 1 — 2026-06-14
+### Version 1 — 2026-10-16
 
 Initial version.
+
+### Version 2 — 2026-11-18
+
+Flue's sandbox contract changed. `SandboxFactory.createSandbox()` returns Pi's `ExecutionEnv` directly, and `SandboxEnvironments` is gone. `SandboxDriver` has seven methods: `readFile` returns the file's bytes, in place of the string `readFile` and `readFileBuffer`, and `exists` is gone. The environment answers existence checks from `stat`, so `stat` rejects a missing path with an error Flue reads as not found (`code: 'ENOENT'`, or, with no `code`, a message containing `No such file or directory`); any other `stat` failure propagates. Upgrade `@flue/runtime` to the version with this contract.
+
+```diff
+--- a/src/sandboxes/islo.ts
++++ b/src/sandboxes/islo.ts
+@@ -1,4 +1,4 @@
+-// flue-blueprint: sandbox/islo@1
++// flue-blueprint: sandbox/islo@2
+ /**
+  * islo adapter for Flue. Adapts a named islo sandbox to Flue's SandboxDriver
+  * by shelling out to the islo CLI. The user owns the sandbox lifecycle.
+@@ -18,7 +18,7 @@
+  */
+ import { spawn } from 'node:child_process';
+ import { sandboxFromDriver } from '@flue/runtime';
+-import type { SandboxDriver, SandboxFactory, SandboxEnvironments, FileStat } from '@flue/runtime';
++import type { SandboxDriver, SandboxFactory, ExecutionEnv, FileStat } from '@flue/runtime';
+ 
+ export interface IsloAdapterOptions {
+ 	/** Default cwd inside the sandbox. Defaults to `/workspace`. */
+@@ -109,13 +109,7 @@
+ 		});
+ 	}
+ 
+-	async readFile(path: string): Promise<string> {
+-		const r = await this.exec(`cat -- ${q(path)}`);
+-		if (r.exitCode !== 0) throw new Error(`[flue:islo] readFile ${path}: ${r.stderr}`);
+-		return r.stdout;
+-	}
+-
+-	async readFileBuffer(path: string): Promise<Uint8Array> {
++	async readFile(path: string): Promise<Uint8Array> {
+ 		const r = await this.exec(`base64 < ${q(path)}`);
+ 		if (r.exitCode !== 0) throw new Error(`[flue:islo] readFile ${path}: ${r.stderr}`);
+ 		return Uint8Array.from(Buffer.from(r.stdout.replace(/\s+/g, ''), 'base64'));
+@@ -161,10 +155,6 @@
+ 		return r.stdout.split('\n').filter(Boolean);
+ 	}
+ 
+-	async exists(path: string): Promise<boolean> {
+-		return (await this.exec(`test -e ${q(path)}`)).exitCode === 0;
+-	}
+-
+ 	async mkdir(path: string, options?: { recursive?: boolean }): Promise<void> {
+ 		const r = await this.exec(`mkdir ${options?.recursive ? '-p ' : ''}${q(path)}`);
+ 		if (r.exitCode !== 0) throw new Error(`[flue:islo] mkdir ${path}: ${r.stderr}`);
+@@ -185,11 +175,11 @@
+ export function islo(name: string, options?: IsloAdapterOptions): SandboxFactory {
+ 	const cliPath = options?.cliPath ?? 'islo';
+ 	return {
+-		async createSandbox(request): Promise<SandboxEnvironments> {
++		async createSandbox(request): Promise<ExecutionEnv> {
+ 			const sandboxCwd = options?.cwd ?? '/workspace';
+ 			const driver = new IsloSandboxDriver(name, cliPath);
+-			// `sandboxFromDriver` builds the Pi execution environments over the
+-			// driver, one per working directory, based at `sandboxCwd`.
++			// `sandboxFromDriver` builds the Pi execution environment over the
++			// driver, at `sandboxCwd`.
+ 			return sandboxFromDriver(driver, sandboxCwd).createSandbox(request);
+ 		},
+ 	};
+```

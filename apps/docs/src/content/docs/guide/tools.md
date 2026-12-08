@@ -4,13 +4,13 @@ description: Give agents the ability to call your application code and act on ex
 lastReviewedAt: 2026-07-23
 ---
 
-A **tool** is a function you write, described to the model, that the model may call while it works — look up an order, file a ticket, issue a refund. The model decides _when_ to call; your code decides _what happens_. Where a [skill](/docs/guide/skills/) provides reusable instructions and the [sandbox](/docs/guide/sandboxes/) provides file and command access, a tool executes your application's code.
+A **tool** is a function you write, described to the model, that the model may call while it works: look up an order, file a ticket, or issue a refund. The model decides when to call it, and your code decides what happens. A [skill](/docs/guide/skills/) provides reusable instructions, the [sandbox](/docs/guide/sandboxes/) provides file and command access, and a tool runs your application's code.
 
-This guide covers defining custom tools and mounting them with `useTool`, the file and shell tools a sandbox brings, harness tools, durable tools, conditional tools, approval gates, and protecting what a tool can access.
+This guide covers defining custom tools and mounting them with `useTool`, the file and shell tools a sandbox brings, harness and sandbox tools, replay-safe tools, conditional tools, approval gates, and protecting what a tool can access.
 
 ## Your first tool
 
-A tool definition has four parts: a `name` the model calls it by, a `description` that teaches the model when to use it, an optional `input` schema for its arguments, and a `run` function containing your code. Define it with `defineTool(...)`:
+A tool definition has four parts: a `name` the model calls it by, a `description` that tells the model when to use it, an optional `input` schema for its arguments, and a `run` function containing your code. Define it with `defineTool(...)`:
 
 ```ts title="src/tools/lookup-order.ts"
 import { defineTool } from '@flue/runtime';
@@ -23,7 +23,7 @@ export const lookupOrder = defineTool({
   input: v.object({ orderId: v.string() }),
   async run({ data }) {
     const order = await orders.get(data.orderId);
-    return { output: { status: order.status, eta: order.eta } };
+    return `Order ${data.orderId} is ${order.status}, arriving ${order.eta}.`;
   },
 });
 ```
@@ -42,67 +42,92 @@ export function OrderAssistant() {
 }
 ```
 
-The model reads the tool's name, description, and input schema; when it decides the tool fits, it calls with arguments; Flue validates them against the schema, runs your `run` function, and returns the result to the model.
+The model reads the tool's name, description, and input schema. When it decides the tool fits, it calls the tool with arguments. Flue validates them against the schema, runs your `run` function, and returns the result to the model.
 
-`defineTool(...)` validates the definition and returns it frozen — the natural shape for tools shared across agents from a `src/tools/` directory. For a one-off, `useTool` accepts the same definition object written inline (see the [conditional example below](#conditional-tools)). Either way, every active tool needs a unique name: a duplicate name, or a collision with a framework-reserved name like `task` or `activate_skill`, throws when the tool set is assembled.
+`defineTool(...)` validates the definition and returns it frozen, which suits tools shared across agents from a `src/tools/` directory. For a one-off tool, `useTool` accepts the same definition object written inline (see the [conditional example below](#conditional-tools)). Give each active tool a unique name that doesn't match one of the [built-in tools](#built-in-tools); a clash throws when the agent renders.
 
 ## How a tool call works
 
-**What the model sees.** Each mounted tool is presented to the model as its `name`, its `description`, and its `input` schema (converted to JSON Schema; a tool without an `input` schema presents an empty object). The description is the model's _only_ documentation: state what the tool does, when to use it, and what it returns. Vague descriptions are the most common cause of a tool being called incorrectly or not at all.
+**What the model sees.** Each mounted tool is presented to the model as its `name`, its `description`, and its `input` schema, converted to JSON Schema. A tool without an `input` schema presents an empty object. The description is the model's only documentation for the tool, so state what the tool does, when to use it, and what it returns. Vague descriptions are the most common cause of a tool being called incorrectly or not at all.
 
-**Input.** The `input` schema is a [Valibot](https://valibot.dev) schema and must be a top-level object schema. Model-supplied arguments are parsed by it before `run` executes, and `run` receives the parsed value as `data`, fully typed. When validation fails, `run` is never called — the failure goes back to the model as a tool error so it can correct its arguments and retry.
+**Input.** The `input` schema is any [Standard Schema](https://standardschema.dev) the model can read as JSON Schema: Valibot, Zod, ArkType, or another library that implements [Standard JSON Schema](https://standardschema.dev/json-schema). It must describe an object. The schema validates model-supplied arguments before `run` executes, and `run` receives the validated value as `data`, typed from the schema. When validation fails, `run` is never called, and the failure goes back to the model as a tool error so it can correct its arguments and retry. The same tool with Zod:
 
-**Output.** `run` returns a result envelope, `{ output?, terminate? }`, not a bare value. `output` is the JSON-compatible data (an object, array, string, number — anything JSON-serializable) that's JSON-stringified for the model, and a bare `string` return is shorthand for `{ output: <string> }`. Returning nothing is allowed only when no `output` schema is declared; any other bare return throws. `terminate: true` ends the agent's turn once the current tool batch settles, the same contract `finish`/`give_up` use. Add an optional `output` schema when the returned shape should be typed and validated too:
+```ts
+import { defineTool } from '@flue/runtime';
+import { z } from 'zod';
+import { orders } from '../shared/orders.ts';
+
+export const lookupOrder = defineTool({
+  name: 'lookup_order',
+  description: 'Look up one order by id and return its current status.',
+  input: z.object({ orderId: z.string() }),
+  async run({ data }) {
+    const order = await orders.get(data.orderId);
+    return `Order ${data.orderId} is ${order.status}, arriving ${order.eta}.`;
+  },
+});
+```
+
+**Output.** A string returned from `run` is text for the model. To return more, `run` returns Pi's tool result: `output` holds the content the model reads, as text and image blocks, and `control: { terminate: true }` ends the agent's response after the current round of tool calls, provided every call in that round asks for it. Returning nothing gives the model an empty result.
+
+```ts
+async run({ data }) {
+  const chart = await charts.render(data.metric);
+  return {
+    output: [
+      { type: 'text', text: `Weekly ${data.metric}:` },
+      { type: 'image', data: chart.base64, mimeType: 'image/png' },
+    ],
+  };
+}
+```
+
+**Structured output.** Declare a `structuredOutput` schema when code calls the tool too, such as another tool through Pi's `executeTool` or a code mode script. `run` then returns `{ structuredOutput }`. The schema validates the value, programs receive the validated value typed, and the model reads it as JSON text unless the result also carries `output`:
 
 ```ts
 const checkInventory = defineTool({
   name: 'check_inventory',
   description: 'Check the stock level for one SKU.',
   input: v.object({ sku: v.string() }),
-  output: v.object({ inStock: v.number(), warehouse: v.string() }),
+  structuredOutput: v.object({ inStock: v.number(), warehouse: v.string() }),
   async run({ data }) {
-    return { output: await inventory.lookup(data.sku) };
+    return { structuredOutput: await inventory.lookup(data.sku) };
   },
 });
 ```
 
-**Errors.** A throw inside `run` does not crash the agent. It becomes an error result the model sees, so it can retry, try another approach, or tell the user. Throw (or return a descriptive failure value) rather than swallowing errors — the model can only respond to failures it can see.
+**Errors.** A throw inside `run` becomes an error result the model sees, so it can retry, try another approach, or tell the user. The agent keeps running. To report a failure without throwing, return `isError: true` with `output` describing what went wrong.
 
 **The rest of the context.** Alongside `data`, every `run` receives:
 
-- `signal` — an `AbortSignal` for the call. Pass it to your own async work so a cancelled tool call stops promptly. A `run` that ignores the signal cannot wedge the agent: when the signal fires, the runtime abandons the await — the call fails with an `AbortError` saying the work may still be running, and the orphaned promise's eventual result is discarded.
-- `log` — progress logging (`log.info(...)`, `log.warn(...)`, `log.error(...)`) for long-running tools. Lines stream into the conversation as events your application can observe; they are not part of the result and the model never sees them.
-- `toolCallId` — the id of this specific call, the same id carried on the call's conversation events. Use it to correlate side effects with the call that raised them.
+- `context` is the call as a Pi context. Pass it to [`sandbox`](#harness-tools) methods, and pass `context.abortSignal` to your own async work so a cancelled call stops promptly. The call settles when `run` settles, so a `run` that ignores the abort keeps an abort, and the instance's shutdown, waiting until it returns.
+- `log` logs progress (`log.info(...)`, `log.warn(...)`, `log.error(...)`) to the instance logger. The model never sees it.
+- `toolCallId` is the id of this specific call, the same id the client sees on the tool call. Providers can reuse call ids within a conversation, so don't key durable side effects on it.
+- `taskId` is the id of the Pi task running this call. It is unique to the call and stays the same when the call runs again after a crash, so derive dispatch request ids and other deduplication keys from it.
 
-Optional flags on the definition extend the context further: `harness: true` adds `harness` and `durable: true` adds `step`, both covered below. The full contract lives in the [`defineTool` reference](/docs/reference/agent-api/#definetool).
+Optional flags on the definition extend the context: `harness: true` adds `harness`, `sandbox: true` adds `sandbox`, and `replay: 'safe'` adds Pi's `memo`. All three are covered below. The full contract is in the [Agent API reference](/docs/reference/agent-api/).
 
 ## Built-in tools
 
-An agent with a [sandbox](/docs/guide/sandboxes/) gains a standard set of built-in tools that operate on it (without one, these tools aren't in the set — the model can't call what isn't there):
+An agent with a [sandbox](/docs/guide/sandboxes/) gains Pi's coding tools, which operate on it. An agent without a sandbox has none of these tools.
 
-| Tool    | What it does                                                         |
-| ------- | -------------------------------------------------------------------- |
-| `read`  | Read a file (truncated to 2000 lines or 50KB; supports offset/limit) |
-| `write` | Write a file, creating it and parent directories as needed           |
-| `edit`  | Edit a file by exact text replacement                                |
-| `bash`  | Execute a shell command and return stdout/stderr                     |
-| `grep`  | Search file contents for a regex pattern                             |
-| `glob`  | Find files by filename pattern                                       |
+- `read` reads a file, with offset and limit for large files.
+- `write` writes a file, creating it and its parent directories as needed.
+- `edit` edits a file by exact text replacement.
+- `bash` runs a shell command and returns its output.
 
-Each tool's parameters, truncation limits, and error behavior are documented in [Agent Behavior — Built-in tools](/docs/reference/agent-behavior/#built-in-tools).
+Each tool's parameters, truncation limits, and error behavior are documented in the [Agent Behavior reference](/docs/reference/agent-behavior/).
 
-On top of these, the framework adds its own tools when the capability exists: `task` for [subagent delegation](/docs/guide/subagents/) (always present), `activate_skill` when the agent has [skills](/docs/guide/skills/), and `read_skill_resource` when a skill packages resource files. These names are reserved — a custom tool can't take them.
-
-A sandbox adapter can replace this set with its own — see [Sandbox-provided tools](/docs/guide/sandboxes/#sandbox-provided-tools) and [`SandboxToolFactory`](/docs/reference/sandbox-api/#sandboxtoolfactory) in the Sandbox Adapter API.
+Flue adds its own tools when the matching capability exists: `task` when the agent declares [subagents](/docs/guide/subagents/), `activate_skill` when the agent has [skills](/docs/guide/skills/), and `read_skill_resource` when a skill packages resource files.
 
 ## Harness tools
 
-An ordinary tool is a pure function of its input: data in, result out. Declare `harness: true` when a tool needs to reach back into the agent's own runtime — its sandbox, or the model itself. The `run` function then receives `harness`, the tool's interface to both:
+An ordinary tool is a function of its input: data in, result out. Two flags connect a tool to the agent's own runtime, and each adds one parameter to `run`:
 
-- `harness.sandbox` — the agent's live environment: `readFile`, `writeFile`, `exec`, and the other [sandbox verbs](/docs/reference/agent-api/#harnesssandbox), touched directly with no conversation record. Throws when the agent declared no [sandbox](/docs/guide/sandboxes/).
-- `harness.prompt(text, options?)` — run a model operation in the harness's own scratch conversation. Repeated calls continue it, so a later prompt sees what earlier calls established. Pass `options.result` (a Valibot schema) to require validated structured data, or `options.tools` to offer extra tools for just that operation.
+- `sandbox: true` adds `sandbox`, the agent's live environment. Its methods, such as `readTextFile`, `writeFile`, and `exec`, take the call's `context` and return a result object. Reading `sandbox` throws when the agent declared no [sandbox](/docs/guide/sandboxes/).
+- `harness: true` adds `harness`. `harness.prompt(text, options?)` runs a model call in a scratch conversation that belongs to this tool call. Repeated calls continue it, so a later prompt sees what earlier calls established. Pass `options.result` (a schema, as for `input`) to require validated structured data.
 
-A harness tool can stage inputs, run focused model work, and validate the result behind one tool call:
+A harness prompt is bare. It does not carry the agent's instructions, skills, subagents, or tools, so pass everything the model needs in the prompt text:
 
 ```ts title="src/tools/review-contract.ts"
 import { defineTool } from '@flue/runtime';
@@ -116,26 +141,92 @@ export const reviewContract = defineTool({
   input: v.object({ contract: v.string() }),
   harness: true,
   async run({ harness, data }) {
-    await harness.sandbox.writeFile('contract.md', data.contract);
     const { data: report } = await harness.prompt(
-      'Review contract.md for non-standard terms and assess the risk.',
+      `Review this contract for non-standard terms and assess the risk.\n\n${data.contract}`,
       { result: Report },
     );
-    return { output: report };
+    return JSON.stringify(report);
   },
 });
 ```
 
-Harness invocations are scoped to the tool call: the harness materializes when the call runs and closes when it settles. They count against the delegation-depth cap, and any child conversations they open are retained on the parent conversation for inspection — the same accounting a delegated [subagent](/docs/guide/subagents/) uses. Because a harness only exists inside an agent session, `harness: true` tools never run standalone; tools without the flag cannot reach the runtime at all. See the [Harness reference](/docs/reference/agent-api/#harness) for the full surface.
+To read or write sandbox files, call `sandbox` directly. Each method returns a result with `ok` set to `true` and a `value`, or `ok` set to `false` and an `error`:
 
-## Durable tools
+```ts title="src/tools/read-config.ts"
+import { defineTool } from '@flue/runtime';
 
-When a process crashes mid-turn, Flue recovers the conversation from its durable records — but an ordinary tool call that was in flight is _not_ re-executed. The runtime can't know which side effects already happened, so the interrupted call settles with an unknown-outcome error and the model continues from there.
+export const readConfig = defineTool({
+  name: 'read_config',
+  description: 'Read the project configuration file.',
+  sandbox: true,
+  async run({ sandbox, context }) {
+    const result = await sandbox.readTextFile('config.json', context);
+    if (!result.ok) throw new Error(`Could not read config.json: ${result.error.message}`);
+    return result.value;
+  },
+});
+```
 
-For work that must complete — a payment, a multi-step sync, a provisioning job — declare the tool `durable: true`. That opts it into a different contract: `run` receives `step`, and every side effect goes through `step.do(name, fn)`:
+`sandbox.exec` streams a command's output through `onOutput` and resolves with its exit code. To collect stdout, append each chunk:
+
+```ts title="src/tools/list-files.ts"
+import { defineTool } from '@flue/runtime';
+
+export const listFiles = defineTool({
+  name: 'list_files',
+  description: 'List the files in the workspace.',
+  sandbox: true,
+  async run({ sandbox, context }) {
+    let stdout = '';
+    const result = await sandbox.exec(
+      'ls -la',
+      {
+        onOutput(text, _context, info) {
+          if (info.stream === 'stdout') stdout += text;
+        },
+      },
+      context,
+    );
+    if (!result.ok) throw new Error(`Could not run ls: ${result.error.message}`);
+    return `Exit code ${result.value.exitCode}:\n${stdout}`;
+  },
+});
+```
+
+A tool that declares both flags gives its prompts the sandbox's tools, the same `read`, `write`, `edit`, and `bash` the agent has, acting on the same sandbox:
+
+```ts title="src/tools/summarize-changes.ts"
+import { defineTool } from '@flue/runtime';
+
+export const summarizeChanges = defineTool({
+  name: 'summarize_changes',
+  description: 'Summarize the uncommitted changes in the workspace.',
+  harness: true,
+  sandbox: true,
+  async run({ harness }) {
+    const { text } = await harness.prompt(
+      'Run `git diff` and summarize the changes in three bullet points.',
+    );
+    return text;
+  },
+});
+```
+
+When a job needs more than a bare model call, such as instructions of its own, skills, or custom tools, give it to a [subagent](/docs/guide/subagents/) instead.
+
+Tools with either flag run only inside an agent. Tools without them cannot reach the runtime. See the [Agent API reference](/docs/reference/agent-api/) for the full harness and sandbox surface.
+
+## Replay-safe tools
+
+When a process crashes during a tool call, the conversation recovers from storage, and an ordinary tool call that was running is not run again. The runtime can't know which side effects already happened, so the interrupted call settles as an error result that tells the model it was interrupted, and the model continues from there.
+
+For work that must complete, such as a payment, a multi-step sync, or a provisioning job, declare the tool with Pi's `replay: 'safe'` (the default is `'unsafe'`). Recovery then runs the whole call again, and `run` receives Pi's `memo`: named values saved with the call, which a rerun reads to skip work an earlier run finished. `memo(name, context)` reads a value, and `memo(name, candidate, context)` saves `candidate` unless the name already has a value and returns the saved one.
+
+The [`pi-durable-steps`](https://www.npmjs.com/package/pi-durable-steps) package builds run-once steps on `memo`. Pass it the tool's run context:
 
 ```ts title="src/tools/provision-workspace.ts"
 import { defineTool } from '@flue/runtime';
+import { createSteps } from 'pi-durable-steps';
 import * as v from 'valibot';
 import { billing, projects, DEFAULT_PROJECTS } from '../shared/provisioning.ts';
 
@@ -143,31 +234,25 @@ export const provisionWorkspace = defineTool({
   name: 'provision_workspace',
   description: 'Provision a customer workspace: create the tenant, then seed each default project.',
   input: v.object({ customerId: v.string() }),
-  durable: true,
-  async run({ data, step }) {
-    const tenant = await step.do('create-tenant', () => billing.createTenant(data.customerId));
+  replay: 'safe',
+  async run(ctx) {
+    const step = createSteps(ctx, ctx.context);
+    const tenant = await step.do('create-tenant', () => billing.createTenant(ctx.data.customerId));
     for (const project of DEFAULT_PROJECTS) {
       await step.do(`seed:${project.name}`, () => projects.seed(tenant.id, project));
     }
-    return { output: { tenantId: tenant.id, projects: DEFAULT_PROJECTS.length } };
+    return `Provisioned tenant ${tenant.id} with ${DEFAULT_PROJECTS.length} projects.`;
   },
 });
 ```
 
-`step.do(name, fn)` runs `fn` once per name for the tool call and durably records its returned value before resolving. When an interruption strikes mid-run, recovery re-executes the whole call: completed steps return their recorded values without running again, and execution continues from the first step that never finished. If the crash landed between `create-tenant` and the third `seed:` step above, the re-run replays the tenant and the first two seeds from their records and picks up at the third.
+`step.do(name, fn)` runs `fn` and saves its returned value in a memo. On a rerun, finished steps return their saved values without running, and execution continues from the first step that never finished. Code outside steps runs again, so keep it cheap and free of side effects. A step can still run twice when a crash lands between it finishing and its value being saved, so make each effect idempotent. The package README covers the full rules.
 
-Four rules:
-
-- **Everything effectful goes in a step.** Code between steps re-executes on recovery, so keep it cheap and effect-free — derive values, branch, loop.
-- **Names identify the work.** Derive them deterministically (`seed:${project.name}`), never from randomness or timing. Reusing a name within one call throws.
-- **Values are JSON and should stay small.** Store large artifacts in the sandbox and record a pointer.
-- **Steps are exactly-once-recorded, at-least-once-executed.** A crash in the narrow window between a step finishing and its record landing re-runs that one step, so steps around external effects should be individually idempotent.
-
-Step records are operational bookkeeping: the model sees only the tool's final result, and step progress surfaces live as the call's log events. A thrown error is not an interruption — like any tool, a durable tool that throws settles the call as a tool error the model sees, and nothing retries automatically. Steps are scoped to one call: when the model invokes the tool again, they run fresh. The flags compose — a `durable: true, harness: true` tool receives both `step` and `harness`; wrap `harness.prompt(...)` in a step so recovery doesn't re-prompt. See [Durability](/docs/guide/durability/#durable-tools-and-stepdo) for how this fits the wider recovery model.
+Saving a memo first saves the call's pending [`usePersistentState`](/docs/guide/agent-hooks/#persisted-state) writes, so a rerun that skips finished work keeps the state it wrote. The model sees only the tool's final result, and a thrown error is a normal tool failure that nothing retries automatically. Memos belong to one call, so a new invocation of the tool starts with none. See [Durability](/docs/guide/durability/) for how this fits the wider recovery model.
 
 ## Bounded tools
 
-A tool whose internals hang — a transport that never observes its abort signal, an unbounded response-body read, a wedged SDK call — can silently consume an entire submission's durability budget while every turn around it looks healthy. Declare `timeoutMs` to bound one call:
+A tool whose upstream can hang, such as a slow API or a stuck SDK call, can hold up the agent's response indefinitely. Compose a deadline with the call's abort signal to bound one call:
 
 ```ts title="src/tools/lookup-catalog.ts"
 import { defineTool } from '@flue/runtime';
@@ -177,19 +262,87 @@ export const lookupCatalog = defineTool({
   name: 'lookup_catalog',
   description: 'Query the upstream catalog API.',
   input: v.object({ sku: v.string() }),
-  timeoutMs: 15_000,
-  async run({ data, signal }) {
+  async run({ data, context }) {
+    const deadline = AbortSignal.timeout(15_000);
+    const signal = context.abortSignal
+      ? AbortSignal.any([context.abortSignal, deadline])
+      : deadline;
     const response = await fetch(`https://catalog.example.com/${data.sku}`, { signal });
-    // …
+    return await response.text();
   },
 });
 ```
 
-When the deadline expires, the harness aborts the tool's `context.signal` (signal-aware code can clean up), settles the call with a `ToolTimeoutError` — surfaced to the model as the tool's error result, distinct from a thrown tool error — and discards the abandoned run's late settlement. The conversation continues: the model sees `Tool "<name>" timed out after <ms>ms` and can retry or change approach, while the submission's [durability timeout](/docs/guide/durability/) remains the outer backstop. A host abort (a session abort, a deployment) still lands as an abort, not a timeout.
+The composed signal fires on the deadline or when the call is aborted, such as by a conversation abort. When `fetch` rejects on the deadline, the model sees the error as the tool's result and can retry or change approach.
+
+## Repeated failures
+
+A model that keeps retrying a failing tool, with arguments that don't validate or against an upstream that stays down, can spend many rounds on it. `useModel()`'s `maxTurns` option bounds the tool rounds one response takes:
+
+```ts title="src/agents/support.ts"
+'use agent';
+import { useModel } from '@flue/runtime';
+
+export function Support() {
+  useModel('anthropic/claude-sonnet-4-6', { maxTurns: 20 });
+  return 'You handle order support.';
+}
+```
+
+The round that reaches the limit runs its tools, and then the response ends without an answer: the message's reply is `unanswered` with reason `turn_limit`. The limit counts every tool round, failing or not, and delegates inherit it. The next message starts a new response with the count at zero.
+
+The limit is a hard stop, so the caller gets no answer. To give the model a chance to answer with what it has before that, a [Pi extension](/docs/guide/agent-hooks/#pi-extensions) can steer it off a tool that keeps failing. This one counts each tool's error results since the newest user message, and once a tool has failed twice, it adds an instruction to the model's next request:
+
+```ts title="src/agents/support.ts"
+'use agent';
+import { useExtension, useModel } from '@flue/runtime';
+import { defineExtension, GenerationTask, hook } from '@earendil-works/pi-durable';
+
+const MAX_FAILURES = 2;
+
+const failureBudget = defineExtension({
+  name: 'failure-budget',
+  hooks: [
+    hook(GenerationTask, {
+      beforeRequest({ messages }) {
+        const start = messages.findLastIndex((message) => message.role === 'user');
+        const failures = new Map<string, number>();
+        for (const message of messages.slice(start + 1)) {
+          if (message.role === 'toolResult' && message.isError) {
+            failures.set(message.toolName, (failures.get(message.toolName) ?? 0) + 1);
+          }
+        }
+        const spent = [...failures]
+          .filter(([, count]) => count >= MAX_FAILURES)
+          .map(([name]) => name);
+        if (spent.length === 0) return undefined;
+        return {
+          messages: [
+            ...messages,
+            {
+              role: 'user',
+              content: `Stop calling ${spent.join(', ')}: it failed ${MAX_FAILURES} times. Answer with what you have.`,
+              timestamp: Date.now(),
+            },
+          ],
+        };
+      },
+    }),
+  ],
+});
+
+export function Support() {
+  useModel('anthropic/claude-sonnet-4-6', { maxTurns: 20 });
+  useExtension(failureBudget);
+  return 'You handle order support.';
+}
+```
+
+`beforeRequest` changes the messages for that one request only, so the instruction never enters the stored conversation. It counts failures of every kind, including arguments that fail the tool's `input` schema. The instruction is a steer, and the model can still call the tool; `maxTurns` ends the response if it does not stop.
 
 ## Conditional tools
 
-The agent function re-renders before every model call, and each render declares its tool set from scratch. That makes a tool's _presence_ just another piece of program logic: wrap `useTool` in a condition, and the tool exists only in the renders where the condition holds. Gate it on [persistent state](/docs/guide/agent-hooks/#persisted-state) and the agent can unlock its own capabilities:
+The agent function re-renders when its inputs change, such as a persistent state write, and each render declares its tool set from scratch. Wrap `useTool` in a condition, and the tool exists only in the renders where the condition holds. Gate it on [persistent state](/docs/guide/agent-hooks/#persisted-state) and the agent can unlock its own capabilities:
 
 ```ts title="src/agents/release-manager.ts"
 'use agent';
@@ -219,22 +372,22 @@ export function ReleaseManager() {
 }
 ```
 
-Until an operator approves, `publish_release` doesn't exist — an unmounted tool can't be called, a stronger guarantee than an instruction not to use it. When the set changes between renders, the runtime announces the delta to the model in a `resources` signal at the next turn boundary ("New tool available: …"), keeping the transcript coherent. See [Dynamic resources](/docs/reference/agent-api/#dynamic-resources) for exactly how changes are narrated.
+Until an operator approves, `publish_release` isn't mounted, and the model can't call a tool that isn't mounted. An instruction not to use a tool gives a weaker guarantee. Each change to the tool set is recorded in the conversation, so the model's view of its tools stays consistent with the transcript.
 
-> **Note:** Changing the tool set rewrites the provider's tools array, which invalidates its prompt cache, so gate tools on state that changes rarely. The exception is a tool unlocked by a completed tool call, the way `record_approval` unlocks `publish_release` here: current Anthropic models (except Haiku) load its definition at the point in the conversation where it appeared, and the cache survives.
+> **Note:** Changing the tool set can invalidate the provider's prompt cache, so gate tools on state that changes rarely.
 
-Tools built this way pair naturally with [custom hooks](/docs/guide/agent-hooks/#custom-hooks): a `useEscalation()` hook that bundles the gate, the tools, and the matching instructions can be shared across every agent that needs the same behavior.
+Conditional tools pair well with [custom hooks](/docs/guide/agent-hooks/#custom-hooks): a `useEscalation()` hook that bundles the gate, the tools, and the matching instructions can be shared across every agent that needs the same behavior.
 
 ## Approval gates
 
-A conditional tool unlocks a whole _capability_. Sometimes you need a person to approve one specific call — this refund, this release, these arguments — before it runs. Flue has no built-in approval API; this section shows a pattern built from the hooks above that you can copy and adapt.
+A conditional tool unlocks a whole capability. Sometimes a person must approve one specific call, with its specific arguments, before it runs. Flue has no built-in approval API, and this section shows a pattern built from the hooks above that you can copy and adapt.
 
-Don't make a tool's `run` wait for a person. While a tool call is running, the agent's response is still in progress, and a new message only joins it at a turn boundary, so the approval could never arrive. The wait would also count against the submission's [durability timeout](/docs/guide/durability/#retry-budget-and-timeout), and an interrupted call is not re-run. Instead, record the request and end the response. The decision arrives later as its own message, and the agent runs the stored call then:
+Don't make a tool's `run` wait for a person. While a tool call is running, the agent's response is still in progress, and an interrupted ordinary call is not run again. Record the request and end the response instead. The decision arrives later as its own message, and the agent runs the stored call then:
 
-1. The model calls the tool. `run` saves the exact arguments in [persistent state](/docs/guide/agent-hooks/#persisted-state), keyed by the call's `toolCallId`, and returns a `pending_approval` result with `terminate: true`. The response ends and the conversation goes idle — no process waits for anyone.
-2. Your application shows the request to a person: a card in your UI, a button in a chat channel.
+1. The model calls the tool. `run` saves the exact arguments in [persistent state](/docs/guide/agent-hooks/#persisted-state), keyed by the call's `taskId`, and returns a `pending_approval` result with `control: { terminate: true }`. The response ends and the conversation goes idle.
+2. Your application shows the request to a person, such as a card in your UI or a button in a chat channel.
 3. A trusted route delivers the decision into the conversation as a signal.
-4. A [`useAgentStart`](/docs/reference/agent-hooks-api/#useagentstart) callback, which runs before the model reads that signal, executes the stored arguments on approval — not whatever the model might send next time — and appends the outcome for the model to read.
+4. A [`useAgentStart`](/docs/guide/agent-hooks/#event-hooks) callback, which runs before the model reads that signal, executes the stored arguments on approval and appends the outcome for the model to read. The model never re-sends the arguments.
 
 The gate as a custom hook:
 
@@ -263,15 +416,22 @@ export function useApprovalGate<TInput extends v.GenericSchema<Record<string, un
     name: gate.name,
     description: `${gate.description} Some calls need operator approval before they run.`,
     input: gate.input,
-    async run({ data, toolCallId }) {
+    async run({ data, taskId }) {
+      // The task id is unique to this call in the instance, unlike the provider's call id.
+      const approvalId = String(taskId);
       if (gate.needsApproval && !gate.needsApproval(data)) {
-        return { output: { status: 'executed', result: await gate.execute(data, toolCallId) } };
+        return JSON.stringify({ status: 'executed', result: await gate.execute(data, approvalId) });
       }
       setPending((previous) => ({
         ...previous,
-        [toolCallId]: { args: data, requestedAt: new Date().toISOString() },
+        [approvalId]: { args: data, requestedAt: new Date().toISOString() },
       }));
-      return { output: { status: 'pending_approval', approvalId: toolCallId }, terminate: true };
+      return {
+        output: [
+          { type: 'text', text: JSON.stringify({ status: 'pending_approval', approvalId }) },
+        ],
+        control: { terminate: true },
+      };
     },
   });
 
@@ -309,7 +469,7 @@ export function useApprovalGate<TInput extends v.GenericSchema<Record<string, un
 }
 ```
 
-An agent mounts it like any custom hook. Here prereleases publish immediately and stable releases wait for approval:
+An agent mounts it like any custom hook. Here, prereleases publish immediately and stable releases wait for approval:
 
 ```ts title="src/agents/release-manager.ts"
 'use agent';
@@ -336,7 +496,7 @@ export function ReleaseManager() {
 }
 ```
 
-The decision comes in through a route you control, not straight from the browser into the conversation: anyone who can post to the conversation could otherwise approve calls. The route authenticates the approver, then [`dispatch`es](/docs/guide/building-agents/#dispatch) the signal. Keying the dispatch on the approval id means the first decision wins — a second, different decision for the same request is rejected with a `409`:
+Deliver the decision through a route you control. If the browser could post the decision straight into the conversation, anyone who can reach the conversation could approve calls. The route authenticates the approver, then [`dispatch`es](/docs/guide/building-agents/#dispatch) the signal. Keying the dispatch on the approval id means a repeated decision for the same request returns the first decision's receipt and delivers nothing new:
 
 ```ts title="src/app.ts"
 import { dispatch } from '@flue/runtime';
@@ -364,7 +524,7 @@ app.post('/api/approvals/:conversationId', async (c) => {
       body: `${operator.name} chose "${decision}" for ${approvalId}.`,
       attributes: { approvalId, decision, approver: operator.name },
     },
-    idempotencyKey: `approval:${approvalId}`,
+    requestId: `approval:${approvalId}`,
   });
 
   return c.json(receipt, 202);
@@ -375,24 +535,29 @@ export default app;
 
 A [channel](/docs/guide/channels/) handles its provider's button-click webhook the same way: verify it, then dispatch the same signal.
 
-On the client, a pending request is an ordinary `dynamic-tool` part whose `output.status` is `pending_approval`. The part's `input` holds the arguments to show the approver. The decision signal carries `approvalId` in its attributes, so a request is decided once a message with that attribute appears:
+On the client, a pending request is a tool call on an assistant message whose result text is the `pending_approval` JSON. The call's `args` hold the arguments to show the approver. The decision signal carries `approvalId` in its attributes, so a request is decided once a user message with that attribute appears:
 
 ```tsx title="src/ui/Approvals.tsx"
-import { type FlueConversationMessage, useFlueAgent } from '@flue/react';
+import { type ConversationSnapshotMessage, useFlueAgent } from '@flue/react';
 
-function pendingApprovals(messages: FlueConversationMessage[]) {
+function pendingApprovals(messages: ConversationSnapshotMessage[]) {
   const decided = new Set(
-    messages.flatMap((message) => message.signal?.attributes?.approvalId ?? []),
-  );
-  return messages.flatMap((message) =>
-    message.parts.flatMap((part) =>
-      part.type === 'dynamic-tool' &&
-      part.state === 'output-available' &&
-      (part.output as { status?: string } | null)?.status === 'pending_approval' &&
-      !decided.has(part.toolCallId)
-        ? [{ approvalId: part.toolCallId, toolName: part.toolName, input: part.input }]
+    messages.flatMap((message) =>
+      message.type === 'user' && message.message.kind === 'signal'
+        ? (message.message.attributes?.approvalId ?? [])
         : [],
     ),
+  );
+  return messages.flatMap((message) =>
+    message.type !== 'assistant'
+      ? []
+      : message.tools.flatMap((tool) => {
+          const text = tool.result?.content.find((part) => part.type === 'text')?.text;
+          const pending = text?.includes('"status":"pending_approval"');
+          return pending && !decided.has(tool.callId)
+            ? [{ approvalId: tool.callId, toolName: tool.name, args: tool.args }]
+            : [];
+        }),
   );
 }
 
@@ -409,10 +574,10 @@ export function Approvals({ conversationId }: { conversationId: string }) {
 
   return (
     <ul>
-      {pendingApprovals(agent.messages).map(({ approvalId, toolName, input }) => (
+      {pendingApprovals(agent.messages).map(({ approvalId, toolName, args }) => (
         <li key={approvalId}>
           <code>{toolName}</code>
-          <pre>{JSON.stringify(input, null, 2)}</pre>
+          <pre>{JSON.stringify(args, null, 2)}</pre>
           <button onClick={() => decide(approvalId, 'approve')}>Approve</button>
           <button onClick={() => decide(approvalId, 'deny')}>Deny</button>
         </li>
@@ -422,21 +587,21 @@ export function Approvals({ conversationId }: { conversationId: string }) {
 }
 ```
 
-Things to keep in mind when adapting the pattern:
+Keep these points in mind when adapting the pattern:
 
-- **Make `execute` idempotent.** `useAgentStart` callbacks are at-least-once: a crash while one runs re-runs it on the next attempt. Pass `approvalId` to the external system as an idempotency key, as `releases.publish` does above.
-- **The request ends the response without a reply.** `terminate: true` stops the model before it writes any text, so the approval card is what the user sees. Leave `terminate` off if you'd rather the model say it is waiting; the call still won't run until approved.
-- **Decide what happens with no person present.** A conversation started by a [schedule](/docs/guide/schedules/) or a webhook may have nobody watching. Use `needsApproval`, or a check on `useDelivery()`, to deny or skip those calls rather than leaving them pending.
+- **Make `execute` idempotent.** A failure while the decision is being admitted can make the route retry it, which runs `execute` again. Pass `approvalId` to the external system as an idempotency key, as `releases.publish` does above.
+- **The request ends the response without a reply.** `control: { terminate: true }` stops the model before it writes any text, so the approval card is what the user sees. A tool the model calls in parallel in the same round keeps the response going, and the model replies anyway. Leave `control` off if you'd rather the model say it is waiting. The call still won't run until approved.
+- **Decide what happens with no person present.** A conversation started by a [schedule](/docs/guide/schedules/) or a webhook may have nobody watching. Use `needsApproval`, or a check on `useDelivery()`, to deny or skip those calls instead of leaving them pending.
 - **Requests don't expire on their own.** They stay in persistent state until decided. To expire them, have a scheduled job dispatch a `deny` decision for requests older than your limit.
 - **The transcript records two steps.** The original tool call keeps its `pending_approval` result, and the real outcome arrives later as a `tool-approval-result` signal.
 
-[MCP tool annotations](/docs/guide/mcp/) such as `destructiveHint` can feed `needsApproval` for tools from a server you trust. They are hints supplied by the server, so use them to require approval, never to skip it.
+Tools from an MCP server have no `run` of yours to put this check in. Gate them with a Pi extension hook instead; see [Gate MCP tool calls](/docs/guide/mcp/#gate-mcp-tool-calls).
 
 ## Protect access
 
-A tool's arguments are model-selected inputs, not an authorization boundary. Your application should decide which customer, account, repository, or credential a tool can use, then let the model select only values within that boundary.
+A tool's arguments are values the model selected, and they are no authorization boundary. Your application decides which customer, account, repository, or credential a tool can use, and the model selects only values within that boundary.
 
-For an agent that receives dispatched, per-customer events — a support-system webhook, a chat platform message — carry the authorized identifier your application already validated in the delivered signal's `attributes`, and read it with `useDelivery()` rather than trusting a model-supplied value:
+For an agent that receives dispatched, per-customer events, such as a support-system webhook or a chat platform message, put the identifier your application already validated in the delivered signal's `attributes`. Read it with `useDelivery()` instead of trusting a model-supplied value:
 
 ```ts title="src/agents/customer-orders.ts"
 'use agent';
@@ -463,18 +628,18 @@ export function CustomerOrders() {
 }
 ```
 
-The model may choose an order ID to look up, but it cannot choose the customer used in the query — `customerId` comes from the delivered signal's `attributes`, set by the trusted code that called `dispatch(...)`. Your route or dispatching code must still verify the caller before attaching that identifier; see [Agents](/docs/guide/building-agents/) and [Routing](/docs/guide/routing/).
+The model may choose an order ID to look up, and the customer used in the query comes from the delivered signal's `attributes`, set by the trusted code that called `dispatch(...)`. Your route or dispatching code must still verify the caller before attaching that identifier. See [Agents](/docs/guide/building-agents/) and [Routing](/docs/guide/routing/).
 
-The same principle applies everywhere a tool touches something the model shouldn't select: inside a [harness tool](#harness-tools), and in tools that wrap a provider SDK, where trusted code binds the token, repository, or destination — through a closure or configuration — and the tool exposes only the narrow action. See [Use provider SDKs](/docs/guide/channels/#use-provider-sdks) in the Channels guide for that pattern; avoid generic provider tools that expose arbitrary destinations or API methods unless the application has an explicit authorization design for them.
+The same principle applies everywhere a tool touches something the model shouldn't select, including [harness tools](#harness-tools) and tools that wrap a provider SDK. There, trusted code binds the token, repository, or destination through a closure or configuration, and the tool exposes only the narrow action. See [Use provider SDKs](/docs/guide/channels/#use-provider-sdks) in the Channels guide for that pattern. Avoid generic provider tools that expose arbitrary destinations or API methods unless the application has an explicit authorization design for them.
 
 ## Connect MCP servers
 
-Remote [MCP](https://modelcontextprotocol.io) servers plug into this same tool set: `useMcpConnection(...)` declares a server, and the runtime mounts its tools as `mcp__<server>__<tool>` entries alongside your `useTool` mounts. See the [MCP guide](/docs/guide/mcp/) for connecting, choosing which tools to mount, authentication, and connecting at module scope.
+Remote [MCP](https://modelcontextprotocol.io) servers add tools to the same tool set: `useMcpConnection(...)` declares a server, and the runtime mounts its tools as `mcp__<server>__<tool>` entries alongside your `useTool` mounts. See the [MCP guide](/docs/guide/mcp/) for connecting, choosing which tools to mount, authentication, and gating calls.
 
 ## Next steps
 
-- [Agent Hooks](/docs/guide/agent-hooks/) — the hook model that `useTool` belongs to, including persistent state and custom hooks.
-- [Agent API](/docs/reference/agent-api/) — the full `defineTool`, `useTool`, `ToolContext`, and harness contracts.
-- [Sandboxes](/docs/guide/sandboxes/) — the environment that brings the built-in file and shell tools.
-- [Subagents](/docs/guide/subagents/) — delegate focused work through the built-in `task` tool.
-- [Durability](/docs/guide/durability/) — how conversations, state, and durable tool steps are recovered.
+- [Agent Hooks](/docs/guide/agent-hooks/): the hook model that `useTool` belongs to, including persistent state and custom hooks.
+- [Agent API](/docs/reference/agent-api/): the full `defineTool`, `useTool`, `ToolContext`, and harness contracts.
+- [Sandboxes](/docs/guide/sandboxes/): the environment that brings the built-in file and shell tools.
+- [Subagents](/docs/guide/subagents/): delegate focused work through the built-in `task` tool.
+- [Durability](/docs/guide/durability/): how conversations, state, and replay-safe tools are recovered.

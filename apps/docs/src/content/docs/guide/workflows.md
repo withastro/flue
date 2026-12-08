@@ -1,29 +1,27 @@
 ---
 title: Workflows
-description: Driving agents from programs — one-shot CLI runs and CI jobs, standalone scripts, the SDK, and durable workflows.
+description: Drive agents from programs, including one-shot CLI runs and CI jobs, standalone scripts, the SDK, and durable workflows.
 lastReviewedAt: 2026-07-21
 ---
 
-In Flue, a workflow is any script or program that runs an agent. Workflows are not a Flue feature per se — they are just a useful pattern we've found for referring to all of the different ways that you might use Flue to build scripted automations outside of the usual deployed "chatbot" agent experience.
+A workflow is any script or program that runs an agent, such as a CI job, a cron script, or a multi-step orchestration. Flue has no workflow API of its own, and workflows use the same CLI, JavaScript API, and SDK as the rest of your application.
 
-To learn how to deploy an agent, visit the [Deploy](/docs/guide/deploy/) guide.
+This guide covers one-shot `flue run` invocations, standalone scripts, the Flue Agent SDK, and durable workflows. To learn how to deploy an agent, see the [Deploy](/docs/guide/deploy/) guide.
 
 ## Choosing an approach
 
-The right approach to programmable automations will usually depend on where the code runs and what it needs back from the run:
+The right approach depends on where the code runs and what it needs back from the agent:
 
-| Approach                                  | When to use it                                                                                                                                                                          |
-| ----------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [`flue run`](#flue-run)                   | You need to initialize and prompt a local agent from the terminal. Best for CI workflows.                                                                                               |
-| [The Flue JS API](#the-flue-js-api)       | You need to initialize and control a local agent from Node.js. Best for local scripting, cron jobs, etc.                                                                                |
-| [The Flue Agent SDK](#the-flue-agent-sdk) | You need to initialize and control a hosted agent over HTTP. Best for talking (or listening) to deployed production agents.                                                             |
-| [Durable Workflows](#durable-workflows)   | You need to initialize and control a hosted agent from a hosted runtime, and need durability guarantees. Best for multi-step orchestration and products that must survive interruption. |
+- [`flue run`](#flue-run) prompts a local agent from the terminal, which suits CI jobs.
+- [The Flue JS API](#the-flue-js-api) runs and controls agents from a Node.js process, which suits local scripts and cron jobs.
+- [The Flue Agent SDK](#the-flue-agent-sdk) talks to a deployed agent over HTTP.
+- [Durable workflows](#durable-workflows) drive agents from a workflow engine whose steps survive interruption, which suits multi-step orchestration.
 
-These approaches are not mutually exclusive: a durable workflow will use the same `start()` and `init()` API as a standalone Node.js script, and a CI job wraps the same `flue run` command you'd type in a terminal.
+The approaches combine: a durable workflow uses the same `init()` API as a standalone Node.js script, and a CI job wraps the same `flue run` command you'd type in a terminal.
 
 ## `flue run`
 
-The smallest workflow is a single [`flue run`](/docs/cli/run/) invocation. It loads the agent module in the local process, submits one message, prints the final reply to stdout, and exits when the run settles — the exit code reports success or failure.
+The smallest workflow is a single [`flue run`](/docs/cli/run/) invocation. It loads the agent module in the local process, delivers one message, prints the final reply to stdout, and exits when the agent answers. The exit code reports success or failure.
 
 ```bash
 flue run src/agents/triage.ts --message "Triage issue 17307." --id issue-17307
@@ -32,13 +30,13 @@ flue run src/agents/triage.ts --message "Triage issue 17307." --id issue-17307
 Everything except the reply streams to stderr, so stdout stays pipeable, and passing `--json` swaps the plain reply for a result envelope. That is enough to chain agents from a shell script:
 
 ```bash
-summary=$(flue run src/agents/reporter.ts -m "Summarize yesterday's deploys." --json | jq -r .message)
+summary=$(flue run src/agents/reporter.ts -m "Summarize yesterday's deploys." --json | jq -r .text)
 flue run src/agents/notifier.ts -m "Post this summary to #eng: $summary"
 ```
 
-Conversations persist between invocations in the project's [configured database](/docs/guide/database/), so reusing an `--id` continues one conversation across runs.
+Conversations persist between invocations in the project's [configured storage](/docs/guide/database/), so reusing an `--id` continues one conversation across runs.
 
-The same command runs anywhere a CI job can run a shell step, which makes CI the easiest place to host a recurring workflow. Provider credentials come from the job's environment, and `--new` combined with a deterministic `--id` makes conversation creation exactly-once, so a retried job cannot double-create the conversation:
+The same command runs anywhere a CI job can run a shell step, which makes CI the simplest place to host a recurring workflow. Provider credentials come from the job's environment. A deterministic `--id` names the conversation, and `--request-id` names the message, so a retried job reads the original reply instead of sending the message a second time:
 
 ```yaml title=".github/workflows/triage.yml"
 jobs:
@@ -51,18 +49,19 @@ jobs:
           npx flue run src/agents/triage.ts
           --message "Triage issue #${{ github.event.issue.number }}."
           --id "issue-${{ github.event.issue.number }}"
-          --new --json > triage.json
+          --request-id "triage-${{ github.event.issue.number }}"
+          --json > triage.json
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
 ```
 
-The envelope in `triage.json` carries the outcome, the reply, and the conversation id for later steps to use. The [GitHub Actions](/docs/ecosystem/deploy/github-actions/) and [GitLab CI](/docs/ecosystem/deploy/gitlab-ci/) ecosystem pages cover the platform details.
+The envelope in `triage.json` carries the outcome, the reply, and the instance id for later steps to use. The [GitHub Actions](/docs/ecosystem/deploy/github-actions/) and [GitLab CI](/docs/ecosystem/deploy/gitlab-ci/) ecosystem pages cover the platform details.
 
 See the [`flue run` reference](/docs/cli/run/) for agent selection, creation data, and the full flag list.
 
 ## The Flue JS API
 
-When your workflow needs more than what `flue run` can offer — loops, error handling, or data structures — write a Node.js script instead. [`start()`](/docs/guide/building-agents/#standalone-scripts) boots the Flue runtime inside your own process, with no server and no `app.ts`, and [`init()`](/docs/reference/agent-api/#init) returns a handle to an agent conversation. The handle's `dispatch()` submits a message and resolves with its durable receipt; `read()` awaits the settled reply:
+When a workflow needs loops, error handling, or data structures, write a Node.js script instead. [`start()`](/docs/guide/building-agents/#standalone-scripts) boots the Flue runtime inside your own process, with no server and no `app.ts`, and `init()` returns a client for an agent instance. Its `dispatch()` delivers a message and resolves with its receipt, and `read()` waits for the reply:
 
 ```ts title="scripts/nightly.ts"
 import { init } from '@flue/runtime';
@@ -71,7 +70,7 @@ import { Reporter } from '../src/agents/reporter.ts';
 
 await using flue = await start({
   agents: [Reporter],
-  db: sqlite('./nightly.db'),
+  db: sqlite('./data'),
 });
 
 const reporter = init(Reporter, { id: 'nightly-2026-07-17' });
@@ -80,13 +79,13 @@ const reply = await reporter.read(receipt);
 console.log(reply.text);
 ```
 
-A failed or aborted run rejects the `read()` with `AgentRunError`, so ordinary `try`/`catch` is all the error handling a script needs. The `db` option decides whether conversations outlive the script: omit it for in-memory state that vanishes with the process, or configure a [database adapter](/docs/guide/database/) so a later run can continue the same conversation.
+`read()` resolves with the reply whatever the outcome, so a script checks `reply.status` (`done` or `unanswered`) and reads `reply.reason` for why it went unanswered. The `db` option decides whether instances outlive the script: omit it to keep them in memory for the life of the process, or pass a [storage](/docs/guide/database/) so a later run can continue the same conversation.
 
-See the [`init()` reference](/docs/reference/agent-api/#init) for the rest of the handle's surface.
+To see what the agent did on the way to its reply, `view()` returns the conversation with every tool call, the same Pi view the agent's HTTP surface serves. See the [Agent API reference](/docs/reference/agent-api/#init) for the rest of the client's surface.
 
 ## The Flue Agent SDK
 
-The Flue Agent SDK connects to a deployed agent over HTTP, sending messages and streaming back responses. A client wraps one conversation URL:
+The Flue Agent SDK connects to a deployed agent over HTTP, sending messages and reading replies. A client wraps one instance URL:
 
 ```ts title="scripts/audit-release.ts"
 import { createFlueClient } from '@flue/sdk';
@@ -96,28 +95,30 @@ const conversation = createFlueClient({
   token: process.env.FLUE_TOKEN,
 });
 
-const admission = await conversation.send({
-  message: { kind: 'user', body: `Audit the ${version} rollout.` },
+const receipt = await conversation.dispatch({
+  message: `Audit the ${version} rollout.`,
+  requestId: `audit-${version}`,
 });
-const reply = await conversation.read(admission);
+const reply = await conversation.read(receipt);
+if (reply.status !== 'done') throw new Error(`Audit ${reply.reason}`);
 console.log(reply.text);
 ```
 
-The SDK mirrors the handle's model over HTTP: `send()` resolves at admission with the submission's identifiers, and `read()` awaits that submission's settlement and resolves with its reply (throwing `FlueExecutionError` on failure or abort). `read()` also takes a bare submission id, so a process that persisted just the admission can re-attach later — the same recovery story as the handle's `read()`. Choose by where the agents live: use `start()` when your script runs the agents itself, and the SDK when they run in a deployment.
+The SDK client is the same client `init()` returns, over HTTP: `dispatch()` resolves with a receipt once the message is stored, and `read()` resolves with the reply once the agent answers. A failed or aborted reply resolves too, so check its `status`. `read()` takes the receipt or its submission id, so a process that saved the receipt can pick up the reply later. Choose by where the agents live: use `start()` when your script runs the agents itself, and the SDK when they run in a deployment.
 
 ## Durable Workflows
 
-Flue already guarantees a durable outcome for every individual send: once a message is admitted, that submission settles through crashes, restarts, and redeploys — the [Durability](/docs/guide/durability/) guide covers that contract. What Flue does not guarantee is the script _around_ the sends: a workflow that dies between two dispatches re-runs from its start. That is fine for a quick script, but not for a multi-step orchestration that must finish once started.
+Each message Flue stores reaches an outcome through crashes, restarts, and redeploys, as the [Durability](/docs/guide/durability/) guide describes. The script around the sends is ordinary code, so a script that dies between two dispatches runs again from its start. That suits a quick script and fails a multi-step orchestration that must finish once started.
 
-That gap is what a **durable workflow** fills: a hosted script whose steps checkpoint their results, so it can retry a failed step, resume a run that spans days, and survive restarts without losing its place. [Cloudflare Workflows](https://developers.cloudflare.com/workflows/), [Inngest](https://www.inngest.com/), and [Temporal](https://temporal.io/) are a few of the products built on this primitive, and Flue needs no special integration with any of them — write the durable workflow on your platform of choice and call Flue from it like any other service.
+A **durable workflow** is a hosted script whose steps save their results, so it can retry a failed step, resume a run that spans days, and survive restarts without losing its place. [Cloudflare Workflows](https://developers.cloudflare.com/workflows/), [Inngest](https://www.inngest.com/), and [Temporal](https://temporal.io/) are products built on this model, and Flue needs no special integration with any of them. Write the durable workflow on your platform of choice and call Flue from it like any other service.
 
-In the examples below, the dispatch runs in its own workflow step, so the receipt — the durable claim ticket for the submission — is checkpointed the moment it exists, and a second step reads the settled reply. A completed dispatch step never re-runs the send, and a read step that crashes re-attaches with the same receipt instead of prompting again.
+In the examples below, the dispatch runs in its own workflow step, so the engine saves the receipt as soon as it exists, and a second step reads the reply. A completed dispatch step never sends again, and a read step that fails reads the same submission when retried instead of prompting again.
 
-The split also splits any per-step time bound: a 20-minute step timeout becomes up to 40 minutes end-to-end. If the operation carries one deadline, checkpoint it in the dispatch step's result and have the read step enforce the remainder.
+Splitting the work into two steps also splits any per-step time limit: a 20-minute step timeout becomes up to 40 minutes end-to-end. If the operation has one deadline, save it in the dispatch step's result and have the read step enforce the remainder.
 
 ### Example: Cloudflare Workflows
 
-On Cloudflare, write the Workflow in the same Worker as your Flue application and call the `init()` handle from steps:
+On Cloudflare, write the Workflow in the same Worker as your Flue application and call the `init()` client from steps:
 
 ```ts title="src/cloudflare.ts"
 import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from 'cloudflare:workers';
@@ -134,11 +135,15 @@ export class NightlyReview extends WorkflowEntrypoint {
     const agent = init(Reviewer, { id: `nightly-${event.payload.date}` });
 
     const receipt = await step.do('dispatch review', () =>
-      agent.dispatch(`Review these findings:\n${findings}`),
+      agent.dispatch({
+        message: `Review these findings:\n${findings}`,
+        requestId: `nightly-review-${event.payload.date}`,
+      }),
     );
 
     const review = await step.do('read review', async () => {
       const reply = await agent.read(receipt);
+      if (reply.status !== 'done') throw new Error(reply.reason);
       return { text: reply.text, data: reply.data };
     });
 
@@ -147,7 +152,7 @@ export class NightlyReview extends WorkflowEntrypoint {
 }
 ```
 
-The class is exported from [`src/cloudflare.ts`](/docs/guide/cloudflare-target/#extending-cloudflarets-entrypoint), with its workflow binding declared in `wrangler.jsonc`. See the [Cloudflare target guide](/docs/guide/cloudflare-target/) for the rest of the platform details.
+The class is exported from [`src/cloudflare.ts`](/docs/guide/cloudflare-target/#the-cloudflarets-entrypoint), with its workflow binding declared in `wrangler.jsonc`. See the [Cloudflare target guide](/docs/guide/cloudflare-target/) for the rest of the platform details.
 
 ### Example: Inngest
 
@@ -166,11 +171,15 @@ export const nightlyReview = inngest.createFunction(
     const agent = init(Reviewer, { id: `nightly-${event.data.date}` });
 
     const receipt = await step.run('dispatch review', () =>
-      agent.dispatch('Review the nightly findings.'),
+      agent.dispatch({
+        message: 'Review the nightly findings.',
+        requestId: `nightly-review-${event.data.date}`,
+      }),
     );
 
     const review = await step.run('read review', async () => {
       const reply = await agent.read(receipt);
+      if (reply.status !== 'done') throw new Error(reply.reason);
       return { text: reply.text, data: reply.data };
     });
 
@@ -179,21 +188,18 @@ export const nightlyReview = inngest.createFunction(
 );
 ```
 
-The same pattern applies to any other durable workflow engine: in Temporal, the dispatch and the read would each live inside an activity.
+The same pattern applies to other durable workflow engines. In Temporal, the dispatch and the read each go inside an activity.
 
-### Re-attaching after a crash
+### Reading after a crash
 
-`read()` holds no in-memory state: settlement and reply are durable conversation records, so any process can read a submission at any later time, and a submission that settled while the workflow was down resolves immediately. That is why the receipt gets its own step above — once the engine has checkpointed it, every retry of the read step re-attaches to the same submission instead of prompting again.
+`read()` keeps no in-memory state. The reply is stored with the instance, so any process can read a submission later, and a submission that finished while the workflow was down resolves immediately. That is why the receipt gets its own step above: once the engine has saved it, every retry of the read step reads the same submission instead of prompting again.
 
-The one crash window left is inside the dispatch step itself: the send was admitted, but the step died before checkpointing the receipt. The engine re-runs the step, which sends again — and the instance's send condition decides what that means:
-
-- An unconditional send (no `uid`) delivers the duplicate, which joins the live response at a turn boundary; both submissions settle with the same coalesced reply, so the retry's fresh receipt reads the same answer.
-- A create-only send (`uid: null`) rejects the duplicate at admission with `AgentInstanceExistsError` — nothing reaches the agent twice, and the rejection is the workflow's signal to fail the run or fall back.
+One crash window remains inside the dispatch step itself: the message was stored, and the step died before the engine saved the receipt. The engine runs the step again, which sends again. The `requestId` covers this case. The second send returns the original submission's receipt, and the agent receives the message once.
 
 ## Next steps
 
-- [Durability](/docs/guide/durability/) — the accepted-work contract behind every send.
-- [Schedules](/docs/guide/schedules/) — time-triggered dispatch, in-app and external.
-- [`flue run`](/docs/cli/run/) — the full CLI reference.
-- [SDK overview](/docs/sdk/overview/) — the conversation client for deployed applications.
-- [Deploy](/docs/guide/deploy/) — hosting the application these workflows drive.
+- [Durability](/docs/guide/durability/): what happens to each message after it is stored.
+- [Schedules](/docs/guide/schedules/): dispatch on a schedule, from inside the app or from an external scheduler.
+- [`flue run`](/docs/cli/run/): the full CLI reference.
+- [SDK overview](/docs/sdk/overview/): the client for deployed applications.
+- [Deploy](/docs/guide/deploy/): hosting the application these workflows drive.

@@ -1,0 +1,45 @@
+{
+	"name": "pi-durable-steps",
+	"version": "3.0.0-beta.1",
+	"description": "Run-once steps on Pi Durable memos",
+	"type": "module",
+	"license": "Apache-2.0",
+	"homepage": "https://github.com/withastro/flue/tree/main/packages/pi-durable-steps",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/withastro/flue.git",
+		"directory": "packages/pi-durable-steps"
+	},
+	"keywords": [
+		"pi",
+		"pi-durable",
+		"durable",
+		"steps"
+	],
+	"exports": {
+		".": {
+			"types": "./dist/index.d.mts",
+			"import": "./dist/index.mjs"
+		}
+	},
+	"main": "./dist/index.mjs",
+	"types": "./dist/index.d.mts",
+	"files": [
+		"dist"
+	],
+	"scripts": {
+		"build": "tsdown",
+		"check:types": "tsc --noEmit",
+		"test": "vitest run"
+	},
+	"dependencies": {
+		"@earendil-works/chord": "1.8.0"
+	},
+	"devDependencies": {
+		"@earendil-works/pi-ai": "1.8.0",
+		"@earendil-works/pi-durable": "1.8.0",
+		"tsdown": "^0.23.1",
+		"typescript": "^7.0.2",
+		"vitest": "^5.0.5"
+	}
+}

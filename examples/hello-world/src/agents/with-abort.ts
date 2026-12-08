@@ -1,6 +1,9 @@
 'use agent';
 import { bash, useModel, useSandbox, useTool } from '@flue/runtime';
 import { Bash, InMemoryFs } from 'just-bash';
+import { contextFor } from '../lib/shell.ts';
+
+const scratch = bash(() => new Bash({ fs: new InMemoryFs() }));
 
 function isAbortError(error: unknown): boolean {
 	return (
@@ -10,12 +13,13 @@ function isAbortError(error: unknown): boolean {
 
 export function WithAbort() {
 	useModel('anthropic/claude-haiku-4-5');
-	useSandbox(bash(() => new Bash({ fs: new InMemoryFs() })));
+	useSandbox(scratch);
 	useTool({
 		name: 'abort-test',
 		description: 'Verify timeout, manual, and pre-aborted cancellation for prompts and shells.',
 		harness: true,
-		async run({ harness }) {
+		sandbox: true,
+		async run({ harness, sandbox }) {
 			let timeoutAborted = false;
 			try {
 				await harness.prompt('Run `sleep 30` via the bash tool, then describe what happened.', {
@@ -24,13 +28,13 @@ export function WithAbort() {
 			} catch (error) {
 				timeoutAborted = isAbortError(error);
 			}
-			const handle = harness.prompt(
-				'Run `sleep 30` via the bash tool, then describe what happened.',
-			);
-			setTimeout(() => handle.abort('user-cancel'), 1_000);
+			const controller = new AbortController();
+			setTimeout(() => controller.abort('user-cancel'), 1_000);
 			let manualAborted = false;
 			try {
-				await handle;
+				await harness.prompt('Run `sleep 30` via the bash tool, then describe what happened.', {
+					signal: controller.signal,
+				});
 			} catch (error) {
 				manualAborted = isAbortError(error);
 			}
@@ -40,38 +44,33 @@ export function WithAbort() {
 			} catch (error) {
 				preAborted = isAbortError(error);
 			}
-			let shellTimeoutAborted = false;
-			try {
-				await harness.sandbox.exec('sleep 30', { signal: AbortSignal.timeout(1_000) });
-			} catch (error) {
-				shellTimeoutAborted = isAbortError(error);
-			}
+			// Shell cancellation is Pi's: a deadline is `exec`'s `timeout`
+			// (seconds), manual cancellation is the call's context, and either
+			// settles the call with an `ExecutionError` result rather than a throw.
+			const timedOut = await sandbox.exec('sleep 30', { timeout: 1 }, contextFor());
+			const shellTimeoutAborted = !timedOut.ok && timedOut.error.code === 'timeout';
 			const shellAbortController = new AbortController();
-			const shellPromise = harness.sandbox.exec('sleep 30', {
-				signal: shellAbortController.signal,
-			});
+			const shellPromise = sandbox.exec(
+				'sleep 30',
+				undefined,
+				contextFor(shellAbortController.signal),
+			);
 			setTimeout(() => shellAbortController.abort('shell-user-cancel'), 1_000);
-			let shellManualAborted = false;
-			try {
-				await shellPromise;
-			} catch (error) {
-				shellManualAborted = isAbortError(error);
-			}
-			return {
-				output: {
-					timeoutAborted,
-					manualAborted,
-					preAborted,
-					shellTimeoutAborted,
+			const cancelled = await shellPromise;
+			const shellManualAborted = !cancelled.ok && cancelled.error.code === 'aborted';
+			return JSON.stringify({
+				timeoutAborted,
+				manualAborted,
+				preAborted,
+				shellTimeoutAborted,
+				shellManualAborted,
+				allPassed:
+					timeoutAborted &&
+					manualAborted &&
+					preAborted &&
+					shellTimeoutAborted &&
 					shellManualAborted,
-					allPassed:
-						timeoutAborted &&
-						manualAborted &&
-						preAborted &&
-						shellTimeoutAborted &&
-						shellManualAborted,
-				},
-			};
+			});
 		},
 	});
 	return 'When asked to run a demo, call the `abort-test` tool and report its result.';

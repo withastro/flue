@@ -8,19 +8,19 @@
  * generated per project rather than shipped as a bootstrap inside
  * `@flue/vite` because its content is project-specific: it imports the
  * user's `app.ts` (and optional `cloudflare.ts`) plus every scanned
- * `'use agent'` module. It is deliberately thin: all per-agent class
- * mechanics live in `createFlueAgentClass` / `createCloudflareAgentRuntime`
- * (real, tested code in `@flue/runtime`); the generated module only joins
- * the scanned `'use agent'` set to those factories.
- *
- * Ported from the CLI's legacy Cloudflare build plugin `generateEntryPoint`,
- * minus workflows, channels, the run registry, and the no-`app.ts` fallback —
- * on the new surface `app.ts` is required and the scan is the registration.
+ * `'use agent'` module. It is deliberately thin: the per-agent Durable
+ * Object class and the Worker-side runtime are real, tested code in
+ * `@flue/runtime` (`createFlueAgentClass`, `createCloudflareRuntime`); the
+ * generated module joins the scanned `'use agent'` set to those factories
+ * and injects the `agents` package, which stays out of the runtime's own
+ * import graph.
  */
+import * as path from 'node:path';
+import { escapePath } from 'tinyglobby';
 import type { AgentScanResult } from './agent-scan.ts';
 
 export interface GenerateCloudflareEntryOptions {
-	/** Absolute path of the user's `app.*` entry (required on the new surface). */
+	/** Absolute path of the user's `app.*` entry. */
 	readonly appEntry: string;
 	/** Absolute path of the user's `cloudflare.*` entry, if any. */
 	readonly cloudflareEntry: string | undefined;
@@ -32,12 +32,6 @@ export interface GenerateCloudflareEntryOptions {
 	 * provider is emitted only when the list is omitted or names it.
 	 */
 	readonly providers: readonly string[] | undefined;
-	/**
-	 * Default Cloudflare tracing (`flue.config.ts` `tracing`). `false` omits
-	 * the default-tracing block and its import from the generated entry;
-	 * `undefined` means on.
-	 */
-	readonly tracing: boolean | undefined;
 }
 
 /** Posix-normalize a path for embedding in generated import specifiers. */
@@ -45,10 +39,62 @@ function importPath(filePath: string): string {
 	return JSON.stringify(filePath.replace(/\\/g, '/'));
 }
 
+export interface CloudflareEntryOptimizeDepsOptions extends GenerateCloudflareEntryOptions {
+	/** The Vite project root, which `optimizeDeps.entries` globs resolve against. */
+	readonly root: string;
+	/**
+	 * Whether `@flue/runtime` is a `node_modules` install. A workspace-linked
+	 * runtime is served as source, so pre-bundling its subpaths would split it
+	 * into two copies.
+	 */
+	readonly runtimeInstalled: boolean;
+	/**
+	 * Whether `agents` resolves from the project root; otherwise the entry
+	 * imports `@flue/vite`'s own copy (see cloudflare-agents-resolver.ts).
+	 */
+	readonly projectReachesAgents: boolean;
+}
+
+/**
+ * Dependency-optimizer options for the Worker environment whose `main` is
+ * the virtual entry. Vite scans only entry files that exist on disk, so it
+ * never reads the generated module: without these, every dependency is
+ * discovered while the Worker loads, and each batch re-optimizes and
+ * reloads. `entries` hands the scanner the real files the generated entry
+ * imports; `include` covers the bare imports only the generated code makes.
+ */
+export function cloudflareEntryOptimizeDeps(options: CloudflareEntryOptimizeDepsOptions): {
+	entries: string[];
+	include: string[];
+} {
+	const { root, appEntry, cloudflareEntry, agents, providers } = options;
+	const files = new Set([
+		appEntry,
+		...(cloudflareEntry ? [cloudflareEntry] : []),
+		...agents.map((agent) => agent.filePath),
+	]);
+	const entries = [...files].map((file) =>
+		escapePath(path.relative(root, file).replace(/\\/g, '/')),
+	);
+
+	const agentsPrefix = options.projectReachesAgents ? '' : '@flue/vite > ';
+	const include = [`${agentsPrefix}agents`, `${agentsPrefix}agents/harness/pi`];
+	if (options.runtimeInstalled) {
+		include.push('@flue/runtime', '@flue/runtime/internal', '@flue/runtime/cloudflare/internal');
+		if (providers === undefined || providers.includes('cloudflare')) {
+			include.push('@flue/runtime/cloudflare');
+		}
+		for (const id of new Set(providers ?? [])) {
+			if (id === 'cloudflare') continue;
+			include.push(`@flue/runtime > @earendil-works/pi-ai/providers/${id}`);
+		}
+	}
+	return { entries, include };
+}
+
 export function generateCloudflareEntry(options: GenerateCloudflareEntryOptions): string {
-	const { appEntry, cloudflareEntry, agents, providers, tracing } = options;
+	const { appEntry, cloudflareEntry, agents, providers } = options;
 	const includeBindingProvider = providers === undefined || providers.includes('cloudflare');
-	const includeTracing = tracing !== false;
 
 	// One import per module file; one entry (and one DO class) per agent.
 	const filePaths = [...new Set(agents.map((agent) => agent.filePath))];
@@ -65,31 +111,25 @@ export function generateCloudflareEntry(options: GenerateCloudflareEntryOptions)
 
 	const scannedAgentEntries = agents
 		.map(
-			(agent) => `\t{ identity: ${JSON.stringify(agent.identity)}, agent: ${agentAccess(agent)} },`,
+			(agent) =>
+				`\t{ agentName: ${JSON.stringify(agent.agentName)}, agent: ${agentAccess(agent)} },`,
 		)
 		.join('\n');
 
-	const agentIdentityEntries = agents
-		.map(
-			(agent) =>
-				`\t${JSON.stringify(agent.identity)}: { bindingName: ${JSON.stringify(agent.bindingName)}, className: ${JSON.stringify(agent.className)} },`,
-		)
+	const agentBindingEntries = agents
+		.map((agent) => `\t${JSON.stringify(agent.agentName)}: ${JSON.stringify(agent.bindingName)},`)
 		.join('\n');
 
 	const agentClassExports = agents
 		.map((agent) =>
 			[
 				`export const ${agent.className} = createFlueAgentClass({`,
-				`\tAgentBase: Agent,`,
-				`\truntime: cloudflareAgents,`,
+				`\tAgent,`,
+				`\tPiHarness,`,
+				`\tagent: ${agentAccess(agent)},`,
+				`\tagentName: ${JSON.stringify(agent.agentName)},`,
 				`\tclassName: ${JSON.stringify(agent.className)},`,
-				`\tagentName: ${JSON.stringify(agent.identity)},`,
-				// The `cloudflare` extension export is optional (per module — it
-				// applies to every agent the module exports). Reflect.get keeps
-				// identical semantics (undefined when absent) without the static
-				// namespace member access bundlers flag as IMPORT_IS_UNDEFINED on
-				// every agent module that does not declare the export.
-				`\textension: Reflect.get(${agentVar(agent.filePath)}, 'cloudflare'),`,
+				`\tbindingName: ${JSON.stringify(agent.bindingName)},`,
 				`});`,
 			].join('\n'),
 		)
@@ -105,25 +145,19 @@ export function generateCloudflareEntry(options: GenerateCloudflareEntryOptions)
 /* eslint-disable */
 // @ts-nocheck
 import { env } from 'cloudflare:workers';
-import { Agent, getAgentByName } from 'agents';
+import { Agent } from 'agents';
+import { PiHarness } from 'agents/harness/pi';
+import { setProvider } from '@flue/runtime';
 import {
+	configureErrorRendering,
 	configureFlueRuntime,
-	createCloudflareAgentRuntime,
-	createFlueContext,
 	hasProvider,
-	installDevLifecycleLogger,
 	registerFlueAgents,
-	resolveModel,
-	setProvider,
 } from '@flue/runtime/internal';
-import {
-	createCloudflareWorkerConfig,
-	createFlueAgentClass,${includeTracing ? '\n\tinstallDefaultCloudflareTracing,' : ''}
-	runWithCloudflareContext,
-} from '@flue/runtime/cloudflare/internal';
+import { createCloudflareRuntime, createFlueAgentClass } from '@flue/runtime/cloudflare/internal';
 ${
 	includeBindingProvider
-		? "import { cloudflareBindingProvider } from '@flue/runtime/cloudflare/workers-ai';"
+		? "import { cloudflareBindingProvider } from '@flue/runtime/cloudflare';"
 		: ''
 }
 import userApp from ${importPath(appEntry)};
@@ -138,8 +172,7 @@ ${
 // User \`app.ts\` imports are hoisted above this body, so a user-supplied
 // \`setProvider(...)\` with the \`cloudflare\` ID runs first; the guard below
 // preserves it. The default routes through Cloudflare's default AI Gateway;
-// pass \`gateway\` options (or \`false\`) to cloudflareBindingProvider to change
-// that.
+// pass \`gateway\` options to cloudflareBindingProvider to name another.
 
 if (!hasProvider('cloudflare')) {
 	setProvider(cloudflareBindingProvider({ binding: env.AI }));
@@ -147,35 +180,15 @@ if (!hasProvider('cloudflare')) {
 `
 		: ''
 }
-${
-	includeTracing
-		? `
-// ─── Default tracing ────────────────────────────────────────────────────────
-// User \`app.ts\` imports are hoisted above this body, so a user-supplied
-// \`instrument(createCloudflareTracing(...))\` registers first and the
-// installer yields to it. A platform no-op until Workers Traces is enabled
-// on the account; \`tracing: false\` in flue.config.ts omits this block.
-
-installDefaultCloudflareTracing();
-`
-		: ''
-}
 
 // ─── Registration ───────────────────────────────────────────────────────────
 // The scan IS the registration: every 'use agent' agent joins the app.
-// \`createAgentRouter()\` mounts in app.ts are pure routers over this set.
+// \`createAgentRouter()\` mounts in app.ts are pure routers over this set,
+// which the runtime seed below carries.
 
-const registrations = [
+const agents = registerFlueAgents([
 ${scannedAgentEntries}
-];
-registerFlueAgents(registrations);
-const agents = registrations.map((registration) => ({
-	name: registration.identity,
-	agent: registration.agent,
-}));
-const agentIdentities = {
-${agentIdentityEntries}
-};
+]);
 
 // ─── cloudflare.ts composition ──────────────────────────────────────────────
 
@@ -195,65 +208,34 @@ if ('fetch' in cloudflareHandlers) {
 	throw new Error('[flue] cloudflare.ts default export must not define fetch. Use app.ts for custom HTTP handling.');
 }
 
-// ─── Agent wiring ───────────────────────────────────────────────────────────
-// There is no default sandbox: agents that want shell/filesystem tools
-// declare an environment with useSandbox().
-
-function createAgentContextForRequest({ instance, agentName, request, submissionId }) {
-	return createFlueContext({
-		id: instance.name,
-		agentName,
-		env: instance?.env ?? {},
-		req: request,
-		submissionId,
-		agentConfig: { resolveModel },
-	});
-}
-
-async function fetchAgent(binding, instanceId, request) {
-	return (await getAgentByName(binding, instanceId)).fetch(request);
-}
-
-function runWithInstanceContext(doInstance, identity, fn) {
-	return runWithCloudflareContext(
-		{
-			env: doInstance.env,
-			storage: doInstance.ctx.storage,
-			durableObjectIdentity: {
-				bindingName: identity.bindingName,
-				className: identity.className,
-				name: doInstance.name,
-				id: doInstance.ctx.id.toString(),
-			},
-		},
-		fn,
-	);
-}
-
-// The dev logger is an observe() subscriber; DO isolates live and die with
-// their module scope, so there is nothing to dispose.
-if (import.meta.env.DEV) installDevLifecycleLogger();
-const cloudflareAgents = createCloudflareAgentRuntime({
-	agents,
-	createContext: createAgentContextForRequest,
-	runWithInstanceContext: (instance, agentName, fn) => runWithInstanceContext(instance, agentIdentities[agentName], fn),
-});
-
 // ─── Per-agent Durable Object classes ───────────────────────────────────────
+// Each class hosts one agent instance per object (the object's name is the
+// instance id) on the agents SDK's PiHarness, which wakes an evicted object
+// to finish its work.
 
 ${agentClassExports}
 
 // ─── Runtime seed ───────────────────────────────────────────────────────────
-// The worker-side seams (dispatch queue, DO request router, instance lookup)
-// are built by tested runtime code; the entry injects the module-scope env
-// and the \`agents\`-package fetch capability, which must stay out of the
-// runtime's import graph.
+// Worker code (app.ts routes, dispatch(), init(), channels, cloudflare.ts
+// handlers) reaches an instance through its agent's Durable Object binding.
 
-configureFlueRuntime({
-	target: 'cloudflare',
-	devMode: import.meta.env.DEV,
-	...createCloudflareWorkerConfig({ env, agentIdentities, fetchAgent }),
-});
+const agentBindings = {
+${agentBindingEntries}
+};
+
+configureErrorRendering({ devMode: import.meta.env.DEV });
+configureFlueRuntime(
+	createCloudflareRuntime({
+		agents,
+		namespace(agentName) {
+			const namespace = env[agentBindings[agentName]];
+			if (!namespace) {
+				throw new Error('[flue] Agent "' + agentName + '" has no Durable Object binding in this Worker.');
+			}
+			return namespace;
+		},
+	}),
+);
 
 // ─── App composition ────────────────────────────────────────────────────────
 // User-supplied app.ts. Its default export owns the entire request pipeline —

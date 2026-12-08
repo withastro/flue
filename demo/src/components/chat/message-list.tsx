@@ -1,4 +1,4 @@
-import type { AgentStatus, FailedSend, FlueConversationMessage } from '@flue/react';
+import type { ConversationSnapshotMessage, ConversationStatus } from '@flue/react';
 import { Marker, MarkerContent, MarkerIcon } from '@/components/ui/marker';
 import {
 	MessageScroller,
@@ -9,122 +9,136 @@ import {
 	MessageScrollerViewport,
 } from '@/components/ui/message-scroller';
 import { Spinner } from '@/components/ui/spinner';
-import { isVisiblePart } from '@/lib/parts';
+import { isVisiblePart, partsOf } from '@/lib/parts';
 import { usePreferences } from '@/state/preferences';
-import { MessageItem, type MessageGroup } from './message-item';
+import { type GroupEvent, MessageItem, type MessageGroup } from './message-item';
 
-/**
- * Group adjacent messages from the same logical speaker turn, dropping assistant
- * messages with nothing to show (e.g. only hidden reasoning) so they don't render
- * an empty avatar row. Tracked assistant messages share `submissionId`; untracked
- * messages fall back to adjacent same-role grouping.
- *
- * Failed and aborted turns are detected purely from the conversation itself: the
- * runtime's terminal advisory carries a structured `settlement` marker, which we
- * turn into an assistant-side event on the preceding turn. Sends that were
- * aborted before the server accepted them surface via `abortedLocalIds`.
- */
-function groupMessages(
-	messages: FlueConversationMessage[],
-	showThinking: boolean,
-	abortedLocalIds: Set<string>,
-): MessageGroup[] {
-	const groups: MessageGroup[] = [];
-
-	const pushSettlementEvent = (id: string, outcome: 'failed' | 'aborted') => {
-		const event: NonNullable<MessageGroup['event']> =
-			outcome === 'aborted'
-				? { type: 'response-aborted', text: 'Response was stopped.' }
-				: { type: 'response-failed', text: "The agent couldn't finish this response." };
-		const last = groups.at(-1);
-		if (last?.role === 'assistant') {
-			last.event = event;
-			return;
-		}
-
-		groups.push({ id: `${outcome}:${id}`, role: 'assistant', messages: [], event });
-	};
-
-	for (const message of messages) {
-		if (message.settlement) {
-			pushSettlementEvent(message.id, message.settlement.outcome);
-			continue;
-		}
-		// This chat surface renders only the user/assistant exchange; system
-		// messages have no visual block here.
-		if (message.role === 'system') continue;
-		if (
-			message.role === 'assistant' &&
-			!message.parts.some((part) => isVisiblePart(part, showThinking))
-		) {
-			continue;
-		}
-
-		const last = groups.at(-1);
-		const sameTrackedTurn =
-			!last?.event &&
-			last?.role === message.role &&
-			message.submissionId !== undefined &&
-			last.messages.at(-1)?.submissionId === message.submissionId;
-		const sameUntrackedRun =
-			!last?.event &&
-			last?.role === message.role &&
-			message.submissionId === undefined &&
-			last.messages.at(-1)?.submissionId === undefined;
-		if (sameTrackedTurn || sameUntrackedRun) last.messages.push(message);
-		else groups.push({ id: message.id, role: message.role, messages: [message] });
-
-		if (abortedLocalIds.has(message.id)) pushSettlementEvent(message.id, 'aborted');
-	}
-	return groups;
+function eventFor(outcome: 'aborted' | 'failed', detail?: string): GroupEvent {
+	return outcome === 'aborted'
+		? { type: 'response-aborted', text: 'Response was stopped.' }
+		: {
+				type: 'response-failed',
+				text: detail
+					? `The agent couldn't finish this response: ${detail}`
+					: "The agent couldn't finish this response.",
+			};
 }
 
-function isAbortFailure(error: Error): boolean {
-	if (
-		error.message.includes('[submission_aborted]') ||
-		error.message.includes('Submission was aborted')
-	) {
-		return true;
+/**
+ * Group adjacent messages from the same speaker into visual blocks: delivered
+ * messages (and this client's not-yet-placed sends) on the user side; assistant
+ * messages and data writes on the assistant side, dropping assistant messages
+ * with nothing to show (e.g. only hidden reasoning).
+ *
+ * Failed and aborted responses are read from the transcript itself: an
+ * assistant message that stopped with `aborted` or `error`, or an idle
+ * conversation whose last response ends on a tool-calling turn. Pi follows
+ * every tool round with another model turn unless the response is stopped,
+ * so that last case is a response aborted mid-tool.
+ */
+function groupMessages(
+	messages: ConversationSnapshotMessage[],
+	showThinking: boolean,
+	idle: boolean,
+): MessageGroup[] {
+	const groups: MessageGroup[] = [];
+	// Whether the newest response so far ends on a tool-calling turn.
+	let endsOnToolCall = false;
+
+	for (const message of messages) {
+		if (
+			message.type === 'pi.user' ||
+			message.type === 'pi.compaction' ||
+			message.type === 'pi.reset'
+		) {
+			endsOnToolCall = false;
+			groups.push({ id: message.id, role: 'pi', message });
+			continue;
+		}
+		if (message.type === 'user' || message.type === 'local') {
+			endsOnToolCall = false;
+			const last = groups.at(-1);
+			if (last?.role === 'user') last.messages.push(message);
+			else groups.push({ id: message.id, role: 'user', messages: [message] });
+			continue;
+		}
+
+		if (message.type === 'assistant') {
+			endsOnToolCall = message.message.stopReason === 'toolUse' && message.tools.length > 0;
+			const visible = partsOf(message).some((part) => isVisiblePart(part, showThinking));
+			if (
+				!visible &&
+				message.message.stopReason !== 'aborted' &&
+				message.message.stopReason !== 'error'
+			) {
+				continue;
+			}
+		}
+		const last = groups.at(-1);
+		const group: Extract<MessageGroup, { role: 'assistant' }> =
+			last?.role === 'assistant' && !last.event
+				? last
+				: { id: message.id, role: 'assistant', messages: [] };
+		if (group !== last) groups.push(group);
+		group.messages.push(message);
+		if (message.type === 'assistant') {
+			const { stopReason, errorMessage } = message.message;
+			if (stopReason === 'aborted') group.event = eventFor('aborted');
+			else if (stopReason === 'error') group.event = eventFor('failed', errorMessage);
+		}
 	}
-	const body = (error as { body?: unknown }).body;
-	if (!body || typeof body !== 'object' || !('error' in body)) return false;
-	const value = (body as { error?: { type?: unknown } }).error?.type;
-	return value === 'submission_aborted';
+	if (idle && endsOnToolCall) {
+		const last = groups.at(-1);
+		const aborted = eventFor('aborted');
+		if (last?.role === 'assistant' && !last.event) last.event = aborted;
+		else
+			groups.push({
+				id: `event:${groups.length}`,
+				role: 'assistant',
+				messages: [],
+				event: aborted,
+			});
+	}
+	return groups;
 }
 
 export function MessageList({
 	messages,
 	status,
-	failedSends,
 }: {
-	messages: FlueConversationMessage[];
-	status: AgentStatus;
-	failedSends: FailedSend[];
+	messages: ConversationSnapshotMessage[];
+	status: ConversationStatus;
 }) {
 	const { showThinking } = usePreferences();
-	const busy = status === 'submitted' || status === 'streaming';
-	const abortedLocalIds = new Set(
-		failedSends.filter((send) => isAbortFailure(send.error)).map((send) => send.id),
-	);
-	const groups = groupMessages(messages, showThinking, abortedLocalIds);
-	const lastGroup = groups.at(-1);
-	const failedById = new Map(
-		failedSends
-			.filter((send) => !abortedLocalIds.has(send.id))
-			.map((send) => [send.id, send.error]),
+	const busy = status === 'sending' || status === 'running';
+	const groups = groupMessages(messages, showThinking, status === 'idle');
+	// The group still in progress is the last one, skipping this client's sends
+	// that are not placed yet: a message steered into a running answer trails it
+	// until Pi places it, and must not mark the running group settled.
+	const activeGroup = groups.findLast(
+		(group) =>
+			!(
+				group.role === 'user' &&
+				group.messages.every((message) => message.type === 'local' && message.status !== 'failed')
+			),
 	);
 
-	// Show the transient "Thinking…" indicator while the agent is busy and nothing
-	// visible is actively streaming (the streaming caret / running tool already
-	// signal activity in those cases). This covers the initial wait, hidden
-	// reasoning, and the gap between turns.
-	const lastPart = messages.at(-1)?.parts.at(-1);
-	const activeStreaming =
-		!!lastPart &&
-		((lastPart.type === 'text' && lastPart.state === 'streaming') ||
-			(lastPart.type === 'reasoning' && showThinking && lastPart.state === 'streaming') ||
-			(lastPart.type === 'dynamic-tool' && lastPart.state === 'input-available'));
-	const thinking = busy && !activeStreaming;
+	// Show the transient "Thinking…" indicator while the agent is busy and the
+	// newest assistant message shows no activity of its own: no streaming text,
+	// no visible streaming reasoning, and no running tool (the caret and tool
+	// spinner already signal activity). Data writes and steered messages that
+	// trail it are skipped. This covers the initial wait, hidden reasoning, and
+	// the gap between turns.
+	const lastAssistant = messages.findLast((message) => message.type === 'assistant');
+	const parts = lastAssistant ? partsOf(lastAssistant) : [];
+	const lastText = parts.findLast((part) => part.type === 'text');
+	const lastReasoning = parts.findLast((part) => part.type === 'reasoning');
+	const active =
+		!!lastAssistant &&
+		(!!lastText?.streaming ||
+			(showThinking && !!lastReasoning?.streaming) ||
+			lastAssistant.tools.some((tool) => tool.status !== 'done'));
+	const thinking = busy && !active;
 
 	return (
 		<MessageScrollerProvider autoScroll defaultScrollPosition="end">
@@ -136,11 +150,7 @@ export function MessageList({
 					>
 						{groups.map((group) => (
 							<MessageScrollerItem key={group.id} messageId={group.id}>
-								<MessageItem
-									group={group}
-									settled={!(busy && group === lastGroup)}
-									failedById={failedById}
-								/>
+								<MessageItem group={group} settled={!(busy && group === activeGroup)} />
 							</MessageScrollerItem>
 						))}
 						{thinking ? (

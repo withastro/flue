@@ -33,23 +33,11 @@ import * as v from 'valibot';
  * this interface are accepted.
  */
 export interface FlueConfig {
-	/**
-	 * Build and development target.
-	 *
-	 * - `'node'` builds a Node.js server.
-	 * - `'cloudflare'` builds a Workers-compatible application.
-	 *
-	 * Optional: the Vite plugin auto-detects `'cloudflare'` from the presence
-	 * of the `@cloudflare/vite-plugin` sibling when unset; `flue run` is
-	 * always Node-local.
-	 */
+	/** Build and development target. Unset, the Vite plugin detects it from the plugin array. */
 	target?: 'node' | 'cloudflare';
 	/**
-	 * Path to the application entry (`app.ts`), the project's route map.
-	 * Relative values resolve from the config file's directory. Defaults to
-	 * the source-root lookup (see {@link resolveSourceRoot} and
-	 * {@link discoverProjectEntry}). The resolved file must exist — an
-	 * explicit path that doesn't is an error.
+	 * Path to the application entry (`app.ts`), relative to the config file.
+	 * Defaults to the source-root lookup.
 	 */
 	app?: string;
 	/**
@@ -62,32 +50,13 @@ export interface FlueConfig {
 	 * resolution rules as {@link FlueConfig.app}.
 	 */
 	cloudflare?: string;
-	/**
-	 * Glob narrowing the `'use agent'` scan, relative to the source root
-	 * (`.flue/`, `src/`, or the project root — whichever resolves). Defaults
-	 * to the whole source root, recursively. Passed through verbatim for the
-	 * scanner to interpret.
-	 */
+	/** Glob narrowing the `'use agent'` scan, relative to the source root. Defaults to all of it. */
 	agents?: string;
 	/**
-	 * Built-in pi-ai providers registered at server start, by provider ID
-	 * (`['anthropic', 'openai']`). Each entry maps to a
-	 * `@earendil-works/pi-ai/providers/<id>` factory import in the generated
-	 * entry, so only the listed providers ship in the build. Omitted registers
-	 * every built-in provider. Custom providers are unaffected — register
-	 * those with `setProvider()` in `app.ts`.
+	 * Built-in providers registered at server start, by ID; only these ship in
+	 * the build. Omitted, every built-in provider is registered.
 	 */
 	providers?: string[];
-	/**
-	 * Cloudflare target only: whether the generated Worker entry installs
-	 * Cloudflare tracing by default. Defaults to `true` — deployed agents are
-	 * pre-instrumented, and spans flow once Workers Traces is enabled on the
-	 * account (wrangler `observability.traces` or the dashboard). `false`
-	 * omits the default from the build entirely; an explicit
-	 * `instrument(createCloudflareTracing(...))` in `app.ts` is unaffected
-	 * (and always takes precedence over the default when both are present).
-	 */
-	tracing?: boolean;
 }
 
 /**
@@ -124,7 +93,6 @@ const FlueConfigSchema = v.strictObject({
 	cloudflare: v.optional(NonEmptyPathSchema),
 	agents: v.optional(NonEmptyPathSchema),
 	providers: v.optional(v.array(ProviderIdSchema)),
-	tracing: v.optional(v.boolean()),
 });
 
 /**
@@ -153,15 +121,8 @@ export function parseFlueConfig(value: unknown, source = 'flue config'): FlueCon
  * per-field. `undefined` inline fields fall through to the file value.
  */
 export function mergeFlueConfig(file: FlueConfig, inline: FlueConfig): FlueConfig {
-	return {
-		target: inline.target ?? file.target,
-		app: inline.app ?? file.app,
-		db: inline.db ?? file.db,
-		cloudflare: inline.cloudflare ?? file.cloudflare,
-		agents: inline.agents ?? file.agents,
-		providers: inline.providers ?? file.providers,
-		tracing: inline.tracing ?? file.tracing,
-	};
+	const defined = Object.entries(inline).filter(([, value]) => value !== undefined);
+	return { ...file, ...Object.fromEntries(defined) };
 }
 
 // ─── Discovery ──────────────────────────────────────────────────────────────
@@ -220,15 +181,9 @@ export interface LoadedFlueConfig {
 }
 
 /**
- * Discover, evaluate, and validate the project's `flue.config.*`.
- *
- * Evaluation uses the host's native dynamic `import()`: plain JS, ESM, and
- * TypeScript via Node's type-stripping (Node ≥ 22.18 / ≥ 23.6 enable this by
- * default). Hosts with their own module loader should evaluate the file
- * themselves and validate with {@link parseFlueConfig} instead.
- *
- * Cache-busts via a query param so repeated loads (e.g. a dev-server config
- * watcher) get a fresh module instead of the cached one.
+ * Discover, evaluate with native `import()`, and validate the project's
+ * `flue.config.*`. Resolves `{ configPath: undefined, config: {} }` when there
+ * is none.
  */
 export async function loadFlueConfig(
 	opts: ResolveFlueConfigPathOptions,
@@ -237,11 +192,7 @@ export async function loadFlueConfig(
 	if (!configPath) return { configPath: undefined, config: {} };
 	const configModule = await loadFlueConfigModule(configPath);
 	const source = path.relative(path.resolve(opts.cwd), configPath) || configPath;
-	const raw = configModule.default;
-	if (raw == null || typeof raw !== 'object') {
-		throw new Error(`[flue] ${source} must export a config object as the default export.`);
-	}
-	return { configPath, config: parseFlueConfig(raw, source) };
+	return { configPath, config: parseFlueConfig(configModule.default, source) };
 }
 
 /**
@@ -283,7 +234,7 @@ export async function loadFlueConfigModule(
  * The directory authored modules are discovered from: `<root>/.flue` when it
  * exists as a directory, otherwise `<root>/src`, otherwise `<root>` itself.
  */
-export function resolveSourceRoot(root: string): string {
+function resolveSourceRoot(root: string): string {
 	for (const sourceDirectory of ['.flue', 'src']) {
 		const candidate = path.join(root, sourceDirectory);
 		try {
@@ -294,14 +245,14 @@ export function resolveSourceRoot(root: string): string {
 }
 
 /** Entry-module extensions, in lookup priority order. */
-export const PROJECT_ENTRY_EXTENSIONS = Object.freeze(['ts', 'mts', 'js', 'mjs']);
+const PROJECT_ENTRY_EXTENSIONS = Object.freeze(['ts', 'mts', 'js', 'mjs']);
 
 /**
  * Locate `<sourceRoot>/<basename>.<ext>` for the default entry lookup
  * (`app`, `db`, `cloudflare`), honoring the extension priority
  * {@link PROJECT_ENTRY_EXTENSIONS}. Returns `undefined` when absent.
  */
-export function discoverProjectEntry(sourceRoot: string, basename: string): string | undefined {
+function discoverProjectEntry(sourceRoot: string, basename: string): string | undefined {
 	for (const ext of PROJECT_ENTRY_EXTENSIONS) {
 		const candidate = path.join(sourceRoot, `${basename}.${ext}`);
 		if (fs.existsSync(candidate)) return candidate;
@@ -341,19 +292,12 @@ export interface ResolvedFlueProject {
 	agents: string | undefined;
 	/** Built-in provider IDs to register, or `undefined` for all built-ins. */
 	providers: string[] | undefined;
-	/** Cloudflare default-tracing injection; `undefined` means on. */
-	tracing: boolean | undefined;
 }
 
 /**
- * Resolve a validated config against the filesystem: source-root lookup
- * (`.flue/` → `src/` → root) plus entry discovery with the `ts > mts > js >
- * mjs` extension priority. Explicit entry paths resolve from the config
- * file's directory and must exist (a typo, not a "not configured" state);
- * unset entries fall back to the source-root lookup and may be absent.
- *
- * Whether a missing entry is an error is the host's call (e.g. the Vite
- * plugin requires `app`; `flue run` requires none).
+ * Resolve a validated config against the filesystem: the source root and each
+ * entry path. A missing explicit entry throws; a missing default entry is
+ * `undefined`.
  */
 export function resolveFlueProject(opts: ResolveFlueProjectOptions): ResolvedFlueProject {
 	const root = path.resolve(opts.root);
@@ -369,7 +313,6 @@ export function resolveFlueProject(opts: ResolveFlueProjectOptions): ResolvedFlu
 		cloudflare: resolveEntry('cloudflare', config.cloudflare, baseDir, sourceRoot),
 		agents: config.agents,
 		providers: config.providers,
-		tracing: config.tracing,
 	};
 }
 

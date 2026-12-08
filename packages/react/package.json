@@ -1,6 +1,6 @@
 {
 	"name": "@flue/react",
-	"version": "2.3.1",
+	"version": "3.0.0-beta.1",
 	"type": "module",
 	"license": "Apache-2.0",
 	"homepage": "https://flueframework.com/",
@@ -32,13 +32,13 @@
 	},
 	"devDependencies": {
 		"@flue/sdk": "workspace:*",
-		"@testing-library/react": "^16.3.0",
-		"@types/react": "^19.1.8",
-		"happy-dom": "^20.11.0",
-		"react": "^19.1.1",
-		"react-dom": "19.2.8",
-		"tsdown": "^0.22.7",
+		"@testing-library/react": "^16.3.3",
+		"@types/react": "^19.3.0",
+		"happy-dom": "^21.0.3",
+		"react": "19.3.1",
+		"react-dom": "19.3.1",
+		"tsdown": "^0.23.1",
 		"typescript": "^7.0.2",
-		"vitest": "^4.1.6"
+		"vitest": "^5.0.5"
 	}
 }

@@ -2,8 +2,8 @@
 
 This is the flagship example for Flue's **custom hooks** authoring model: an
 agent as a plain function, composed from smaller hook functions, with a
-durable phase recorded in `usePersistentState` — no workflow engine, no conditional
-tool mounting.
+durable phase recorded in `usePersistentState` — no workflow engine, and one
+stable tool set for the whole conversation.
 
 ## What it demonstrates
 
@@ -15,10 +15,9 @@ tool mounting.
   contribute its prose (the author formats headings and prose themselves).
 - **All phases are always connected.** `useGathering(...)`, `useDrafting(...)`,
   `useCommitting(...)`, `useDone()`, and `useRetention(...)` all run on every
-  render, unconditionally. Hook calls must never be conditional — the runtime
-  enforces structural invariance across renders and fails the run if the
-  mounted set changes. Nothing here "unlocks" a phase by mounting new tools;
-  every tool exists for the agent's entire life.
+  render, unconditionally. Flue lets an agent mount tools conditionally, but
+  this one deliberately doesn't: nothing here "unlocks" a phase by mounting
+  new tools, and every tool exists for the agent's entire life.
 - **Guards and trust replace tool mounting.** Instead of hiding
   `commit_approved_refund` until a "committing" phase begins, `useCommitting`
   mounts it always and wraps it with `guarded()` (`src/machine.ts`): the
@@ -37,7 +36,7 @@ tool mounting.
   sentiment (`neutral` / `churn-risk`) are both `usePersistentState` values: written by
   tool `run()` functions, persisted atomically with the tool call that wrote
   them, and read fresh — through freshly re-rendered closures — on every
-  subsequent turn, including mid-run after a transition.
+  subsequent turn, including later in the same response after a transition.
 - **`useMachine` is userland, not framework.** `src/machine.ts` is a small
   hook built entirely out of public hooks (`usePersistentState`, `useInstruction`) —
   proof that authors can build their own conventions on top of custom hooks
@@ -77,12 +76,13 @@ pnpm exec vite dev
 
 Vite prints the local URL it serves (`http://localhost:5173` by default —
 substitute yours below). Agent prompts are fire-and-forget: `POST` returns a
-`202` admission, and a `GET` of the same URL streams the conversation.
+`202` receipt, and a `GET` of the same URL with `Accept: text/event-stream`
+streams the conversation.
 
 ```bash
 curl -X POST 'http://localhost:5173/agents/support/case-1' \
   -H 'content-type: application/json' \
-  -d '{"kind":"user","body":"Hi, my order #4821 never arrived and I am thinking about cancelling my subscription."}'
+  -d '{"message":"Hi, my order #4821 never arrived and I am thinking about cancelling my subscription."}'
 ```
 
 Build and typecheck without an API key:

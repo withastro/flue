@@ -25,8 +25,8 @@ minimumReleaseAgeExclude:
   - workerd
   - miniflare
   - '@ai-sdk/*'
-  - '@earendil-works/pi-ai'
-  - '@earendil-works/pi-agent-core'
+  # The pi packages release in lockstep from one monorepo.
+  - '@earendil-works/*'
   # Vendor SDKs pinned exactly by @earendil-works/pi-ai; the pi release
   # cadence is the effective gate for these.
   - '@anthropic-ai/sdk'

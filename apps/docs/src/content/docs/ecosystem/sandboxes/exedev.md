@@ -19,9 +19,9 @@ flue add sandbox exedev
 The blueprint installs `ssh2` and its TypeScript declarations, then creates `sandboxes/exedev.ts` in your source-root. The generated Node adapter uses SSH and SFTP for an existing VM and also exports optional helpers for explicit VM creation, cloning, readiness checks, and deletion.
 
 ```ts title="<source-root>/sandboxes/exedev.ts (abridged)"
-// flue-blueprint: sandbox/exedev@1
+// flue-blueprint: sandbox/exedev@2
 import { sandboxFromDriver } from '@flue/runtime';
-import type { FileStat, SandboxDriver, SandboxFactory, Sandbox } from '@flue/runtime';
+import type { FileStat, SandboxDriver, SandboxFactory, ExecutionEnv } from '@flue/runtime';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -32,7 +32,12 @@ import type { ConnectConfig, SFTPWrapper } from 'ssh2';
 /* ... generated SSH authentication, retry, connection, and stream interfaces ... */
 
 export class ExeDevSandboxDriver implements SandboxDriver {
-  /* ... generated SFTP connection and file operations ... */
+  /* ... generated SFTP connection, file reads, writes, stat, and listing ... */
+
+  /* Closes the SSH connection when Flue cleans up the environment. */
+  dispose(): void {
+    this.disconnect();
+  }
 
   async exec(
     command: string,
@@ -52,9 +57,9 @@ export class ExeDevSandboxDriver implements SandboxDriver {
 export function exedev(vm: ExeDevVm | string, options?: ExeDevAdapterOptions): SandboxFactory {
   const resolvedVm = typeof vm === 'string' ? { host: vm } : vm;
   return {
-    async createSandbox(): Promise<Sandbox> {
-      const { ssh } = await sshConnect(resolvedVm, options ?? {});
-      const driver = new ExeDevSandboxDriver(ssh);
+    async createSandbox(request): Promise<ExecutionEnv> {
+      const { ssh, disconnect } = await sshConnect(resolvedVm, options ?? {});
+      const driver = new ExeDevSandboxDriver(ssh, disconnect);
 
       let sandboxCwd = '/home/user';
       try {
@@ -65,13 +70,13 @@ export function exedev(vm: ExeDevVm | string, options?: ExeDevAdapterOptions): S
         /* ... retain /home/user when home-directory detection fails ... */
       }
 
-      return sandboxFromDriver(driver, sandboxCwd);
+      return sandboxFromDriver(driver, sandboxCwd).createSandbox(request);
     },
   };
 }
 ```
 
-Pass an SSH-reachable VM hostname or `ExeDevVm` to `exedev(...)` and assign the returned factory to an agent's `sandbox` property. Flue uses the detected remote home directory when available; `timeoutMs` remains in milliseconds and closes the SSH command stream at the deadline, returning exit code 124. File removal uses SFTP directly, so recursive and force options are rejected before mutation rather than emulated with a one-off shell command.
+Pass an SSH-reachable VM hostname or `ExeDevVm` to `exedev(...)` and return the factory from the agent's `useSandbox(() => ..., [])` function. Flue uses the detected remote home directory when available; `timeoutMs` remains in milliseconds and closes the SSH command stream at the deadline, returning exit code 124. File removal uses SFTP directly; a removal with the recursive or force option runs `rm` over SSH.
 
 ## Configure
 

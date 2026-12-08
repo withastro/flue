@@ -19,9 +19,9 @@ flue add sandbox mirage
 The Mirage blueprint installs `@struktoai/mirage-node` for Node or `@struktoai/mirage-browser` for Cloudflare when needed, then creates `sandboxes/mirage.ts` in your source-root. The generated adapter accepts an application-created `Workspace`; resource mounts, credentials, writable boundaries, and lifetime remain application-owned.
 
 ```ts title="<source-root>/sandboxes/mirage.ts (abridged)"
-// flue-blueprint: sandbox/mirage@1
+// flue-blueprint: sandbox/mirage@2
 import { sandboxFromDriver } from '@flue/runtime';
-import type { SandboxDriver, SandboxFactory, Sandbox, FileStat } from '@flue/runtime';
+import type { SandboxDriver, SandboxFactory, ExecutionEnv, FileStat } from '@flue/runtime';
 import type { Workspace as MirageWorkspace } from '@struktoai/mirage-core';
 
 export interface MirageAdapterOptions {
@@ -36,7 +36,7 @@ class MirageSandboxDriver implements SandboxDriver {
     private flueContextId: string,
   ) {}
 
-  /* ... generated workspace.fs operations; rm rejects recursive and force before mutation ... */
+  /* ... generated workspace.fs operations; rm with recursive or force runs rm through the shell ... */
 
   async stat(path: string): Promise<FileStat> {
     const s = await this.workspace.fs.stat(path);
@@ -109,7 +109,8 @@ class MirageSandboxDriver implements SandboxDriver {
 
 export function mirage(workspace: MirageWorkspace, options?: MirageAdapterOptions): SandboxFactory {
   return {
-    async createSandbox({ id }: { id: string }): Promise<Sandbox> {
+    async createSandbox(request): Promise<ExecutionEnv> {
+      const { id } = request;
       try {
         workspace.createSession(id);
       } catch {
@@ -118,13 +119,13 @@ export function mirage(workspace: MirageWorkspace, options?: MirageAdapterOption
 
       const sandboxCwd = options?.cwd ?? '/';
       const driver = new MirageSandboxDriver(workspace, id);
-      return sandboxFromDriver(driver, sandboxCwd);
+      return sandboxFromDriver(driver, sandboxCwd).createSandbox(request);
     },
   };
 }
 ```
 
-Pass `mirage(workspace)` as an agent's `sandbox` to expose mounted resources through a Mirage session keyed by the Flue context id. File stats preserve Mirage's unknown size or modification time by omitting those fields; `timeoutMs` creates a millisecond timeout signal, caller cancellation takes precedence, and only timeout cancellation becomes an exit-code-124 result. Mirage's direct filesystem API does not implement recursive or force removal, so the adapter rejects either option before mutation.
+Return `mirage(workspace)` from the agent's `useSandbox(() => ..., [])` function to expose mounted resources through a Mirage session keyed by the agent instance id. File stats preserve Mirage's unknown size or modification time by omitting those fields; `timeoutMs` creates a millisecond timeout signal, caller cancellation takes precedence, and only timeout cancellation becomes an exit-code-124 result. Mirage's direct filesystem API does not implement recursive or force removal, so the adapter runs `rm` through the Mirage shell when either option is set.
 
 ## Configure
 

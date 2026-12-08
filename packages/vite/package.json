@@ -1,6 +1,6 @@
 {
 	"name": "@flue/vite",
-	"version": "2.3.1",
+	"version": "3.0.0-beta.1",
 	"type": "module",
 	"license": "Apache-2.0",
 	"homepage": "https://flueframework.com/",
@@ -36,22 +36,23 @@
 	},
 	"dependencies": {
 		"@flue/runtime": "workspace:*",
-		"@hono/node-server": "^2.0.3",
-		"agents": "^0.20.1",
-		"magic-string": "^1.0.0",
-		"tinyglobby": "^0.2.15",
+		"@hono/node-server": "^2.1.5",
+		"agents": "^0.35.0",
+		"magic-string": "^1.4.3",
+		"tinyglobby": "^0.2.17",
 		"ulidx": "^2.4.1"
 	},
 	"peerDependencies": {
 		"vite": "^8.0.0"
 	},
 	"devDependencies": {
-		"@cloudflare/vite-plugin": "^1.39.2",
-		"@earendil-works/pi-ai": "^1.5.0",
-		"hono": "^4.12.32",
-		"tsdown": "^0.22.7",
+		"@cloudflare/vite-plugin": "^1.64.0",
+		"@earendil-works/pi-ai": "^1.8.0",
+		"@flue/sdk": "workspace:*",
+		"hono": "^4.13.13",
+		"tsdown": "^0.23.1",
 		"typescript": "^7.0.2",
-		"vite": "^8.1.2",
-		"vitest": "^4.1.6"
+		"vite": "^8.3.4",
+		"vitest": "^5.0.5"
 	}
 }

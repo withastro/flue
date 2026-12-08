@@ -81,13 +81,27 @@ function describeMissingArgs(cli: CAC, command: string | undefined): string {
 }
 
 /**
+ * The caller-safe fields of a Flue error: a `FlueApiError`'s envelope
+ * (`body.error`), else the error's own `type`, `details` and `dev`.
+ * Duck-typed: the error may come from the project's copy of the runtime.
+ */
+function flueErrorFields(error: object): Record<string, unknown> {
+	const body = (error as { body?: unknown }).body;
+	const envelope =
+		body && typeof body === 'object' ? (body as { error?: unknown }).error : undefined;
+	return envelope && typeof envelope === 'object'
+		? (envelope as Record<string, unknown>)
+		: (error as Record<string, unknown>);
+}
+
+/**
  * Best-effort message extraction for non-CLI errors. Flue errors carry the
  * caller-safe specifics in `details` (the message itself is deliberately
  * generic) — surface them.
  */
 export function describeError(error: unknown): string {
 	if (error instanceof Error) {
-		const details = (error as { details?: unknown }).details;
+		const details = flueErrorFields(error).details;
 		return typeof details === 'string' && details.trim() !== ''
 			? `${error.message} ${details}`
 			: error.message;
@@ -101,10 +115,10 @@ export function describeError(error: unknown): string {
 }
 
 /**
- * The `--json` envelope's error payload. Uniform across settlement failures
- * (`result.error`, possibly a serialized FlueError) and setup failures (a
- * thrown error): `message` always; `type`/`details`/`dev` when the underlying
- * error is a FlueError. `dev` carries developer-only guidance (may include
+ * The `--json` envelope's error payload. Uniform across admission failures
+ * (a `FlueApiError` carrying the runtime's error envelope) and setup
+ * failures (a thrown error): `message` always; `type`/`details`/`dev` when
+ * the error carries them. `dev` carries developer-only guidance (may include
  * local paths) — surfaced because the CLI's audience is the local developer.
  */
 export function errorPayload(error: unknown): {
@@ -116,9 +130,9 @@ export function errorPayload(error: unknown): {
 	const str = (value: unknown): string | undefined =>
 		typeof value === 'string' && value.trim() !== '' ? value : undefined;
 	if (error && typeof error === 'object') {
-		const fields = error as Record<string, unknown>;
+		const fields = flueErrorFields(error);
 		return {
-			message: str(fields.message) ?? describeError(error),
+			message: str((error as { message?: unknown }).message) ?? describeError(error),
 			...(str(fields.type) ? { type: fields.type as string } : {}),
 			...(str(fields.details) ? { details: fields.details as string } : {}),
 			...(str(fields.dev) ? { dev: fields.dev as string } : {}),

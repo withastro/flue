@@ -23,8 +23,8 @@ declare module 'virtual:flue/db' {
 
 declare module 'virtual:flue/agents' {
 	export interface ScannedAgent {
-		/** Agent identity (exported function name or `agentName` override); keys durable storage. */
-		readonly identity: string;
+		/** Agent name (exported function name or `agentName` override); keys durable storage. */
+		readonly agentName: string;
 		/** The agent function (the module's evaluated export). */
 		readonly agent: unknown;
 	}

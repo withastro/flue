@@ -1,16 +1,11 @@
-import type { FlueConversationPart } from '@flue/react';
-import { Brain, ChevronRight, CloudSun, Database, FileText } from 'lucide-react';
+import type { ToolCallState } from '@flue/react';
+import { Brain, ChevronRight, CloudSun, Database } from 'lucide-react';
 import { useState } from 'react';
-import {
-	Attachment,
-	AttachmentContent,
-	AttachmentMedia,
-	AttachmentTitle,
-} from '@/components/ui/attachment';
 import { Bubble, BubbleContent } from '@/components/ui/bubble';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
 import { Marker, MarkerContent, MarkerIcon } from '@/components/ui/marker';
 import { Spinner } from '@/components/ui/spinner';
+import type { Part } from '@/lib/parts';
 import { cn } from '@/lib/utils';
 import { Markdown } from './markdown';
 import { describeToolCall } from './tool-display';
@@ -67,46 +62,22 @@ function ReasoningPart({ text, streaming }: { text: string; streaming: boolean }
 	);
 }
 
-function FilePart({ part }: { part: Extract<FlueConversationPart, { type: 'file' }> }) {
-	// The SDK fills `url` in (a hosted URL for recorded attachments, a `data:` URL
-	// for the optimistic echo); render it directly when present.
-	const title = part.filename ?? part.mediaType;
-
-	if (part.url && part.mediaType.startsWith('image/')) {
-		return (
-			<img
-				src={part.url}
-				alt={title}
-				className="my-1.5 max-h-64 w-fit rounded-lg border border-border object-contain"
-			/>
-		);
+/** The tool result's text, or the output the running tool has published so far. */
+function toolOutput(tool: ToolCallState): string | undefined {
+	if (tool.result) {
+		return tool.result.content
+			.map((block) => (block.type === 'text' ? block.text : `[image ${block.mimeType}]`))
+			.join('');
 	}
-
-	return (
-		<Attachment className="my-1.5 w-fit">
-			<AttachmentMedia>
-				<FileText className="size-4 text-muted-foreground" />
-			</AttachmentMedia>
-			<AttachmentContent>
-				<AttachmentTitle>
-					{part.url ? (
-						<a href={part.url} target="_blank" rel="noreferrer" className="hover:underline">
-							{title}
-						</a>
-					) : (
-						title
-					)}
-				</AttachmentTitle>
-			</AttachmentContent>
-		</Attachment>
-	);
+	return tool.output;
 }
 
-function ToolPart({ part }: { part: Extract<FlueConversationPart, { type: 'dynamic-tool' }> }) {
+function ToolPart({ tool }: { tool: ToolCallState }) {
 	const [open, setOpen] = useState(false);
-	const running = part.state === 'input-available';
-	const errored = part.state === 'output-error';
-	const { icon: Icon, summary } = describeToolCall(part);
+	const running = tool.status !== 'done';
+	const errored = tool.result?.isError === true;
+	const { icon: Icon, summary } = describeToolCall(tool);
+	const output = toolOutput(tool);
 	return (
 		<Collapsible open={open} onOpenChange={setOpen} className="my-1.5">
 			<Marker asChild variant="border" className={cn(errored && 'text-destructive')}>
@@ -125,12 +96,9 @@ function ToolPart({ part }: { part: Extract<FlueConversationPart, { type: 'dynam
 			</Marker>
 			<CollapsibleContent>
 				<div className="mt-1.5 space-y-2 rounded-md border border-border bg-muted/30 p-2.5 text-xs">
-					<ToolPayload label="Input" value={part.input} />
-					{part.state === 'output-available' ? (
-						<ToolPayload label="Output" value={part.output} />
-					) : null}
-					{part.state === 'output-error' ? (
-						<ToolPayload label="Error" value={part.errorText} />
+					<ToolPayload label="Input" value={tool.args} />
+					{output !== undefined ? (
+						<ToolPayload label={errored ? 'Error' : 'Output'} value={output} />
 					) : null}
 				</div>
 			</CollapsibleContent>
@@ -182,16 +150,14 @@ function WeatherCard({ weather }: { weather: WeatherData }) {
 }
 
 /**
- * Data parts are agent-defined (`useMessageData`): the part type is
- * `data-<name>` and the payload rides `data`. The demo special-cases the
- * weather card its helper agent streams; anything else renders as a generic
- * named-data disclosure so pointing the demo at an arbitrary agent still
- * shows what arrived.
+ * Data messages are agent-defined (`useDataWriter`): a name plus a payload. The
+ * demo special-cases the weather card its helper agent streams; anything else
+ * renders as a generic named-data disclosure so pointing the demo at an
+ * arbitrary agent still shows what arrived.
  */
-function DataPart({ part }: { part: Extract<FlueConversationPart, { data: unknown }> }) {
-	const name = part.type.slice('data-'.length);
+export function DataPart({ name, data }: { name: string; data: unknown }) {
 	if (name === 'weather') {
-		const weather = readWeatherData(part.data);
+		const weather = readWeatherData(data);
 		if (weather) return <WeatherCard weather={weather} />;
 	}
 	return (
@@ -201,7 +167,7 @@ function DataPart({ part }: { part: Extract<FlueConversationPart, { data: unknow
 				{name}
 			</div>
 			<pre className="overflow-x-auto whitespace-pre-wrap break-words font-mono text-[0.78rem] leading-relaxed">
-				{JSON.stringify(part.data, null, 2)}
+				{JSON.stringify(data, null, 2)}
 			</pre>
 		</div>
 	);
@@ -219,17 +185,13 @@ function ToolPayload({ label, value }: { label: string; value: unknown }) {
 	);
 }
 
-export function MessagePart({ part }: { part: FlueConversationPart }) {
+export function MessagePart({ part }: { part: Part }) {
 	switch (part.type) {
 		case 'text':
-			return <TextPart text={part.text} streaming={part.state === 'streaming'} />;
+			return <TextPart text={part.text} streaming={part.streaming} />;
 		case 'reasoning':
-			return <ReasoningPart text={part.text} streaming={part.state === 'streaming'} />;
-		case 'file':
-			return <FilePart part={part} />;
-		case 'dynamic-tool':
-			return <ToolPart part={part} />;
-		default:
-			return part.type.startsWith('data-') ? <DataPart part={part} /> : null;
+			return <ReasoningPart text={part.text} streaming={part.streaming} />;
+		case 'tool':
+			return <ToolPart tool={part.tool} />;
 	}
 }

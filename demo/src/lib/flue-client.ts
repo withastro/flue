@@ -4,7 +4,6 @@ import type { Connection } from './types';
 /** Out-of-the-box target: react-chat's credential-free faux assistant under `vite dev`. */
 export const DEFAULT_CONNECTION: Connection = {
 	agentUrl: 'http://localhost:3583/api/agents/assistant',
-	live: 'sse',
 };
 
 /**
@@ -23,7 +22,7 @@ export function agentNameFromUrl(agentUrl: string): string {
 }
 
 /**
- * A client addresses one conversation by URL: the configured agent mount URL
+ * A client addresses one agent instance by URL: the configured agent mount URL
  * plus the caller-chosen conversation id.
  */
 export function createConversationClient(

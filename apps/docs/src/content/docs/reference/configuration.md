@@ -23,9 +23,9 @@ export default defineConfig({
 });
 ```
 
-The file is optional, every field is optional, and the configuration must be the module's **default export**. A module without an object default export fails with `[flue] <file> must export a config object as the default export.`
+The file is optional, every field is optional, and the configuration must be the module's **default export**. A module without an object default export fails with a `[flue]` error naming the file.
 
-### `defineConfig()`
+## `defineConfig()`
 
 ```ts
 function defineConfig(config: FlueConfig): FlueConfig;
@@ -33,9 +33,9 @@ function defineConfig(config: FlueConfig): FlueConfig;
 
 Returns the configuration unchanged; exists for type checking and editor completion. A plain object default export is equally valid.
 
-### File discovery
+## File discovery
 
-The config file is searched in the project root — the Vite root for the `flue()` plugin, the working directory for `flue run`. Basenames are tried in this priority order (first hit wins):
+The config file is searched in the project root: the Vite root for the `flue()` plugin, the working directory for `flue run`. Basenames are tried in this priority order (first hit wins):
 
 1. `flue.config.ts`
 2. `flue.config.mts`
@@ -46,20 +46,20 @@ The config file is searched in the project root — the Vite root for the `flue(
 
 When several of these files coexist in the same directory, the `flue()` plugin logs a warning naming the winner (`[flue] Multiple Flue config files found (…); using <basename>.`); `flue run` selects silently by the same priority. There is no user-facing option to point the plugin or the CLI at a differently named config file; an explicit path exists only on the [programmatic API](#resolveflueconfigpath).
 
-### Module evaluation
+## Module evaluation
 
-The config module is evaluated with Node's native dynamic `import()`, cache-busted on every load — not through Vite. Vite aliases, plugins, and transforms do not apply; every import in the config file must be resolvable by Node itself.
+The config module is evaluated with Node's native dynamic `import()`, cache-busted on every load. Vite does not evaluate it. Vite aliases, plugins, and transforms do not apply; every import in the config file must be resolvable by Node itself.
 
 TypeScript config files rely on Node's type-stripping loader:
 
-- Node ≥ 22.19 or ≥ 23.6 is required. On older Node, loading a `.ts` config fails with `[flue] Cannot load <file>: this Node (v…) does not support TypeScript natively.`
+- Node ≥ 22.18 or ≥ 23.6 is required. On older Node, loading a `.ts` config fails with `[flue] Cannot load <file>: this Node (v…) does not support TypeScript natively.`
 - Only erasable TypeScript syntax is accepted. `enum`, `namespace` with runtime code, parameter properties, and decorators fail with `[flue] <file> uses TypeScript syntax that Node's type-stripping loader doesn't support …`.
 
-### Validation
+## Validation
 
 The default export is validated strictly against the field set below:
 
-- An unknown field is an error. (`flue run` is the one exception: it drops unknown keys instead of rejecting; see [`flue run`](#flue-run).)
+- An unknown field is an error. `flue run` reads a subset of fields and drops the rest before validation; see [`flue run`](#flue-run).
 - A non-object value fails with `[flue] <source> must be a config object.`
 - Field-level failures (invalid `target` value, empty path strings) are reported together as `[flue] Invalid config in <source>:` followed by one line per field.
 
@@ -73,45 +73,44 @@ interface FlueConfig {
   cloudflare?: string;
   agents?: string;
   providers?: string[];
-  tracing?: boolean;
 }
 ```
 
 `FlueConfig` is exported from `@flue/runtime/config`. The same object shape is accepted by the config file's default export and by [`flue()`](#the-flue-vite-plugin) inline options.
 
-### `target`
+## `target`
 
 The build and development target.
 
 - `'node'` — build a self-starting Node.js server. See [the Node.js target](/docs/guide/node-target/).
 - `'cloudflare'` — build a Workers-compatible application with one Durable Object class per agent. See [the Cloudflare target](/docs/guide/cloudflare-target/).
-- Default: unset. The `flue()` plugin then auto-detects the target from the Vite plugin array — see [Target detection](#target-detection). An explicit value overrides detection.
+- Default: unset. The `flue()` plugin then auto-detects the target from the Vite plugin array; see [Target detection](#target-detection). An explicit value overrides detection.
 - `flue run` ignores `target` entirely; it is always Node-local.
 
-### `app`
+## `app`
 
-Path to the application entry (`app.ts`) — the project's route map and the only module the Vite plugin requires to exist. See [Routing](/docs/guide/routing/).
+Path to the application entry (`app.ts`): the project's route map and the only module the Vite plugin requires to exist. See [Routing](/docs/guide/routing/).
 
 - Default: the entry lookup `app.{ts,mts,js,mjs}` under the [source root](#entry-path-resolution). When no file resolves, `vite dev` and `vite build` fail with `[flue] No app entry found. …`.
 - A relative value resolves from the config file's directory. An explicit path that does not exist is an error: ``[flue] Configured `app` entry not found: <path>``.
 
-### `db`
+## `db`
 
-Path to the persistence entry (`db.ts`), whose default export is the project's persistence adapter. Node target only. See [Database](/docs/guide/database/).
+Path to the persistence entry (`db.ts`), whose default export is the [`FlueStorage`](/docs/reference/data-persistence-api/#fluestorage) every agent instance persists in. Node target only. See [Database](/docs/guide/database/).
 
-- Default: the entry lookup `db.{ts,mts,js,mjs}` under the source root; when nothing resolves, the Node target uses its built-in SQLite default.
+- Default: the entry lookup `db.{ts,mts,js,mjs}` under the source root. When nothing resolves, the built Node server uses [`memory()`](/docs/reference/data-persistence-api/#memory) and `vite dev` uses `sqlite()` in `node_modules/.cache/flue/dev-storage`.
 - Same resolution and existence rules as `app`.
-- On the Cloudflare target, a resolved `db` entry — discovered or explicit — is a hard error: `[flue] Custom persistence (db.ts) is not supported on the Cloudflare target. …` Cloudflare agents persist in Durable Object SQLite.
+- On the Cloudflare target, a resolved `db` entry, discovered or explicit, is an error: `[flue] Custom persistence (db.ts) is not supported on the Cloudflare target. …` Cloudflare agents persist in their Durable Object's SQLite storage.
 
-### `cloudflare`
+## `cloudflare`
 
-Path to the non-HTTP Cloudflare handlers entry (`cloudflare.ts`), whose default export contributes Worker handlers (`scheduled`, `queue`, …) to the generated Worker entry. See [Extending the `cloudflare.ts` entrypoint](/docs/guide/cloudflare-target/#extending-cloudflarets-entrypoint).
+Path to the non-HTTP Cloudflare handlers entry (`cloudflare.ts`), whose default export contributes Worker handlers (`scheduled`, `queue`, …) to the generated Worker entry. See [The `cloudflare.ts` entrypoint](/docs/guide/cloudflare-target/#the-cloudflarets-entrypoint).
 
 - Default: the entry lookup `cloudflare.{ts,mts,js,mjs}` under the source root.
 - Same resolution and existence rules as `app`.
 - Consumed only by the Cloudflare target; a resolved entry is inert on Node.
 
-### `agents`
+## `agents`
 
 A glob narrowing the [`'use agent'` scan](/docs/guide/building-agents/#use-agent-directive), interpreted relative to the source root (for example `'agents/**/*.ts'`).
 
@@ -119,25 +118,17 @@ A glob narrowing the [`'use agent'` scan](/docs/guide/building-agents/#use-agent
 - Matches are always restricted to `.ts`/`.mts`/`.js`/`.mjs` files. `node_modules/`, `dist/`, `output/`, and `.wrangler/` directories are always excluded, and dot-directories are not matched.
 - `flue run` ignores `agents`; it takes an explicit module path and performs no scan.
 
-### `providers`
+## `providers`
 
-The providers registered at server start, by provider ID (for example `['anthropic', 'openai']`). Each entry becomes a `@earendil-works/pi-ai/providers/<id>` factory import in the generated entry — `'cloudflare'` selects Flue's own Workers AI binding provider instead — so only the listed providers ship in the build.
+The providers registered at server start, by provider ID (for example `['anthropic', 'openai']`). Each entry becomes a `@earendil-works/pi-ai/providers/<id>` factory import in the generated entry (`'cloudflare'` selects Flue's Workers AI binding provider instead), so only the listed providers ship in the build.
 
-- Default: unset — every built-in provider registers, the Workers AI binding provider included on the Cloudflare target.
-- The list is exhaustive: on the Cloudflare target, `cloudflare/...` models require `'cloudflare'` in the list. On the Node target, `'cloudflare'` is a config error — the Workers AI binding only exists on Workers.
+- Default: unset. Every built-in provider registers, the Workers AI binding provider included on the Cloudflare target.
+- The list is exhaustive: on the Cloudflare target, `cloudflare/...` models require `'cloudflare'` in the list. On the Node target, `'cloudflare'` is a config error, because the Workers AI binding exists only on Workers.
 - Entries are validated as lowercase alphanumerics and dashes; an ID Pi doesn't ship fails the build with the unresolvable import path.
 - Custom providers registered with `setProvider()` in `app.ts` are unaffected, and a user registration always wins over a listed provider with the same ID.
 - `flue run` ignores `providers`; it always registers the full built-in set.
 
 The full semantics live in the [Provider API reference](/docs/reference/provider-api/#the-providers-config).
-
-### `tracing`
-
-Agent tracing on the Cloudflare target (the built-in [`createCloudflareTracing()`](/docs/guide/cloudflare-target/#createcloudflaretracing) install). Inert on Node.
-
-- Default: unset — tracing is on. Spans flow once [Workers Traces](https://developers.cloudflare.com/workers/observability/traces/) is enabled on the account; until then the instrumentation is a platform no-op.
-- `false` drops it from the build.
-- An explicit `instrument(createCloudflareTracing(...))` at `app.ts` module scope always replaces the built-in install, whatever this field is set to — customizing does not require `tracing: false`.
 
 ## Entry-path resolution
 
@@ -176,7 +167,7 @@ The plugin options are a `FlueConfig`. During Vite config resolution the plugin:
 
 The project resolves against the Vite root (`root` in the Vite config, else the working directory). If another plugin changes `root` after `flue()` has resolved, config resolution fails with an error directing you to set `root` in the Vite config itself.
 
-### Target detection
+## Target detection
 
 The effective target is decided in this order:
 
@@ -187,38 +178,38 @@ The effective target is decided in this order:
 Cloudflare wiring is validated at config-resolution time; each failure is a distinct error:
 
 - `target: 'cloudflare'` without `@cloudflare/vite-plugin` in the plugin array.
-- `cloudflare()` listed before `flue()` — `flue()` must precede it, because the sibling's config resolution invokes Flue's [worker-config customizer](#flueworkerconfig) and needs the completed project resolution and agent scan.
+- `cloudflare()` listed before `flue()`. `flue()` must precede it, because the sibling's config resolution invokes Flue's [worker-config customizer](#flueworkerconfig) and needs the completed project resolution and agent scan.
 - The Cloudflare plugin present but not visible to `flue()` as a plain `plugins` entry (wrapped in a Promise, or injected by another plugin).
 - `cloudflare()` invoked without `config: flueWorkerConfig()`, leaving the sibling without Flue's Worker entry and Durable Object bindings.
 
-### Vite configuration set by the plugin
+## Vite configuration set by the plugin
 
 On every target and mode the plugin sets `appType: 'custom'` and dedupes `@flue/runtime` and `hono` to a single copy per module graph.
 
 On the **Node target**, `vite build` additionally forces: `build.ssr: true`, `build.target: 'node22'`, the two-entry rolldown input (the self-starting `server.mjs` plus the non-listening `app.mjs` chunk it imports), `.mjs` entry and chunk file names, and ES module output. Node builtins, the project's `package.json` dependencies (with their subpaths), and Flue's optional native dependencies stay external to the bundle. User-set values at these forced paths are overridden with a warning (`[flue] The following Vite config options are overridden by flue(): …`), not an error. The user keeps:
 
-- `build.outDir` — default `'dist'`. An output directory that resolves to (or contains) the project root or source root — including through symlinks or junctions — is rejected, because the build empties it: `[flue] build.outDir "…" resolves to "…", which is or contains the … . …`
+- `build.outDir` — default `'dist'`. An output directory that resolves to (or contains) the project root or source root, including through symlinks or junctions, is rejected, because the build empties it: `[flue] build.outDir "…" resolves to "…", which is or contains the … . …`
 - `build.sourcemap` — default `true`.
 - `build.emptyOutDir` — left to Vite's own default and fencing.
 
-In `vite dev` and `vite preview` (both targets), `server.cors` / `preview.cors` default to a localhost-only credentialed policy that also exposes the durable-stream coordination headers (`Stream-Next-Offset`, `Stream-Up-To-Date`, `Location`); an explicit user value replaces the default. Deployed servers apply no CORS — see [Routing](/docs/guide/routing/).
+In `vite dev` and `vite preview` (both targets), `server.cors` / `preview.cors` default to a policy that allows credentialed requests from localhost origins and caches preflights for 86400 seconds. An explicit user value replaces the default. Deployed servers apply no CORS; see [Routing](/docs/guide/routing/).
 
 On the Node target, `vite dev` also loads the project's `.env` file set (Vite's standard `.env`, `.env.local`, `.env.[mode]`, `.env.[mode].local`) into `process.env` with shell-wins semantics, matching `flue run`. Cloudflare dev-time variables (`.dev.vars`) belong to the Cloudflare plugin instead.
 
 On the **Cloudflare target** the plugin imposes no build configuration; `@cloudflare/vite-plugin` owns the Worker build, dev server, and preview.
 
-### Virtual modules
+## Virtual modules
 
 The plugin serves six virtual modules; they are resolvable only inside module graphs the plugin owns:
 
 - `virtual:flue/app` — the resolved `app` entry (required).
-- `virtual:flue/db` — the resolved `db` entry, or a stub exporting `undefined` (the built-in default adapter is then used).
+- `virtual:flue/db` — the resolved `db` entry, or a stub exporting `undefined` (the default storage is then used).
 - `virtual:flue/agents` — the scanned `'use agent'` module set.
 - `virtual:flue/providers` — provider registration generated from [`providers`](#providers) (or the all-built-ins default).
 - `virtual:flue/server` — the Node server bootstrap.
 - `virtual:flue/worker` — the generated Cloudflare Worker entry (wrangler `main`; one Durable Object class per agent).
 
-### `FlueVitePluginApi`
+## `FlueVitePluginApi`
 
 ```ts
 interface FlueVitePluginApi {
@@ -271,42 +262,43 @@ export default defineConfig({
 - The `nodejs_compat` compatibility flag, unioned into `compatibility_flags`.
 - Validation of a user-set `compatibility_date`: it must be `YYYY-MM-DD` and at least `2026-04-01`. An older date is an error, not a silent bump. An unset date is left to the Cloudflare plugin's own default.
 
-Everything else in the wrangler config — `name`, user Durable Objects, containers, R2 buckets, migrations — passes through untouched. Flue never reads, merges, or writes a wrangler config file; see [`wrangler.jsonc`](/docs/guide/cloudflare-target/#wranglerjsonc). Under `vite preview` the customizer is a no-op (preview serves the already-built Worker output).
+Everything else in the wrangler config (`name`, user Durable Objects, containers, R2 buckets, migrations) passes through untouched. Flue never reads, merges, or writes a wrangler config file; see [`wrangler.jsonc`](/docs/guide/cloudflare-target/#wranglerjsonc). Under `vite preview` the customizer is a no-op (preview serves the already-built Worker output).
 
 ## Resolution by consumer
 
-### `vite dev`
+## `vite dev`
 
 Config resolution runs in the plugin's `config` hook: discover `flue.config.*` in the Vite root, merge inline options, resolve entries, require `app`, scan agents. The dev server then keeps the resolution live:
 
-- An edit to the discovered `flue.config.*` — or the creation of any `flue.config.*` candidate when none existed at startup — restarts the dev server, which re-runs the full resolution.
+- An edit to the discovered `flue.config.*`, or the creation of any `flue.config.*` candidate when none existed at startup, restarts the dev server, which re-runs the full resolution.
 - A change to the scanned agent set (file added/removed, directive or identity change) regenerates `virtual:flue/agents` and reloads the app on Node; on Cloudflare it restarts the dev server, so the Worker entry and Durable Object bindings are regenerated.
 - On Cloudflare, an authored `wrangler.jsonc`/`wrangler.json`/`wrangler.toml` appearing or disappearing at the root restarts the dev server; edits to an existing file are handled by the Cloudflare plugin itself.
 - Scan failures during watching (mid-edit syntax, duplicate identities) are logged and leave the last good agent set in place.
+- On Node, without a `db` entry, instances persist in `sqlite()` storage at `node_modules/.cache/flue/dev-storage`. The directory is deleted when the dev server starts and kept across app reloads. Each reload closes the previous application's instances; interrupted work resumes when an instance is next opened.
 
-### `vite build`
+## `vite build`
 
 Same resolution as `vite dev`, once. `app` is required; the agent scan must succeed; on Node the [forced build configuration](#vite-configuration-set-by-the-plugin) and the `build.outDir` safety check apply; on Cloudflare the ordering and wiring [validation](#target-detection) applies and the merged wrangler config is emitted into the build output by the Cloudflare plugin.
 
-### `vite preview`
+## `vite preview`
 
 Preview is artifact-based: the config file is still discovered, loaded, and validated, and entries are resolved, but nothing is required, no agent scan runs, and nothing is generated. Node preview serves the built `dist/` output; Cloudflare preview is owned entirely by the Cloudflare plugin (workerd over the built Worker).
 
-### `flue run`
+## `flue run`
 
 [`flue run`](/docs/cli/run/) resolves configuration directly, without Vite config or the plugin:
 
 - `flue.config.*` is discovered from the **working directory** (which is also the project root); `vite.config.ts` is never read.
-- Unknown config keys are dropped before validation instead of rejected.
+- Only `target`, `app`, `db`, `cloudflare`, and `agents` are read. Every other key, `providers` included, is dropped before validation.
 - `target` and `agents` are ignored: the run is always Node-local, and the agent module is the explicit `<path>` argument, not a scan result.
-- `db` is honored; without one, the run uses a SQLite database at `node_modules/.cache/flue/run.db` under the project root.
+- `db` is honored. Without one, the run uses `sqlite()` in `node_modules/.cache/flue/run` under the project root, one database file per instance, never cleared.
 - `app` and `cloudflare` are resolved but unused. Explicit-path existence checks still apply: a configured entry that does not exist fails the run.
 
 ## `@flue/runtime/config`
 
-The programmatic configuration module. It is host-side tooling — it touches the filesystem — and must be imported from build or CLI code, never from agent modules. [`defineConfig()`](#defineconfig) and [`FlueConfig`](#configuration-fields) are documented above.
+The programmatic configuration module. It is host-side tooling that touches the filesystem, and must be imported from build or CLI code, never from agent modules. [`defineConfig()`](#defineconfig) and [`FlueConfig`](#configuration-fields) are documented above.
 
-### `parseFlueConfig()`
+## `parseFlueConfig()`
 
 ```ts
 function parseFlueConfig(value: unknown, source?: string): FlueConfig;
@@ -314,7 +306,7 @@ function parseFlueConfig(value: unknown, source?: string): FlueConfig;
 
 Validates a raw config value (a config module's default export, or inline plugin options) against the strict field set. Throws with per-field diagnostics naming `source` (default `'flue config'`). Returns the validated `FlueConfig`.
 
-### `mergeFlueConfig()`
+## `mergeFlueConfig()`
 
 ```ts
 function mergeFlueConfig(file: FlueConfig, inline: FlueConfig): FlueConfig;
@@ -322,7 +314,7 @@ function mergeFlueConfig(file: FlueConfig, inline: FlueConfig): FlueConfig;
 
 Merges host-provided config over a discovered file config, per field: defined `inline` fields win, `undefined` fields fall through to `file`.
 
-### `resolveFlueConfigPath()`
+## `resolveFlueConfigPath()`
 
 ```ts
 interface ResolveFlueConfigPathOptions {
@@ -338,7 +330,7 @@ Resolves the absolute path of the project's `flue.config.*`, or `undefined` when
 - `cwd` — directory searched for the [config basenames](#file-discovery), and the base for `configFile`.
 - `configFile` — explicit config path (relative to `cwd`, or absolute). An explicit path that does not exist throws `[flue] Config file not found: <path>` rather than returning `undefined`.
 
-### `loadFlueConfig()`
+## `loadFlueConfig()`
 
 ```ts
 interface LoadedFlueConfig {
@@ -351,7 +343,7 @@ function loadFlueConfig(opts: ResolveFlueConfigPathOptions): Promise<LoadedFlueC
 
 Discovers, evaluates, and validates the project config in one step, under the [module-evaluation rules](#module-evaluation). Returns `{ configPath: undefined, config: {} }` when no config file exists. Throws on a missing explicit `configFile`, a non-object default export, or validation failure.
 
-### `loadFlueConfigModule()`
+## `loadFlueConfigModule()`
 
 ```ts
 function loadFlueConfigModule(absConfigPath: string): Promise<Record<string, unknown>>;
@@ -359,23 +351,7 @@ function loadFlueConfigModule(absConfigPath: string): Promise<Record<string, unk
 
 Evaluates a config file via native dynamic `import()` (cache-busted per call) and returns the module namespace, unvalidated. Type-stripping failures and unsupported-Node failures are rethrown with the diagnostic messages listed under [Module evaluation](#module-evaluation).
 
-### `resolveSourceRoot()`
-
-```ts
-function resolveSourceRoot(root: string): string;
-```
-
-Returns the directory authored modules are discovered from: `<root>/.flue` when it exists as a directory, otherwise `<root>/src`, otherwise `root`.
-
-### `discoverProjectEntry()`
-
-```ts
-function discoverProjectEntry(sourceRoot: string, basename: string): string | undefined;
-```
-
-Locates `<sourceRoot>/<basename>.<ext>` using the extension priority `ts`, `mts`, `js`, `mjs`. Returns `undefined` when no candidate exists.
-
-### `resolveFlueProject()`
+## `resolveFlueProject()`
 
 ```ts
 interface ResolveFlueProjectOptions {
@@ -393,7 +369,7 @@ Resolves a validated config against the filesystem, applying the rules in [Entry
 - `config` — the merged config to resolve. Default `{}`.
 - `configPath` — path of the config file the values came from; relative entry paths resolve from its directory. Defaults to resolving from `root`.
 
-### `ResolvedFlueProject`
+## `ResolvedFlueProject`
 
 ```ts
 interface ResolvedFlueProject {
@@ -404,24 +380,23 @@ interface ResolvedFlueProject {
   db: string | undefined;
   cloudflare: string | undefined;
   agents: string | undefined;
+  providers: string[] | undefined;
 }
 ```
 
-A project's fully resolved filesystem layout. `root`, `sourceRoot`, and the entry fields are absolute paths; `target` is passed through from the config (detection is the Vite plugin's job); `agents` is the scan glob verbatim as authored.
+A project's fully resolved filesystem layout. `root`, `sourceRoot`, and the entry fields are absolute paths; `target` is passed through from the config (detection is the Vite plugin's job); `agents` is the scan glob verbatim as authored; `providers` is passed through from the config.
 
-### Constants
+## Constants
 
 ```ts
 const FLUE_CONFIG_BASENAMES: readonly string[];
-const PROJECT_ENTRY_EXTENSIONS: readonly string[];
 ```
 
 - `FLUE_CONFIG_BASENAMES` — the [config basenames](#file-discovery), in priority order.
-- `PROJECT_ENTRY_EXTENSIONS` — the entry extension priority: `['ts', 'mts', 'js', 'mjs']`.
 
 ## What configuration does not cover
 
 - **Environment variables.** `flue.config.ts` declares no secrets and reads no `.env` mapping; API keys and runtime variables come from the process environment. See [Environment and secrets](/docs/guide/node-target/#environment-and-secrets).
 - **Wrangler configuration.** Worker name, routes, user bindings, containers, and migrations live in your own `wrangler.jsonc`; Flue only [contributes](#flueworkerconfig) its derived values at build time.
-- **Agent behavior.** Models, tools, sandboxes, and durability are configured in agent modules, not in `flue.config.ts`. See [Models](/docs/guide/models/) and [Tools](/docs/guide/tools/).
+- **Agent behavior.** Models, tools, and sandboxes are configured in agent modules, not in `flue.config.ts`. See [Models](/docs/guide/models/) and [Tools](/docs/guide/tools/).
 - **Vite options.** `flue.config.ts` carries no Vite configuration; server ports, plugins, and build overrides stay in `vite.config.ts`.

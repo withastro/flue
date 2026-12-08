@@ -6,12 +6,12 @@ A blueprint is a Markdown guide for an AI coding agent, not an npm package or ru
 
 ## Supported kinds
 
-| Kind       | Result                                                            |
-| ---------- | ----------------------------------------------------------------- |
-| `sandbox`  | A sandbox adapter for a remote execution provider.                |
-| `channel`  | Verified provider ingress, a client, and application-owned tools. |
-| `database` | A database adapter implementing Flue's `PersistenceAdapter`.      |
-| `tooling`  | A developer-tool integration such as observability or evaluation. |
+| Kind       | Result                                                             |
+| ---------- | ------------------------------------------------------------------ |
+| `sandbox`  | A sandbox adapter for a remote execution provider.                 |
+| `channel`  | Verified provider ingress, a client, and application-owned tools.  |
+| `database` | A `db.ts` whose `FlueStorage` opens one Pi `Storage` per instance. |
+| `tooling`  | A developer-tool integration such as observability or evaluation.  |
 
 Do not introduce a new kind without first discussing the required CLI, runtime, and maintenance changes with the Flue team. New blueprints within an existing kind are welcome.
 
@@ -70,7 +70,7 @@ A generated-file marker identifies the primary integration file managed by the b
 // flue-blueprint: sandbox/daytona@1
 ```
 
-Named guides use `// flue-blueprint: <kind>/<slug>@<version>` when they have a primary generated file. Put it only in that file: typically `channels/<provider>.ts` for a channel, `sandboxes/<provider>.ts` for a sandbox adapter, or `db.ts` for a database adapter. Do not mark agent wiring, clients, deployment modules, prerequisite or auxiliary files, or other complete TypeScript snippets. A database guide may mark each mutually exclusive complete `db.ts` alternative because each alternative is the primary file. Some named guides, such as `sandbox--cloudflare.md`, have no primary marked file; do not invent a marker in an auxiliary or deployment file.
+Named guides use `// flue-blueprint: <kind>/<slug>@<version>` when they have a primary generated file. Put it only in that file: typically `channels/<provider>.ts` for a channel, `sandboxes/<provider>.ts` for a sandbox adapter, or `db.ts` for a database integration. Do not mark agent wiring, clients, deployment modules, prerequisite or auxiliary files, or other complete TypeScript snippets. A database guide may mark each mutually exclusive complete `db.ts` alternative because each alternative is the primary file. Some named guides, such as `sandbox--cloudflare.md`, have no primary marked file; do not invent a marker in an auxiliary or deployment file.
 
 Every named guide must tell the coding agent how to update an implementation with no usable marker. The agent inspects and compares the existing implementation against the complete current blueprint, applies every relevant change while preserving customizations, and then adds or updates the marker if the blueprint has a primary marked file. When there is no primary marked file, comparison is the durable update behavior. Put this instruction immediately before or within `## Upgrade Guide` so it is included in the served blueprint.
 
@@ -101,29 +101,27 @@ Generic `sandbox.md` points to the sandbox adapter contract and a known implemen
 A channel blueprint should:
 
 1. Inspect the target, source root, app entrypoint, agents, environment types, and secret conventions.
-2. Install a first-party ingress package when available and an established outbound SDK or narrow Fetch client.
-3. Create `channels/<provider>.ts` with named `channel` and `client` exports.
-4. Mount the channel in `app.ts` (`app.route('/channels/<provider>', channel.route())`) and derive every provider webhook URL from the mount path.
-5. Use constructor-owned verified callbacks and exact default-path guidance.
-6. Dispatch normalized provider input and stable delivery identity.
+2. Install an established outbound SDK or narrow Fetch client.
+3. Create `channels/<provider>.ts` exporting a plain Hono sub-app named after the provider, plus the outbound `client`.
+4. Mount the sub-app in `app.ts` (`app.route('/channels/<provider>', <provider>)`) and derive every provider webhook URL from the mount path.
+5. Verify the provider signature inline with Web Crypto against the exact request bytes, and give exact default-path guidance.
+6. Dispatch normalized provider input with the stable delivery id as the `requestId`.
 7. Define only requested tools, with trusted destinations outside model arguments.
 8. Verify signed payloads against the project's actual build target.
 
 Do not imply a common provider-client API or install generic tool collections.
 
-### Database adapter blueprints
+### Database blueprints
 
-Database blueprints produce a source-root `db.ts` that default-exports a `PersistenceAdapter`, not a file under `sandboxes/`.
+Database blueprints produce a source-root `db.ts` that default-exports a `FlueStorage` (from `@flue/runtime`): a factory that opens one Pi Durable `Storage` per agent instance. The generic guide points to that contract, to Pi's `SqliteStorage` facade for SQLite-dialect backends, and to Pi's storage conformance suite for everything else.
 
-Named blueprints with first-party packages install `@flue/<backend>` and create a small `db.ts`. The generic guide points to the `PersistenceAdapter` contract and the PostgreSQL blueprint as an implementation example.
-
-Database adapters are for the Node target; Cloudflare uses Durable Object SQLite and rejects `db.ts`. Read connection strings from the environment and do not store application business data in the adapter.
+Database blueprints are for the Node target; Cloudflare uses Durable Object SQLite and rejects `db.ts`. Read connection strings from the environment and do not store application business data in the storage.
 
 ### Tooling blueprints
 
-Tooling is a catchall for developer integrations such as observability, evaluation, debugging, security, and operational services that do not implement the channel, database, or sandbox contracts.
+Tooling is a catchall for developer integrations such as evaluation, debugging, security, and operational services that do not implement the channel, database, or sandbox contracts.
 
-A tooling blueprint should inspect the configured target and runtime boundaries before selecting packages or extension points. Use target-specific SDKs, public Flue APIs such as `observe(...)`, and module-local Cloudflare extensions when generated Durable Objects require wrapping. Tooling may touch several existing application files; use a primary-file marker only when the integration owns one durable source file. Otherwise, comparison against the complete blueprint is the update contract.
+A tooling blueprint should inspect the configured target and runtime boundaries before selecting packages or extension points. Use target-specific SDKs and public Flue APIs: Flue Hooks and `useExtension(...)` from `@flue/runtime` inside agents, `@flue/sdk` from outside the application. Tooling may touch several existing application files; use a primary-file marker only when the integration owns one durable source file. Otherwise, comparison against the complete blueprint is the update contract.
 
 ## Adding a blueprint
 

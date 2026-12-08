@@ -1,7 +1,6 @@
 import * as fs from 'node:fs';
 import path from 'node:path';
 import { resolveFlueConfigPath } from '@flue/runtime/config';
-import type { ConversationStreamChunk } from '@flue/sdk';
 import type { CAC } from 'cac';
 import pc from 'picocolors';
 import { describeError, errorPayload, UsageError } from '../errors.ts';
@@ -14,7 +13,7 @@ import {
 } from '../flags.ts';
 import { closeExecutionForSignal } from '../lib/console-shutdown.ts';
 import { createEnvLoader, type EnvLoader, selectEnvFile } from '../lib/env.ts';
-import { createLineEventPresenter } from '../lib/line-event-presenter.ts';
+import { createLineViewPresenter } from '../lib/line-view-presenter.ts';
 import { createLocalAgentRun } from '../lib/run-local.ts';
 import { brandRows, error as cliError, row, success } from '../lib/terminal.ts';
 
@@ -32,11 +31,13 @@ export function registerRunCommand(cli: CAC): void {
 		.option('--name <agent>', 'Which agent to run when the module defines several')
 		.option('--id <id>', 'Conversation id to create or continue (default: a fresh id, printed)')
 		.option(
-			'--data <json>',
+			'--initial-data <json>',
 			'Creation data (JSON), read with useInitialData(); ignored on continues',
 		)
-		.option('--uid <uid>', 'Continue only the conversation incarnation with this uid')
-		.option('--new', 'Create only: reject when the conversation id already exists')
+		.option(
+			'--request-id <id>',
+			'Deduplication key for this message: a run repeating it reads the original reply instead of sending again',
+		)
 		.option('--json', 'Print a JSON result envelope to stdout instead of the message text')
 		.option('--env <path>', 'Load one alternate .env-format file before the run')
 		.example('  $ flue run src/agents/hello.ts -m "Hi there"')
@@ -51,8 +52,7 @@ interface RunArgs {
 	message: string;
 	id: string | undefined;
 	initialData: unknown;
-	/** Send condition: a string (--uid, continue-only) or null (--new, create-only). */
-	uid: string | null | undefined;
+	requestId: string | undefined;
 	json: boolean;
 	envFile: string | undefined;
 }
@@ -67,19 +67,7 @@ function validateRunOptions(modulePath: string, options: CliOptions): RunArgs {
 
 	const envFile = stringOption(options, 'env', '--env');
 
-	const initialData = jsonOption(options, 'data', '--data');
-	const uid = stringOption(options, 'uid', '--uid');
-	const createOnly = booleanOption(options, 'new');
-	if (uid !== undefined && createOnly) {
-		throw new UsageError(
-			'`--uid` continues an existing instance and `--new` creates a fresh one — pass one or the other.',
-		);
-	}
-	if (uid !== undefined && initialData !== undefined) {
-		throw new UsageError(
-			'`--uid` continues an existing instance, so `--data` could never apply. Pass one or the other.',
-		);
-	}
+	const initialData = jsonOption(options, 'initialData', '--initial-data');
 
 	return {
 		modulePath,
@@ -87,8 +75,7 @@ function validateRunOptions(modulePath: string, options: CliOptions): RunArgs {
 		message,
 		id: stringOption(options, 'id', '--id'),
 		initialData,
-		// The send condition: --uid <value> = continue-only, --new = create-only.
-		uid: createOnly ? null : uid,
+		requestId: stringOption(options, 'requestId', '--request-id'),
 		json: booleanOption(options, 'json'),
 		envFile,
 	};
@@ -108,13 +95,24 @@ function displayPath(root: string, filePath: string): string {
 	return relative && !relative.startsWith('..') && !path.isAbsolute(relative) ? relative : filePath;
 }
 
+/** Why a reply was not answered: the instance's reason, and its detail when there is one. */
+function describeUnanswered(reason: string, detail: unknown): string {
+	const text = detailText(detail);
+	return text === undefined ? reason : `${reason}: ${text}`;
+}
+
+function detailText(detail: unknown): string | undefined {
+	if (detail === undefined || detail === null) return undefined;
+	return typeof detail === 'string' ? detail : JSON.stringify(detail);
+}
+
 async function runAction(modulePath: string, options: CliOptions): Promise<void> {
 	const args = validateRunOptions(modulePath, options);
 	const envLoader = loadRunEnvironment(args.envFile);
 	const stderrLine = (line: string) => process.stderr.write(`${line}\n`);
 	// The presenter writes through process.stderr directly (not console.error)
 	// so it is unaffected by the run's console redirection.
-	const presenter = createLineEventPresenter({
+	const presenter = createLineViewPresenter({
 		write: stderrLine,
 		dim: pc.dim,
 		textHeading: pc.bold('assistant'),
@@ -125,18 +123,21 @@ async function runAction(modulePath: string, options: CliOptions): Promise<void>
 		agentName: args.agentName,
 		message: args.message,
 		initialData: args.initialData,
-		uid: args.uid,
+		requestId: args.requestId,
 		conversationId: args.id,
-		onEvent: (chunk) => presenter.present(chunk as ConversationStreamChunk),
+		observer: {
+			baseline: (view) => presenter.baseline(view),
+			update: (view) => presenter.present(view),
+		},
 		onRuntimeOutput: (line) => {
 			if (line.trim()) stderrLine(pc.dim(line));
 		},
 		onReady: (info) => {
 			brandRows('flue run', [
-				['agent', info.identity],
+				['agent', info.agentName],
 				['id', info.conversationId],
 				['config', info.configPath ? displayPath(info.root, info.configPath) : undefined],
-				['db', info.dbEntry ?? info.dbPath],
+				['db', info.db],
 				['env', fs.existsSync(envLoader.file) ? displayPath(info.root, envLoader.file) : undefined],
 			]);
 			stderrLine('');
@@ -162,44 +163,25 @@ async function runAction(modulePath: string, options: CliOptions): Promise<void>
 		const result = await execution.start();
 		presenter.flush();
 		stderrLine('');
-		if (result.outcome === 'completed') {
-			if (args.json) {
-				// The stable machine-readable envelope; documented in run-local.ts.
-				console.log(
-					JSON.stringify({
-						id: result.conversationId,
-						agent: result.identity,
-						submissionId: result.submissionId,
-						outcome: result.outcome,
-						message: result.message,
-						...(result.uid !== undefined ? { uid: result.uid } : {}),
-					}),
-				);
-			} else if (result.message !== '') {
-				console.log(result.message);
-			}
+		if (args.json) {
+			// The stable machine-readable envelope: the settled AgentReply with the
+			// instance id and agent; see the `flue run` reference.
+			const { conversationId, agentName, ...reply } = result;
+			console.log(JSON.stringify({ id: conversationId, agent: agentName, ...reply }));
+		}
+		if (result.status === 'done') {
+			if (!args.json && result.text !== '') console.log(result.text);
 			row('id', result.conversationId);
-			if (result.uid !== undefined) row('uid', result.uid);
 			success('agent completed');
 		} else {
-			if (args.json) {
-				console.log(
-					JSON.stringify({
-						id: result.conversationId,
-						agent: result.identity,
-						submissionId: result.submissionId,
-						outcome: result.outcome,
-						...(result.uid !== undefined ? { uid: result.uid } : {}),
-						...(result.error !== undefined ? { error: errorPayload(result.error) } : {}),
-					}),
-				);
-			}
 			row('id', result.conversationId);
-			if (result.outcome === 'aborted') {
+			if (result.reason === 'aborted') {
 				cliError('Agent run aborted.');
 				if (process.exitCode === undefined) process.exitCode = 130;
 			} else {
-				cliError(`Agent failed: ${describeError(result.error)}`);
+				cliError(
+					`Agent failed: ${result.reason ? describeUnanswered(result.reason, result.detail) : 'the reply was not answered.'}`,
+				);
 				process.exitCode = 1;
 			}
 		}
@@ -211,7 +193,7 @@ async function runAction(modulePath: string, options: CliOptions): Promise<void>
 			// settle and land in the branch above. Emit an envelope too, so `--json`
 			// yields exactly one JSON object on stdout for every failure mode.
 			if (args.json) {
-				console.log(JSON.stringify({ outcome: 'error', error: errorPayload(err) }));
+				console.log(JSON.stringify({ error: errorPayload(err) }));
 			}
 			cliError(describeError(err));
 			process.exitCode = 1;

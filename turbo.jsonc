@@ -21,13 +21,18 @@
 			"cache": false
 		},
 		"build": {
-			"dependsOn": ["^build"]
+			"dependsOn": ["^build"],
+			"outputs": ["dist/**"]
 		},
 		"apps-www#build": {
 			"dependsOn": ["^build"],
-			"inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/blueprints/**"]
+			"inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/blueprints/**"],
+			"outputs": ["dist/**"]
 		},
-		"//#check:lint": {},
+		// knip loads the examples' vite configs, which import the built @flue/vite and @flue/runtime.
+		"//#check:lint": {
+			"dependsOn": ["@flue/vite#build"]
+		},
 		"check:types": {
 			"dependsOn": ["build", "^build", "^check:types"],
 			"outputLogs": "errors-only"

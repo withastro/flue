@@ -1,4 +1,3 @@
-import type { ConversationLiveMode } from '@flue/sdk';
 import { Settings } from 'lucide-react';
 import { type ReactNode, useEffect, useState } from 'react';
 import { Button } from '@/components/ui/button';
@@ -13,32 +12,11 @@ import {
 } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
-import {
-	Select,
-	SelectContent,
-	SelectItem,
-	SelectTrigger,
-	SelectValue,
-} from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
 import { DEFAULT_CONNECTION } from '@/lib/flue-client';
 import type { Connection } from '@/lib/types';
 import { usePreferences } from '@/state/preferences';
 import { useSettings } from '@/state/settings';
-
-/** Transport options map to the SDK `ConversationLiveMode`, keyed by stable strings. */
-const TRANSPORTS: { value: string; label: string; live: ConversationLiveMode }[] = [
-	{ value: 'sse', label: 'Live · SSE (default)', live: 'sse' },
-	{ value: 'long-poll', label: 'Long-poll', live: 'long-poll' },
-];
-
-function liveToValue(live: ConversationLiveMode): string {
-	return live === 'long-poll' ? 'long-poll' : 'sse';
-}
-
-function valueToLive(value: string): ConversationLiveMode {
-	return TRANSPORTS.find((transport) => transport.value === value)?.live ?? 'sse';
-}
 
 export function SettingsDialog({ trigger }: { trigger: ReactNode }) {
 	const { connection, setConnection } = useSettings();
@@ -59,7 +37,6 @@ export function SettingsDialog({ trigger }: { trigger: ReactNode }) {
 		setConnection({
 			agentUrl: draft.agentUrl.trim() || DEFAULT_CONNECTION.agentUrl,
 			token: draft.token?.trim() || undefined,
-			live: draft.live,
 		});
 		setShowThinking(thinking);
 		setOpen(false);
@@ -91,25 +68,6 @@ export function SettingsDialog({ trigger }: { trigger: ReactNode }) {
 						<p className="text-xs text-muted-foreground">
 							Everything after <span className="font-mono">/agents/</span> is the agent name.
 						</p>
-					</div>
-
-					<div className="space-y-1.5">
-						<Label htmlFor="transport">Transport</Label>
-						<Select
-							value={liveToValue(draft.live)}
-							onValueChange={(value) => setDraft({ ...draft, live: valueToLive(value) })}
-						>
-							<SelectTrigger id="transport" className="w-full">
-								<SelectValue />
-							</SelectTrigger>
-							<SelectContent>
-								{TRANSPORTS.map((transport) => (
-									<SelectItem key={transport.value} value={transport.value}>
-										{transport.label}
-									</SelectItem>
-								))}
-							</SelectContent>
-						</Select>
 					</div>
 
 					<div className="space-y-1.5">

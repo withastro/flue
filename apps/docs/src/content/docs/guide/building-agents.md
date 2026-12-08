@@ -4,26 +4,26 @@ description: Create an agent, configure its capabilities, and send it messages o
 lastReviewedAt: 2026-07-23
 ---
 
-Flue is a framework for building autonomous **Agents**. They are at the heart of why Flue exists, so it's important to understand what they are and how they work. This guide covers creating an agent, composing its capabilities and environment, and exposing it safely to users.
+Flue is a framework for building autonomous **agents**. This guide covers creating an agent, composing its capabilities and environment, and the ways your application can send it messages.
 
 ## What is an agent?
 
-An agent is made up of three key parts, all working together: **LLM, harness, and specialized context.** Flue is designed to help you customize and compose together all three elements to build powerful, truly autonomous agents to power all sorts of products and internal workflows.
+An agent is made up of three parts working together: an LLM, a harness, and specialized context. Flue helps you customize and compose all three to build agents for products and internal automation.
 
-Flue ships with two core primitives to help you compose powerful agents: **Agent Functions** and **Agent Hooks**.
+Flue ships with two core primitives for composing agents: **agent functions** and **agent hooks**.
 
-## Agent Functions
+## Agent functions
 
-An agent function represents an agent in Flue. In Flue, an agent is a JavaScript function that returns the agent's `system` prompt instructions. Those instructions are rendered, and then passed to the LLM along with the user and assistant messages that make up some agent conversation or workflow.
+In Flue, an agent is a JavaScript function that returns the agent's system prompt instructions. Flue passes those instructions to the LLM along with the conversation's user and assistant messages.
 
 ```ts title="src/agents/triage-agent.ts"
-// Example: A simple agent, written in Flue.
+// Example: a simple agent, written in Flue.
 function TriageAgent() {
   return "Investigate the user's issue and recommend the next action.";
 }
 ```
 
-An agent is always initialized with an ID. You can provide one via the `--id` flag to `flue run` (optional) or the `POST /:id` route of a hosted agent (required). It's up to you what the ID means — a user ID, a support ticket, a GitHub issue number, or just a random string. Each agent instance is persisted by ID, so you can use the agent ID to message with a specific agent over time.
+Every agent instance has an ID. You choose it when you send a message: the `id` option of `dispatch()` and `init()`, the `--id` flag of `flue run`, or the last segment of a mounted agent's URL. The ID can mean whatever fits your application: a user ID, a support ticket, a GitHub issue number, or a random string. Each agent instance is persisted by ID, so you can use it to keep talking to the same agent over time.
 
 ```ts title="src/agents/triage-agent.ts"
 function TriageAgent({ id }) {
@@ -31,26 +31,27 @@ function TriageAgent({ id }) {
 }
 ```
 
-There are other ways to pass (structured) data to your agent — see [Passing data to the agent](/docs/guide/agent-hooks/#passing-data-to-the-agent) in the Agent Hooks guide.
+There are other ways to pass structured data to your agent. See [Passing data to the agent](/docs/guide/agent-hooks/#passing-data-to-the-agent) in the Agent Hooks guide.
 
-The agent function _re-renders_ on every turn. That is, every time the model is about to be called, Flue runs your function again and rebuilds its instructions from scratch. The string you return always reflects the agent's current state at that moment:
+The agent function _re-renders_ throughout its work. Whenever something the function reads changes, such as a new message arriving or a tool saving new state, Flue runs your function again and rebuilds its instructions from scratch. The next model request uses the instructions of that render, so the string you return reflects the agent's state at that moment:
 
 ```ts title="src/agents/assistant-agent.ts"
 function AssistantAgent() {
-  // Warning: Inserting dynamic data into your agent instructions can bust the cache
-  // that LLMs use to give you cheaper inference tokens. It's often a best practice
-  // to avoid doing this in production agents, specifically to save money.
-  return `You are a helpful assistant. The time now is ${Date.now()}.`;
+  // A tool that saves a new topic re-renders the agent, and the next model request sees it.
+  const [topic] = usePersistentState('topic', 'general questions');
+  return `You are a helpful assistant. The current topic is ${topic}.`;
 }
 ```
 
-If it helps, you can think of an agent function as similar to a React component render function. This is not accidental, as you'll soon see below: Flue agent functions were intentionally modeled after React to help unlock more expressive, more powerful agent functionality.
+A render re-runs only when its inputs change. A value the function reads from anywhere else, such as `Date.now()`, `Math.random()`, `process.env`, or a mutable module variable, keeps the value it had at the last render. Read changing values inside a tool's `run` function, or save them to [persistent state](/docs/guide/agent-hooks/#persisted-state).
 
-## Agent Hooks
+An agent function works much like a React component's render function. Flue modeled agent functions after React on purpose, as the next section shows.
 
-An agent function isn't much on its own. It returns instructions, but a working agent needs more than words — a model, tools, a workspace, memory. To unlock all of that, you'll reach for Flue's second core primitive: **agent hooks**.
+## Agent hooks
 
-A hook is a plain function that you call inside your agent function's body to give your agent one new capability. All hooks start with `use`, and the naming is the idea: each one lets your agent _hook into_ a different feature of the Flue runtime:
+An agent function returns instructions, and a working agent also needs a model, tools, a workspace, and memory. Those come from Flue's second core primitive: **agent hooks**.
+
+A hook is a plain function that you call inside your agent function's body to give your agent one new capability. All hooks start with `use`, and each one lets your agent hook into a different feature of the Flue runtime:
 
 - [Model](/docs/guide/models/) (`useModel`) selects the LLM that powers the agent.
 - [Sandbox](/docs/guide/sandboxes/) (`useSandbox`) provides its filesystem and command-execution environment.
@@ -59,7 +60,7 @@ A hook is a plain function that you call inside your agent function's body to gi
 - [Skills](/docs/guide/skills/) (`useSkill`) provide expertise it can load when needed.
 - [Subagents](/docs/guide/subagents/) (`useSubagent`) let it delegate focused work to other agents.
 - [Persisted State](/docs/guide/agent-hooks/#persisted-state) (`usePersistentState`) preserves custom data across the agent lifetime.
-- [Event Hooks](/docs/guide/agent-hooks/#event-hooks) (`useAgentStart`, `useAgentFinish`, and others) trigger logic on different lifecycle events.
+- [Event Hooks](/docs/guide/agent-hooks/#event-hooks) (`useAgentStart`, `useAgentFinish`, and others) run logic at points in the agent's lifecycle.
 
 ```ts title="src/agents/triage.ts"
 import { useModel, useSandbox, useSkill, useTool } from '@flue/runtime';
@@ -69,7 +70,7 @@ import reviewChecklist from '../skills/review-checklist/SKILL.md';
 
 function Triage() {
   useModel('anthropic/claude-sonnet-4-6');
-  useSandbox(local());
+  useSandbox(() => local(), []);
   useTool(searchIssues);
   useSkill(reviewChecklist);
   return 'Investigate the reported issue and recommend the next action.';
@@ -78,7 +79,7 @@ function Triage() {
 
 To learn more about agent hooks, see [Agent Hooks](/docs/guide/agent-hooks/).
 
-## "use agent" Directive
+## "use agent" directive
 
 The examples above define agent functions, but your application doesn't know about them yet. To register an agent, mark its module with the `'use agent'` directive and export the function:
 
@@ -94,7 +95,7 @@ export function TriageAgent() {
 
 Like `'use strict'` in JavaScript or `'use client'` in React, the directive is a plain string at the top of the file, before any imports or other statements. At build time, Flue scans your project for marked files and registers every exported, capitalized function as an agent. One file may export several agents.
 
-Registration is what makes an agent addressable by the rest of your application: `dispatch(...)` can send it messages, and `createAgentRouter(...)` can serve it over HTTP. The exported function's name also becomes the agent's durable identity, which keys its conversation storage in the persistent database. To rename the function without a database migration, pin the identity with the [`agentName` static](/docs/reference/agent-api/#agent-statics). Setting an explicit agent name is considered a best-practice by some Flue developers.
+Registration makes an agent addressable by the rest of your application: `dispatch(...)` can send it messages, and `createAgentRouter(...)` can serve it over HTTP. The exported function's name also becomes the agent's durable identity, which keys its stored instances. To rename the function without losing those instances, pin the identity with the [`agentName` static](/docs/reference/agent-api/). Some Flue developers set an explicit agent name on every agent as a matter of practice.
 
 ```ts title="src/agents/triage-agent.ts"
 'use agent';
@@ -110,7 +111,7 @@ TriageAgent.agentName = 'triage-agent';
 
 ## Interacting with your agent
 
-There are several ways to interact with an agent. All of them run the same agent and durability APIs — they differ only in how the runtime starts and whether an HTTP server exists.
+There are several ways to interact with an agent, and all of them deliver messages into the same agent instances. From your terminal, `flue run` runs one agent directly. From your own code, `init()` returns a client for an instance that runs in process, with no HTTP involved. To reach an agent from a browser or another service, your server mounts it and the Flue Agent SDK connects to it.
 
 ### CLI
 
@@ -120,36 +121,18 @@ The easiest way to interact with your agent is locally, with the `flue run` CLI 
 flue run src/agents/triage-agent.ts --message "Triage issue 17307"
 ```
 
-This runs one agent module directly — no server, no application build. Pass `--id` to name the conversation so you can continue it across invocations; without it, each run starts a fresh conversation and prints its generated id:
+This runs one agent module directly, with no server and no application build. Pass `--id` to name the conversation so you can continue it across invocations. Without it, each run starts a fresh conversation and prints its generated ID:
 
 ```bash
 flue run src/agents/triage-agent.ts --id issue-17307 --message "Look at issue 17307"
 flue run src/agents/triage-agent.ts --id issue-17307 --message "Any update?"
 ```
 
-Conversations persist between runs — in your project's configured database, or a local cache file without one. See the [`flue run` reference](/docs/cli/run/) for agent selection, structured output, and the full flag list.
-
-### HTTP
-
-Agents mounted in your application are served over HTTP (mounting is covered in [Routing](/docs/guide/routing/)). Each conversation has its own URL, ending in the conversation id. `POST` a message to it:
-
-```http title="Prompt a support agent conversation"
-POST /agents/support-assistant/ticket-8472 HTTP/1.1
-Content-Type: application/json
-
-{
-  "kind": "user",
-  "body": "Can you summarize the open issues in my case?"
-}
-```
-
-Prompts are fire-and-forget: the server responds `202` immediately, and the agent's reply is read from the conversation — `GET` the same URL to follow its events, or use the [Flue Agent SDK](/docs/sdk/overview/), which wraps the whole surface (`send()`, `wait()`, `observe()`, `history()`) around one conversation URL.
-
-Anyone who can reach a conversation URL can talk to that conversation. Protect the mount with your application's normal middleware: verify the caller, and check that they're allowed to access that conversation id. See [Routing](/docs/guide/routing/) for the full pattern.
+Conversations persist between runs, in your project's configured storage or in a local cache directory without one. See the [`flue run` reference](/docs/cli/run/) for agent selection, structured output, and the full flag list.
 
 ### `dispatch()`
 
-Use `dispatch(...)` when your application receives an event for an agent asynchronously, such as a webhook, queue message, chat event, or notification. For example, an application route can verify an incoming support-system webhook and dispatch the comment to the agent for that ticket:
+Use `dispatch(...)` from your application code to deliver a message to an agent instance. It is the primary way code talks to agents: webhook routes, queue consumers, [schedules](/docs/guide/schedules/), and [channels](/docs/guide/channels/) all use it. For example, an application route can verify an incoming support-system webhook and dispatch the comment to the agent for that ticket:
 
 ```ts title="src/app.ts"
 import { dispatch } from '@flue/runtime';
@@ -177,11 +160,21 @@ app.post('/webhooks/support-comments', async (c) => {
 export default app;
 ```
 
-Your application chooses the agent conversation before dispatching the event. `dispatch(...)` accepts it for asynchronous processing rather than waiting for an agent response. Because registration comes from the `'use agent'` scan, an agent used only through `dispatch(...)` needs no mount at all. See [Channels](/docs/guide/channels/) for verified provider ingress and application-owned outbound behavior.
+Your application chooses the agent instance before dispatching the event. `dispatch(...)` resolves once the message is admitted and does not wait for the agent's answer. To wait for the reply, get the instance's client with `init()` and read the submission:
+
+```ts
+import { init } from '@flue/runtime';
+
+const agent = init(SupportAssistant, { id: 'ticket-8472' });
+const reply = await agent.read(await agent.dispatch('Summarize the open issues.'));
+console.log(reply.status, reply.text);
+```
+
+These calls make no HTTP request. Registration comes from the `'use agent'` scan, so an agent used only from your own code needs no mount at all. `init()` returns the same [`FlueClient`](/docs/sdk/flue-client/) the Flue Agent SDK creates for a URL, so the calls are the same in app code and remote code. See the [Agent API reference](/docs/reference/agent-api/#init) for receipts, idempotency keys, and the client's other methods.
 
 ### Standalone scripts
 
-Finally, you can run agents outside of a Flue application entirely — no server, no `app.ts` — with the more advanced `start()` API. It boots the Flue runtime inside your own Node.js process, which is useful for cron jobs, one-off scripts, and tests:
+You can also run agents outside of a Flue application, with no server and no `app.ts`, using the `start()` API. It boots the Flue runtime inside your own Node.js process, which is useful for cron jobs, one-off scripts, and tests:
 
 ```ts title="scripts/nightly.ts"
 import { init } from '@flue/runtime';
@@ -190,7 +183,7 @@ import { Reporter } from '../src/agents/reporter.ts';
 
 await using flue = await start({
   agents: [Reporter],
-  db: sqlite('./nightly.db'),
+  db: sqlite('./data'),
 });
 
 const reporter = init(Reporter, { id: 'nightly-2026-07-16' });
@@ -199,13 +192,41 @@ const reply = await reporter.read(receipt);
 console.log(reply.text);
 ```
 
-Provider credentials come from the process environment, and the `db` option decides whether conversations outlive the script: omit it for in-memory state, or pass an adapter like `sqlite()` so a later run can continue the same conversation. Inside an already-running Flue application there is no `start()` — call `init()` or `dispatch()` directly. The [Workflows](/docs/guide/workflows/) guide covers this scripting surface in depth, from CI pipelines to durable orchestration.
+Provider credentials come from the process environment. The `db` option decides whether instances outlive the script: omit it to keep them in memory, or pass a storage like `sqlite()` so a later run can continue the same conversation. Inside a running Flue application, skip `start()` and call `init()` or `dispatch()` directly. The [Workflows](/docs/guide/workflows/) guide covers this scripting surface in depth.
+
+### From your server and the SDK
+
+To reach an agent from a browser, another backend service, or another Worker, expose it from your server. Your application's `app.ts` is a plain Hono app, and `createAgentRouter(...)` builds a router for one agent that you mount at any path:
+
+```ts title="src/app.ts"
+import { createAgentRouter } from '@flue/runtime/routing';
+import { Hono } from 'hono';
+import { SupportAssistant } from './agents/support-assistant.ts';
+
+const app = new Hono();
+app.route('/agents/support-assistant', createAgentRouter(SupportAssistant));
+export default app;
+```
+
+Each agent instance then has its own URL, ending in its ID. The [Flue Agent SDK](/docs/sdk/overview/) connects to that URL from anywhere `fetch` runs:
+
+```ts
+import { createFlueClient } from '@flue/sdk';
+
+const conversation = createFlueClient({
+  url: 'https://example.com/agents/support-assistant/ticket-8472',
+  token: userToken,
+});
+const receipt = await conversation.dispatch('Can you summarize the open issues in my case?');
+const reply = await conversation.read(receipt);
+```
+
+Anyone who can reach an instance URL can talk to that instance. Protect the mount with your application's normal middleware: verify the caller, and check that they're allowed to access that instance ID. See [Routing](/docs/guide/routing/) for mounting and protection, and [Calling Agents](/docs/guide/calling-agents/) for clients in Node.js services and other Workers.
 
 ## Next steps
 
-- [Agent Hooks](/docs/guide/agent-hooks/) — compose your agent's capabilities: tools, skills, state, and event hooks.
-- [Agent API](/docs/reference/agent-api/) — look up session operations and their results.
-- [Routing](/docs/guide/routing/) — mount agent HTTP surfaces inside an authenticated application.
-- [Schedules](/docs/guide/schedules/) — dispatch agent input on a schedule.
-- [Channels](/docs/guide/channels/) — deliver verified provider events into agent conversations.
-- [Observability](/docs/guide/observability/) — inspect agent activity.
+- [Agent Hooks](/docs/guide/agent-hooks/): compose your agent's capabilities with tools, skills, state, and event hooks.
+- [Agent API](/docs/reference/agent-api/): look up `init()`, `dispatch()`, and the agent statics.
+- [Workflows](/docs/guide/workflows/) and [Schedules](/docs/guide/schedules/): drive agents from scripts, CI jobs, and timers.
+- [Routing](/docs/guide/routing/): expose agents from your own server, behind your own authentication.
+- [Channels](/docs/guide/channels/): deliver verified provider events into agent instances.

@@ -1,7 +1,7 @@
 ---
 {
   "kind": "sandbox",
-  "version": 1,
+  "version": 2,
   "website": "https://docs.mirage.strukto.ai",
   "aliases": ["@struktoai/mirage-node", "@struktoai/mirage-browser"]
 }
@@ -52,7 +52,7 @@ Write this file verbatim. Do not "improve" it — it conforms to the published
 `SandboxDriver` contract.
 
 ```ts
-// flue-blueprint: sandbox/mirage@1
+// flue-blueprint: sandbox/mirage@2
 /**
  * Mirage adapter for Flue.
  *
@@ -71,13 +71,13 @@ Write this file verbatim. Do not "improve" it — it conforms to the published
  * export function Assistant() {
  *   useModel('anthropic/claude-sonnet-4-6');
  *   const ws = new Workspace({ '/data': new RAMResource() }, { mode: MountMode.WRITE });
- *   useSandbox(mirage(ws));
+ *   useSandbox(() => mirage(ws), []);
  *   return 'You are a helpful assistant with a full sandbox.';
  * }
  * ```
  */
-import { sandboxFromDriver, SandboxOperationUnsupportedError } from '@flue/runtime';
-import type { SandboxDriver, SandboxFactory, Sandbox, FileStat } from '@flue/runtime';
+import { sandboxFromDriver } from '@flue/runtime';
+import type { SandboxDriver, SandboxFactory, ExecutionEnv, FileStat } from '@flue/runtime';
 import type { Workspace as MirageWorkspace } from '@struktoai/mirage-core';
 
 export interface MirageAdapterOptions {
@@ -99,6 +99,13 @@ function shellQuote(value: string): string {
 	return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
+/** A missing path, as an errno-style error the Flue environment reads as not found. */
+function notFound(path: string, cause: unknown): Error {
+	return Object.assign(new Error(`ENOENT: no such file or directory, stat '${path}'`, { cause }), {
+		code: 'ENOENT',
+	});
+}
+
 /**
  * Implements SandboxDriver by wrapping a Mirage Workspace.
  *
@@ -108,7 +115,7 @@ function shellQuote(value: string): string {
  * context intentionally reuse that Mirage session.
  *
  * Filesystem operations route through `workspace.fs.*` (Mirage's direct
- * VFS API) for read/write/readdir/stat/exists/single-level mkdir.
+ * VFS API) for read/write/readdir/stat/single-level mkdir.
  * Recursive `mkdir -p` shells out via `workspace.execute()` because
  * `WorkspaceFS` exposes only single-level `mkdir`. Removal stays on the
  * filesystem API and rejects unsupported recursive/force options.
@@ -124,12 +131,7 @@ class MirageSandboxDriver implements SandboxDriver {
 		private flueContextId: string,
 	) {}
 
-	async readFile(path: string): Promise<string> {
-		const bytes = await this.workspace.fs.readFile(path);
-		return new TextDecoder('utf-8').decode(bytes);
-	}
-
-	async readFileBuffer(path: string): Promise<Uint8Array> {
+	async readFile(path: string): Promise<Uint8Array> {
 		// Defensive copy: Mirage may hand back a view onto an internal buffer.
 		const bytes = await this.workspace.fs.readFile(path);
 		return new Uint8Array(bytes);
@@ -142,7 +144,14 @@ class MirageSandboxDriver implements SandboxDriver {
 	}
 
 	async stat(path: string): Promise<FileStat> {
-		const s = await this.workspace.fs.stat(path);
+		let s: Awaited<ReturnType<MirageWorkspace['fs']['stat']>>;
+		try {
+			s = await this.workspace.fs.stat(path);
+		} catch (error) {
+			// The environment answers existence checks from a not-found stat.
+			if (!(await this.workspace.fs.exists(path))) throw notFound(path, error);
+			throw error;
+		}
 		// Mirage's FileStat: { name, size: number|null, modified: string|null,
 		// type: FileType|null }.
 		return {
@@ -159,10 +168,6 @@ class MirageSandboxDriver implements SandboxDriver {
 		// turn into an empty string — strip those.
 		const entries = await this.workspace.fs.readdir(path);
 		return entries.map((p) => p.slice(p.lastIndexOf('/') + 1)).filter((n) => n.length > 0);
-	}
-
-	async exists(path: string): Promise<boolean> {
-		return this.workspace.fs.exists(path);
 	}
 
 	async mkdir(path: string, options?: { recursive?: boolean }): Promise<void> {
@@ -182,16 +187,19 @@ class MirageSandboxDriver implements SandboxDriver {
 	}
 
 	async rm(path: string, options?: { recursive?: boolean; force?: boolean }): Promise<void> {
-		const unsupported = [
-			options?.recursive ? 'recursive' : undefined,
-			options?.force ? 'force' : undefined,
-		].filter((option): option is string => option !== undefined);
-		if (unsupported.length > 0) {
-			throw new SandboxOperationUnsupportedError({
-				operation: 'rm',
-				provider: 'Mirage',
-				options: unsupported,
-			});
+		if (options?.recursive || options?.force) {
+			// `WorkspaceFS` has no flagged removal, so shell out as `mkdir -p`
+			// does above. Shell semantics match node's fs.rm: `-f` resolves on
+			// a missing path, `-r` without `-f` fails on one.
+			const flags = `${options.force ? '-f ' : ''}${options.recursive ? '-r ' : ''}`;
+			const result = await this.runShell(`rm ${flags}-- ${shellQuote(path)}`);
+			if (result.exitCode !== 0) {
+				throw new Error(
+					`[flue:mirage] rm failed for ${path}: ` +
+						(result.stderr || result.stdout || `exit ${result.exitCode}`),
+				);
+			}
+			return;
 		}
 		try {
 			await this.workspace.fs.unlink(path);
@@ -275,7 +283,8 @@ export function mirage(
 	options?: MirageAdapterOptions,
 ): SandboxFactory {
 	return {
-		async createSandbox({ id }: { id: string }): Promise<Sandbox> {
+		async createSandbox(request): Promise<ExecutionEnv> {
+			const { id } = request;
 			// Map this Flue context to a Mirage session so cwd, env, history,
 			// and lastExitCode stay isolated across contexts sharing the same
 			// Workspace. createSession throws on duplicate ids, so fall back to
@@ -292,7 +301,9 @@ export function mirage(
 			// mount (e.g. `/data`).
 			const sandboxCwd = options?.cwd ?? '/';
 			const driver = new MirageSandboxDriver(workspace, id);
-			return sandboxFromDriver(driver, sandboxCwd);
+			// `sandboxFromDriver` builds the Pi execution environment over the
+			// driver, at `sandboxCwd`.
+			return sandboxFromDriver(driver, sandboxCwd).createSandbox(request);
 		},
 	};
 }
@@ -362,7 +373,7 @@ import { mirage } from '../sandboxes/mirage'; // adjust path to match the user's
 export function Assistant() {
 	useModel('anthropic/claude-sonnet-4-6');
 	const ws = new Workspace({ '/data': new RAMResource() }, { mode: MountMode.WRITE });
-	useSandbox(mirage(ws, { cwd: '/data' }));
+	useSandbox(() => mirage(ws, { cwd: '/data' }), []);
 	return 'You are a helpful assistant with a full sandbox.';
 }
 ```
@@ -389,6 +400,114 @@ When updating an existing integration, inspect and compare it against this compl
 
 ## Upgrade Guide
 
-### Version 1 — 2026-06-14
+### Version 1 — 2026-10-16
 
 Initial version.
+
+### Version 2 — 2026-11-18
+
+Flue's sandbox contract changed. `SandboxFactory.createSandbox()` returns Pi's `ExecutionEnv` directly, and `SandboxEnvironments` is gone. `SandboxDriver` has seven methods: `readFile` returns the file's bytes, in place of the string `readFile` and `readFileBuffer`, and `exists` is gone. The environment answers existence checks from `stat`, so `stat` rejects a missing path with an error Flue reads as not found (`code: 'ENOENT'`, or, with no `code`, a message containing `No such file or directory`); any other `stat` failure propagates. Upgrade `@flue/runtime` to the version with this contract.
+
+```diff
+--- a/src/sandboxes/mirage.ts
++++ b/src/sandboxes/mirage.ts
+@@ -1,4 +1,4 @@
+-// flue-blueprint: sandbox/mirage@1
++// flue-blueprint: sandbox/mirage@2
+ /**
+  * Mirage adapter for Flue.
+  *
+@@ -23,7 +23,7 @@
+  * ```
+  */
+ import { sandboxFromDriver } from '@flue/runtime';
+-import type { SandboxDriver, SandboxFactory, SandboxEnvironments, FileStat } from '@flue/runtime';
++import type { SandboxDriver, SandboxFactory, ExecutionEnv, FileStat } from '@flue/runtime';
+ import type { Workspace as MirageWorkspace } from '@struktoai/mirage-core';
+ 
+ export interface MirageAdapterOptions {
+@@ -45,6 +45,13 @@
+ 	return `'${value.replace(/'/g, `'\\''`)}'`;
+ }
+ 
++/** A missing path, as an errno-style error the Flue environment reads as not found. */
++function notFound(path: string, cause: unknown): Error {
++	return Object.assign(new Error(`ENOENT: no such file or directory, stat '${path}'`, { cause }), {
++		code: 'ENOENT',
++	});
++}
++
+ /**
+  * Implements SandboxDriver by wrapping a Mirage Workspace.
+  *
+@@ -54,7 +61,7 @@
+  * context intentionally reuse that Mirage session.
+  *
+  * Filesystem operations route through `workspace.fs.*` (Mirage's direct
+- * VFS API) for read/write/readdir/stat/exists/single-level mkdir.
++ * VFS API) for read/write/readdir/stat/single-level mkdir.
+  * Recursive `mkdir -p` shells out via `workspace.execute()` because
+  * `WorkspaceFS` exposes only single-level `mkdir`. Removal stays on the
+  * filesystem API and rejects unsupported recursive/force options.
+@@ -70,12 +77,7 @@
+ 		private flueContextId: string,
+ 	) {}
+ 
+-	async readFile(path: string): Promise<string> {
+-		const bytes = await this.workspace.fs.readFile(path);
+-		return new TextDecoder('utf-8').decode(bytes);
+-	}
+-
+-	async readFileBuffer(path: string): Promise<Uint8Array> {
++	async readFile(path: string): Promise<Uint8Array> {
+ 		// Defensive copy: Mirage may hand back a view onto an internal buffer.
+ 		const bytes = await this.workspace.fs.readFile(path);
+ 		return new Uint8Array(bytes);
+@@ -88,7 +90,14 @@
+ 	}
+ 
+ 	async stat(path: string): Promise<FileStat> {
+-		const s = await this.workspace.fs.stat(path);
++		let s: Awaited<ReturnType<MirageWorkspace['fs']['stat']>>;
++		try {
++			s = await this.workspace.fs.stat(path);
++		} catch (error) {
++			// The environment answers existence checks from a not-found stat.
++			if (!(await this.workspace.fs.exists(path))) throw notFound(path, error);
++			throw error;
++		}
+ 		// Mirage's FileStat: { name, size: number|null, modified: string|null,
+ 		// type: FileType|null }.
+ 		return {
+@@ -105,10 +114,6 @@
+ 		// turn into an empty string — strip those.
+ 		const entries = await this.workspace.fs.readdir(path);
+ 		return entries.map((p) => p.slice(p.lastIndexOf('/') + 1)).filter((n) => n.length > 0);
+-	}
+-
+-	async exists(path: string): Promise<boolean> {
+-		return this.workspace.fs.exists(path);
+ 	}
+ 
+ 	async mkdir(path: string, options?: { recursive?: boolean }): Promise<void> {
+@@ -224,7 +229,7 @@
+ 	options?: MirageAdapterOptions,
+ ): SandboxFactory {
+ 	return {
+-		async createSandbox(request): Promise<SandboxEnvironments> {
++		async createSandbox(request): Promise<ExecutionEnv> {
+ 			const { id } = request;
+ 			// Map this Flue context to a Mirage session so cwd, env, history,
+ 			// and lastExitCode stay isolated across contexts sharing the same
+@@ -242,8 +247,8 @@
+ 			// mount (e.g. `/data`).
+ 			const sandboxCwd = options?.cwd ?? '/';
+ 			const driver = new MirageSandboxDriver(workspace, id);
+-			// `sandboxFromDriver` builds the Pi execution environments over the
+-			// driver, one per working directory, based at `sandboxCwd`.
++			// `sandboxFromDriver` builds the Pi execution environment over the
++			// driver, at `sandboxCwd`.
+ 			return sandboxFromDriver(driver, sandboxCwd).createSandbox(request);
+ 		},
+ 	};
+```

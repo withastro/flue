@@ -3,19 +3,10 @@
 	// Vite integration reads this file, applies Flue's contributions (via the
 	// flueWorkerConfig() customizer in vite.config.ts), and emits the
 	// deployable Worker output.
-	// src/cloudflare.ts explicitly exports the Sandbox class from @cloudflare/sandbox.
 	"$schema": "./node_modules/wrangler/config-schema.json",
 	"name": "assistant",
 	"compatibility_date": "2026-06-01",
 	"compatibility_flags": ["nodejs_compat"],
-	"durable_objects": {
-		"bindings": [
-			{
-				"class_name": "Sandbox",
-				"name": "Sandbox"
-			}
-		]
-	},
 	"migrations": [
 		{
 			"tag": "v1",
@@ -38,12 +29,22 @@
 			// Flue; the generated Worker no longer exports FlueRegistry.
 			"tag": "flue-remove-workflow-registry",
 			"deleted_classes": ["FlueRegistry"]
+		},
+		{
+			"tag": "delete-sandbox-class",
+			"deleted_classes": ["Sandbox"]
 		}
 	],
+	// The Assistant agent's own Durable Object runs its sandbox container.
 	"containers": [
 		{
-			"class_name": "Sandbox",
-			"image": "./Dockerfile"
+			"class_name": "FlueAssistantAgent",
+			"scheduling_policy": "durable_object",
+			"images": {
+				"sandbox": {
+					"dockerfile": "./Dockerfile"
+				}
+			}
 		}
 	]
 }

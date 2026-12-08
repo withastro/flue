@@ -1,64 +1,63 @@
 ---
 title: Agent Hooks API
-description: Every hook callable during an agent render — useModel through the event hooks — and the render contract that governs them.
+description: Every hook callable during an agent render, from useModel to the lifecycle hooks, and the render contract that governs them.
 lastReviewedAt: 2026-07-23
 ---
 
-This page documents every Flue Hook — the functions an [agent function](/docs/reference/agent-api/#agent-functions) calls while it renders — plus the render contract that governs them. All symbols are exported from `@flue/runtime` unless noted. Each hook's section covers the hook's own contract — arguments, render rules, when it runs — and defers to the [Agent API](/docs/reference/agent-api/) for the resource shapes hooks consume ([`defineTool`](/docs/reference/agent-api/#definetool), [`defineSkill`](/docs/reference/agent-api/#defineskill), [`defineSubagent`](/docs/reference/agent-api/#definesubagent), [`defineMcpConnection`](/docs/reference/agent-api/#definemcpconnection)) and for the programmatic surface _around_ agents (`dispatch()`, `init()`, `start()`, routing, the harness).
+This page documents every Flue Hook, the functions an [agent function](/docs/reference/agent-api/#agent-functions) calls while it renders, plus the render contract that governs them. All symbols are exported from `@flue/runtime`. The resource shapes hooks consume ([`defineTool()`](/docs/reference/agent-api/#definetool), [`defineSkill()`](/docs/reference/agent-api/#defineskill), [`defineSubagent()`](/docs/reference/agent-api/#definesubagent), [`defineMcpConnection()`](/docs/reference/agent-api/#definemcpconnection)) and the programmatic surface around agents are documented in the [Agent API](/docs/reference/agent-api/).
 
 The hooks:
 
-- [`useModel()`](#usemodel) — declare the agent's LLM and its tuning. Required.
-- [`useSandbox()`](#usesandbox) — attach the agent's execution environment.
+- [`useModel()`](#usemodel) — declare the agent's model and its tuning. Required.
+- [`useSandbox()`](#usesandbox) — attach the agent's sandbox.
 - [`useTool()`](#usetool) — mount a model-callable tool.
+- [`useExtension()`](#useextension) — mount a Pi Durable extension.
 - [`useMcpConnection()`](#usemcpconnection) — declare a remote MCP server whose tools the agent uses.
 - [`useSkill()`](#useskill) — mount a skill in the agent's catalog.
 - [`useSubagent()`](#usesubagent) — declare a delegate for the `task` tool.
 - [`useInstruction()`](#useinstruction) — append raw instruction text.
 - [`usePersistentState()`](#usepersistentstate) — durable per-instance state.
 - [`useInitialData()`](#useinitialdata) — read instance-creation data.
-- [`useDelivery()`](#usedelivery) — read the message in front of the model.
-- [`useDispatchMessage()`](#usedispatchmessage) — a dispatcher bound to this instance.
-- [`useDataWriter()`](#usedatawriter) — stream named data parts to clients.
-- [`useAgentStart()`](#useagentstart) — run a callback when work starts on a delivered message.
-- [`useAgentFinish()`](#useagentfinish) — run a callback at every would-stop point of a response.
-- [`useResponseStart()`](#useresponsestart) — observe a response's true start.
-- [`useResponseFinish()`](#useresponsefinish) — observe a response's true end.
+- [`useDelivery()`](#usedelivery) — read the latest delivered message.
+- [`useDispatch()`](#usedispatch) — a dispatcher bound to this instance.
+- [`useDataWriter()`](#usedatawriter) — write named data parts for clients.
+- [`useAgentStart()`](#useagentstart) — run a callback when a message is delivered.
+- [`useAgentFinish()`](#useagentfinish) — run a callback each time the model yields a final answer.
+- [`useResponseStart()`](#useresponsestart) — record response metadata when a message is delivered.
+- [`useResponseFinish()`](#useresponsefinish) — record response metadata when the response finishes.
 
 ## Rendering and the rules of hooks
 
-The runtime runs the agent function — a **render** — before every model call: at each turn, and the moment a delivery joins a live response. Every render starts from a fresh frame; hooks record onto it in call order.
+The runtime runs the agent function, a **render**, when the instance opens, when it admits a message, and when one of the render's inputs changes. The inputs are the instance's committed state (`usePersistentState` values, creation data, and the latest delivered message), the MCP connections that open or close, and the tools a `harness.prompt()` call installs. A change marks the agent for a render, and the render runs at the start of the next task phase (a model request or a tool call); phases with no input change since the last render reuse it. Every render starts from a fresh frame; hooks record onto it in call order.
+
+Renders re-run when their inputs change, and only then. A value the agent function reads from anywhere else (`Date.now()`, `Math.random()`, `process.env`, mutable module state) keeps the value it had at the last render until an input changes.
 
 Call-site rules:
 
-- Hooks may only be called while the agent function renders: synchronously in its body, or in a [custom hook](#custom-hooks) it calls. Called anywhere else — tool `run` functions, event-hook callbacks, module scope — every hook throws `[flue] <hook>() was called outside an agent function.`
+- Hooks may only be called while the agent function renders: synchronously in its body, or in a [custom hook](#custom-hooks) it calls. Called anywhere else (tool `run` functions, lifecycle callbacks, module scope) every hook throws `[flue] <hook>() was called outside an agent function.`
 - A custom hook is a plain function; hooks it calls record exactly as if the agent body had called them directly.
-- Renders are pure reads. The write functions hooks return (`usePersistentState` setters, `useDataWriter` writers, the `useDispatchMessage` dispatcher) throw when called during a render; call them from tool `run` functions and other callbacks that run while the agent is responding.
+- The agent function must return a string or nothing, synchronously. A returned promise or any other value throws.
+- Renders are pure reads. The write functions hooks return (`usePersistentState` setters, `useDataWriter` writers, the `useDispatch` dispatcher) throw when called during a render; call them from tool `run` functions and lifecycle callbacks.
+- Within one render, duplicate names throw: tool names across the agent's tools (see [`useTool()`](#usetool)), extension names, MCP server names, skill names, subagent names, state names, and data-part names. `useModel` and `useSandbox` throw when called twice.
+- The runtime also renders when an instance opens, before any interrupted work resumes. If that render throws on an instance with interrupted work, the instance does not open: every request to it fails with a 500 `agent_render_failed`, and nothing resumes until the agent renders again.
+- A render that throws while the instance admits a message rejects the delivery with a 500 `agent_render_failed`. A render that throws after an input change keeps the last successful render in effect and reports the error through the instance's error reporter (`console.error` by default). The runtime renders again at the next input change.
+- A render that declares no model, or a model that cannot be resolved, fails the same way as one that throws. So does a render whose extensions Pi rejects: the runtime checks the whole set before installing it, so a render installs completely or not at all.
 
-What may vary between renders, and what may not:
-
-- **Conditional and reorderable** — `useTool`, `useSkill`, `useSubagent` (the runtime narrates set changes to the model as `resources` signals; see [Dynamic resources](/docs/reference/agent-api/#dynamic-resources)); `useMcpConnection` (conditional too, with submission granularity — a declaration added or dropped takes effect at the next submission, narrated the same way); `usePersistentState` (storage is keyed by name, not by declaration order or presence); the four event hooks (no durable identity — each seam runs whatever the current render declares); `useSandbox` **presence** (a flip swaps the environment at the next turn boundary, narrated as an `environment` signal).
-- **Identity-invariant** — `useDataWriter` names must be declared identically on every render; they are the response's client-facing identity. A delta between consecutive renders throws with the exact added/removed names.
-- **Required, exactly once** — `useModel`. The argument may vary render to render; the call may not disappear, and a render that never calls it cannot start (`[flue] ... requires a model. Call useModel('provider-id/model-id') in the agent function.`).
-- Within one render, duplicate names throw everywhere they identify something: tool names, MCP server names, skill names, subagent names, state names, data-part names. `useModel` and `useSandbox` throw when called twice.
-
-Value scoping:
-
-- `useModel` values (model, `thinkingLevel`, `compaction`), the `useSandbox` factory and `cwd`, and `useMcpConnection` definitions are **submission-scoped**: read once when a submission starts. A different value computed by a later render takes effect on the next submission, not mid-run. The one exception is `useSandbox` _presence_, which is re-read at every turn boundary.
-- Resource sets (tools, skills, subagents) and instruction text are **per-render**: each model call uses what the current render declared.
+Every hook may be called conditionally. Each model request uses the tools, extensions, skills, subagents, and instruction text of the newest render, and each tool call runs the definition from the newest render when the call starts. `useModel` values apply from the next generation after the render that changes them (see [`useModel()`](#usemodel)).
 
 Root and subagent renders:
 
-- A delegate's agent function renders in its own **subagent frame** at delegation time, fresh per task. `useTool`, `useSkill`, `useInstruction`, nested `useSubagent`, and custom hooks compose as usual there.
-- Instance-scoped and client-facing hooks throw in a subagent render: `useModel` (a delegate's model comes from its [definition](/docs/reference/agent-api/#subagentdefinition)), `useSandbox` (delegates share the parent environment), `useMcpConnection`, `usePersistentState`, `useDataWriter`, `useDispatchMessage`, and all four event hooks. `useInitialData()` returns `undefined` instead of throwing; `useDelivery()` returns the parent's task prompt.
+- A delegate's agent function renders in a **subagent frame**, together with every render of the root agent. `useTool`, `useSkill`, `useInstruction`, `useModel`, nested `useSubagent`, and custom hooks compose as usual there.
+- `useSandbox`, `useExtension`, `useMcpConnection`, `usePersistentState`, `useDataWriter`, `useDispatch`, `useInitialData`, and the four lifecycle hooks throw in a subagent render. `useDelivery()` throws, because a subagent render has no delivery.
 
-The four **event hooks** — `useAgentStart`, `useAgentFinish`, `useResponseStart`, `useResponseFinish` — run callbacks at fixed seams of a response's lifecycle, under a shared contract:
+The four **lifecycle hooks** run callbacks at two points:
 
-- One **response** may absorb several delivered messages (deliveries that join at turn boundaries). `useAgentStart` runs once per delivered message; `useAgentFinish` runs at every would-stop point; `useResponseStart` and `useResponseFinish` run once per response, at its true start and true end.
-- Declarations have no durable identity: declare them conditionally, reorder them, add or remove them across deploys — each seam runs whatever the current render declares. Identity within a render is declaration order.
-- `useAgentStart`/`useAgentFinish` are awaited, may be async, and receive a [harness](/docs/reference/agent-api/#harness); `useResponseStart`/`useResponseFinish` are synchronous observers — a returned promise fails the submission.
-- A callback throw fails the submission.
-- Callbacks run at-least-once: their durable outcomes (signal appends, state writes) commit atomically per seam, so a crash mid-seam leaves nothing durable and re-runs the callbacks on the next attempt. Durable effects never duplicate; external side effects (network calls, files) may rarely happen twice — make them idempotent or guard them with persistent state.
+- When a message is delivered: `useAgentStart` callbacks, then `useResponseStart` callbacks, both during admission and before the message enters the transcript. A throw from either rejects the delivery.
+- When the model yields a final answer (an assistant message with no tool calls): `useAgentFinish` callbacks, then `useResponseFinish` callbacks. Both run inside Pi's `onYield` hook at every yield, including one that `useAgentFinish` continues, so a throw is reported to [`onReport()`](/docs/reference/agent-api/#onreport) and the answer settles plain, without a continuation or metadata.
+- Callbacks run in declaration order, one at a time. `useAgentStart` and `useAgentFinish` are awaited and may be async; `useResponseStart` and `useResponseFinish` are synchronous, and a returned promise throws.
+- Each point commits its effects all together or not at all. The state writes, data parts, appended signals, and metadata of every callback at a point commit once all of them return; a throw from any callback at that point, start or finish hook alike, discards all of them.
+- Callbacks are not durable. A crash before a point's commit loses its effects, and a callback's external side effects are not deduplicated.
+- Callbacks have no durable identity: each point runs the callbacks the current render declares, so they may be declared conditionally, reordered, or added and removed across deploys.
 
 ## `useModel()`
 
@@ -66,57 +65,117 @@ The four **event hooks** — `useAgentStart`, `useAgentFinish`, `useResponseStar
 function useModel(model: string, options?: UseModelOptions): void;
 
 interface UseModelOptions {
-  thinkingLevel?: ThinkingLevel;
-  compaction?: false | CompactionConfig;
+  thinkingLevel?: ModelThinkingLevel;
+  compaction?: false | Partial<CompactionPolicy>;
+  stream?: ConversationStreamOptions;
+  retry?: Partial<ConversationRetryPolicy>;
+  maxTurns?: number;
 }
 
-type ThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh';
+type ModelThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 ```
 
-Declare the agent's model. Required: an agent render without a `useModel` call cannot start. Call it exactly once per render, in the agent body or a custom hook — a second call in one render throws, and a subagent render throws (delegates declare their model on the `useSubagent` definition).
+Declare the agent's model. Call it exactly once per render; a second call throws. A root agent render that never calls `useModel` fails like a throwing render: a delivery is rejected with a 500 `agent_render_failed` whose cause is `[flue] The agent did not declare a model: call useModel() in its body.`
 
-- `model` — a model specifier string, `'provider-id/model-id'` (e.g. `'anthropic/claude-sonnet-4-6'`). An unresolvable specifier fails the submission at initialization. See [Models](/docs/guide/models/#model-specifier) for the catalog and [Provider API](/docs/reference/provider-api/) for registering providers.
-- `options.thinkingLevel` — the agent-wide default reasoning effort. Individual `harness.prompt()` calls may override it. When unset, the harness substitutes `'medium'`. An unknown value throws.
-- `options.compaction` — threshold-compaction configuration ([`CompactionConfig`](#compactionconfig), below), or `false` to disable threshold compaction. Overflow recovery and explicit [`harness.compact()`](/docs/reference/agent-api/#harnesscompact) still compact when needed.
+- `model` — a model specifier, `'provider-id/model-id'`, non-empty. An unresolvable specifier fails the render the same way. See the [Provider API](/docs/reference/provider-api/) for resolution.
+- `options.thinkingLevel` — reasoning effort, as Pi's `ModelThinkingLevel` (exported as a type from `@flue/runtime`). Defaults to `'off'`, Pi's default. An unknown value throws.
+- `options.compaction` — fields of Pi's [`CompactionPolicy`](#compactionpolicy) set over its defaults, or `false` to disable automatic compaction, both at the threshold and to recover from a context overflow. Anything other than `false` or a plain object throws.
+- `options.stream` — Pi's [`ConversationStreamOptions`](#conversationstreamoptions) for every model request. A value that is not a plain object throws.
+- `options.retry` — fields of Pi's [`ConversationRetryPolicy`](#conversationretrypolicy) set over its defaults. A value that is not a plain object throws.
+- `options.maxTurns` — Pi's turn limit: the tool rounds one run takes at most. A tool round is one model response that calls tools; a response without tool calls answers the run and is not counted. The round that reaches the limit runs its tools, and then the run ends without another model request: its messages settle `unanswered` with reason `turn_limit` and detail `'<n> turns'` (`'1 turn'` for one), as for a failed run, so messages waiting behind it stay waiting until the next delivery. Every run counts from 0, and a `useAgentFinish` continuation starts the count over. Unset, there is no limit, Pi's default. Anything but a positive integer throws.
 - Unknown option fields throw.
-- Values are submission-scoped: the runtime reads them when a submission starts, so a value computed from state takes effect on the next submission, not mid-run. See [Changing models mid-conversation](/docs/guide/models/#changing-models-mid-conversation).
+- The model, `thinkingLevel`, and `maxTurns` are written to the root conversation's agent config each time a message is delivered, from the render taken for that delivery, and again after each tool round and each `useAgentFinish` continuation when the newest render declares a different value. Pi uses the change from the next generation. `harness.prompt()` conversations, and delegates that do not call `useModel`, start with the turn limit of the conversation that creates them. A render mid-run whose model no longer resolves is a failed render: it is reported to [`onReport()`](/docs/reference/agent-api/#onreport), and the last successful render, with its model, stays in effect. `compaction`, `stream`, and `retry` are Pi Harness settings: Pi reads them from the newest render each time it uses them, and they apply to every conversation of the instance, delegates and `harness.prompt()` calls included.
+- In a subagent render, `useModel` declares the delegate's model, `thinkingLevel`, and `maxTurns`, written to the conversation each `task` call creates, as on the root; a delegate that does not call it inherits the calling conversation's. Options a delegate's call omits are cleared, not inherited: `thinkingLevel` falls to Pi's `'off'`, and there is no turn limit. Setting `compaction`, `stream`, or `retry` there throws, since they are settings of the whole instance.
 
-## `CompactionConfig`
+## `CompactionPolicy`
 
 ```ts
-interface CompactionConfig {
-  reserveTokens?: number;
-  keepRecentTokens?: number;
-  model?: string;
-}
+type CompactionPolicy = {
+  enabled: boolean;
+  reserveTokens: number;
+  keepRecentTokens: number;
+  backgroundTokens: number;
+};
 ```
 
-The threshold-compaction options accepted by [`useModel()`](#usemodel)'s `compaction` option.
+Pi Durable's automatic-compaction policy from `@earendil-works/pi-durable`, re-exported by `@flue/runtime`. [`useModel()`](#usemodel) takes a `Partial<CompactionPolicy>`: each field it sets replaces Pi's default, and Pi reads the values as given.
 
-- `reserveTokens` — token headroom reserved in the context window; compaction triggers when used tokens exceed `contextWindow - reserveTokens`. Defaults to a model-aware value capped at 20,000 tokens, shrunk for models with smaller output limits and adjusted when the reserve would consume half or more of a small context window. Positive integer.
-- `keepRecentTokens` — recent tokens preserved verbatim after compaction; older messages fold into the summary. Default `8000`. Lower values compact more aggressively at the cost of recent-context fidelity. Positive integer.
-- `model` — model specifier override for the summarization calls, `'provider-id/model-id'`. Defaults to the session's model.
-- Unknown fields throw.
+- `enabled` — threshold and overflow compaction. `compaction: false` is shorthand for `{ enabled: false }`. Pi's default is `true`.
+- `reserveTokens` — token headroom reserved in the context window. Pi compacts when used tokens exceed `contextWindow - reserveTokens`. Pi's default is 16,384.
+- `keepRecentTokens` — recent tokens kept verbatim after compaction; older messages fold into the summary. Pi's default is 20,000.
+- `backgroundTokens` — a background compaction starts this many tokens below the blocking threshold; `0` disables it. Pi's default is 32,768.
+
+## `ConversationStreamOptions`
+
+```ts
+type ConversationStreamOptions = {
+  transport?: Transport;
+  timeoutMs?: number;
+  maxRetries?: number;
+  maxRetryDelayMs?: number;
+  headers?: Record<string, string>;
+  metadata?: JsonObject;
+  cacheRetention?: CacheRetention;
+  deferred?: boolean | { window?: '15m' | '1h' | '24h' };
+};
+```
+
+Pi Durable's provider request options from `@earendil-works/pi-durable`, re-exported by `@flue/runtime`. Pi passes them to pi-ai with every model request, compaction summaries included; an absent field uses pi-ai's default.
+
+- `transport` — pi-ai's transport for providers that offer more than one.
+- `timeoutMs` — the provider request timeout. On the [Workers AI binding provider](/docs/reference/provider-api/#cloudflarebindingprovider) it bounds how long a model stream may go without delivering a byte, 5 minutes by default.
+- `maxRetries`, `maxRetryDelayMs` — the provider SDK's own retries inside one request attempt, before Pi sees an error.
+- `headers` — extra HTTP headers on the provider request.
+- `metadata` — provider request metadata.
+- `cacheRetention` — prompt cache retention, for providers that support it.
+- `deferred` — request deferred (batch-priced) processing, for providers that support it, with an optional window.
+
+## `ConversationRetryPolicy`
+
+```ts
+type ConversationRetryPolicy = {
+  enabled: boolean;
+  maxRetries: number;
+  baseDelayMs: number;
+  maxAgentDelayMs?: number;
+};
+```
+
+Pi Durable's generation retry policy from `@earendil-works/pi-durable`, re-exported by `@flue/runtime`. When a model request attempt ends with a retryable provider error (an overload, a rate limit, a dropped connection), Pi retries the attempt durably, after a delay that survives a restart. [`useModel()`](#usemodel) takes a `Partial<ConversationRetryPolicy>`: each field it sets replaces Pi's default.
+
+- `enabled` — durable retries. Pi's default is `true`.
+- `maxRetries` — retries after the first attempt; `0` means none. Pi's default is 3.
+- `baseDelayMs` — the delay before retry `n` is `baseDelayMs * 2^(n-1)`. Pi's default is 2,000.
+- `maxAgentDelayMs` — the cap on each delay. Pi's default is 60,000.
 
 ## `useSandbox()`
 
 ```ts
-function useSandbox(sandbox: SandboxFactory, options?: UseSandboxOptions): void;
-
-interface UseSandboxOptions {
-  cwd?: string;
-}
+function useSandbox(sandbox: SandboxFactory): void;
+function useSandbox(create: () => SandboxFactory, deps: readonly unknown[]): void;
 ```
 
-Attach the environment this agent instance runs in. The factory's `createSandbox()` builds the filesystem/exec surface once per initialized harness (adapters key durable resources on the instance id), and its `tools()` — when present — **replaces** the sandbox-backed model-facing tool set. Without the hook, the agent has no environment: the built-in file and shell tools aren't added, and sandbox-backed operations (`harness.sandbox`, workspace discovery) don't happen. The [`SandboxFactory` contract](/docs/reference/sandbox-api/#sandboxfactory) is documented in the Sandbox Adapter API; first-party factories include [`bash()`](/docs/reference/sandbox-api/#bashfactory) over a [just-bash](https://github.com/vercel-labs/just-bash) instance and [`local()`](/docs/guide/node-target/#local) from `@flue/runtime/node`.
+Attach the sandbox this agent instance runs in. The [`SandboxFactory`](/docs/reference/sandbox-api/#sandboxfactory) contract and the built-in factories are documented in the [Sandbox Adapter API](/docs/reference/sandbox-api/). Without this hook the agent has no sandbox: no file or shell tools are mounted, the `project-instructions` section and workspace skills are absent, and reading [`sandbox`](/docs/reference/agent-api/#sandbox) in a tool or lifecycle hook throws.
 
-- `sandbox` — a `SandboxFactory` value, passed directly (the factory is already lazy; the expensive `createSandbox()` call happens once, at initialization). A value without a `createSandbox` function (or the deprecated `createSessionEnv`) throws; a non-function `tools` property throws.
-- `options.cwd` — the agent's working directory inside the initialized environment. Non-empty string. Read once when a submission starts. Unknown option fields throw.
-- At most once per render; a second call throws. Subagent renders throw — delegates share the parent's environment (scope work with the task call's `cwd` instead).
-- Re-renders never rebuild the environment.
-- The call may be conditional. Presence is read at initialization and at every turn boundary: when it flips, the runtime swaps the environment before the next model call — attach resolves the declared factory, detach removes the environment and its tools (nothing carries over) — and announces the change as one [`environment` signal](/docs/reference/agent-api/#dynamic-resources) restating the full current state.
-- Only **presence** is observable across renders (factories are fresh objects every render). Replacing one factory with another while staying attached takes effect at the next submission's initialization, not mid-run.
-- A condition derived from persistent state replays durably: every later submission re-attaches the same declaration, and adapters keyed on the instance id resolve back to the same durable workspace. See [Conditional attachment](/docs/guide/sandboxes/#conditional-attachment).
+```ts
+const sandbox = local(); // module scope
+
+useSandbox(sandbox); // pinned while attached
+useSandbox(() => cloudflareSandbox({ image, enableInternet }), []); // created once per instance
+useSandbox(() => local({ env: { REGION: region } }), [region]); // replaced when region changes
+useSandbox(() => (debugging ? repro : scratch), [debugging]); // swaps between module-scope factories
+```
+
+- `sandbox` — the static form: an object with a `createSandbox` function. A static call pins its value in memory; a later render that passes a value not `Object.is` the pinned one throws `[flue] useSandbox(sandbox) received a different sandbox than an earlier render.` A render without `useSandbox()` clears the pin, and after a restart the first render pins again. A factory constructed in the agent body is a new value at every render, so put static factories at module scope. A second argument throws.
+- `create` — the function form: a function returning an object with a `createSandbox` function. A return value without `createSandbox` throws, and so does a first argument that is neither a function nor a factory.
+- `deps` — required; a missing or non-array `deps` throws. `create` runs on the first render and again only when an element of `deps` changes (compared with `Object.is`), so `[]` creates the factory once per instance. The previous deps live in memory: after a restart, the first render runs `create` again.
+- The working directory belongs to the factory: `local({ cwd })`, `cloudflareSandbox({ cwd, ... })`, or `sandboxFromDriver(driver, cwd)`.
+- A misuse throws from the render. At admission, a failed render rejects the delivery with `agent_render_failed`. During a run, the error is reported to [`onReport()`](/docs/reference/agent-api/#onreport) and the run continues on the last good render, keeping its sandbox. An inline static factory fails the first render after the instance's first admission, and the next delivery is rejected.
+- At most once per render; a second call throws. Subagent renders throw; delegates share the root agent's sandbox and sandbox tools.
+- The agent's sandbox tools are Pi's coding tools (`read`, `write`, `edit`, `bash`). See [Agent Behavior](/docs/reference/agent-behavior/#sandbox-tools).
+- The instance holds one current sandbox, created by `createSandbox()` the first time something uses it. Pi requests the sandbox at every task phase, and the instance answers from the newest render: while that render produces the same factory object, the current sandbox is reused. A different factory object, from a changed dep or a static call after a render that detached the sandbox, creates a new sandbox and cleans up the old one in the background.
+- The call may be conditional. A render without it drops the sandbox, and a later render that calls it again creates a fresh one.
+- A failed `createSandbox()` is not kept; the next use calls it again.
 
 ## `useTool()`
 
@@ -124,11 +183,23 @@ Attach the environment this agent instance runs in. The factory's `createSandbox
 function useTool(tool: ToolDefinition): void;
 ```
 
-Mount a model-callable tool for the current render. Accepts a [`defineTool(...)`](/docs/reference/agent-api/#definetool) value or an inline definition object — the same validation applies at the mount site. Whether called in the agent body or a custom hook, the tool joins the render's single flat tool set. What a tool _is_ — the full definition contract, `ToolContext`, and the `harness`/`durable` flags — is documented at [`defineTool()`](/docs/reference/agent-api/#definetool) in the Agent API.
+Mount a model-callable tool for the current render. Accepts a [`defineTool(...)`](/docs/reference/agent-api/#definetool) value or an inline definition object, validated at the mount site with the same rules and messages. The tool contract (`ToolContext`, the `harness`, `sandbox`, and `replay` fields, and the tool result) is documented at [`defineTool()`](/docs/reference/agent-api/#definetool).
 
-- Mounts may be conditional; set changes are narrated to the model (see [Dynamic resources](/docs/reference/agent-api/#dynamic-resources)). An unmounted tool cannot be called at all.
-- Duplicate tool names across the whole render throw `ToolNameConflictError`.
-- Invalid definitions throw at mount with the same messages as `defineTool()`.
+- A tool name must be unique among the agent's tools: its `useTool` mounts, its MCP tools, the sandbox tools (`bash`, `read`, and the rest), the skill tools (`activate_skill`, `read_skill_resource`), and the `task` tool. A repeated name fails the render with Pi's duplicate-tool error, so it rejects the delivery being admitted; a render at a later task phase reports it to [`onReport()`](/docs/reference/agent-api/#onreport) and keeps the previous good render. Each delegate's tool list is checked the same way. Tools from `useExtension()` extensions are exempt, because Pi lets a later extension's tool replace a same-name one.
+- A tool missing from the render taken for a model request is not offered to the model in that request.
+
+## `useExtension()`
+
+```ts
+function useExtension(extension: Extension): void;
+```
+
+Mount a [Pi Durable extension](https://github.com/earendil-works/pi/blob/main/packages/durable/README.md) from `defineExtension(...)` (`@earendil-works/pi-durable`). Its tools, prompt sections, hooks, wrappers, and tasks join the root conversation for this render, after the agent's own extension `flue:agent`: a same-name tool replaces the agent's tool, and its tool hooks apply to whichever tool won.
+
+- `extension` — an object with a string `name`. Anything else throws.
+- Names starting with `flue:` are reserved for Flue's own extensions (`flue:agent`, delegate extensions, `harness.prompt()` extensions) and throw. Mounting one name twice in a render throws.
+- Extensions mount on the root agent. A subagent render throws; delegates select the root agent's extensions.
+- The root conversation, every subagent conversation, and every `harness.prompt()` conversation that has the sandbox tools select the agent's extensions, so a tool hook that guards the sandbox tools guards them wherever they run. Subagent and `harness.prompt()` conversations select them after their own extension. A `harness.prompt()` without the sandbox selects none.
 
 ## `useMcpConnection()`
 
@@ -136,11 +207,12 @@ Mount a model-callable tool for the current render. Accepts a [`defineTool(...)`
 function useMcpConnection(definition: McpConnectionDefinition): void;
 ```
 
-Declare a remote MCP server whose tools this agent uses. Accepts an [`McpConnectionDefinition`](/docs/reference/agent-api/#mcpconnectiondefinition) — typically the frozen object [`defineMcpConnection(...)`](/docs/reference/agent-api/#definemcpconnection) exports, or the same shape written inline (same validation, applied at the mount site). The runtime connects when a submission initializes — inside request context, on every target, all declared servers in parallel — and mounts the server's tools into the render's flat tool set as `mcp__<server>__<tool>`. Usage patterns live in the [MCP guide](/docs/guide/mcp/); the definition shape and adaptation contract live in the Agent API.
+Declare a remote MCP server whose tools this agent uses. Accepts an [`McpConnectionDefinition`](/docs/reference/agent-api/#mcpconnectiondefinition), typically from [`defineMcpConnection()`](/docs/reference/agent-api/#definemcpconnection), validated at the mount site.
 
-- Definitions are read once per submission at initialization. A conditional declaration takes effect on the next submission, narrated as a [`resources` signal](/docs/reference/agent-api/#dynamic-resources).
-- Connections are reused for the instance's in-memory lifetime; definitions are read at first connect (`auth` excepted — resolved per request). A failed connect fails the submission before the model runs and is never cached — unless the definition sets `optional: true`, which mounts zero tools for the submission and announces the gap to the model instead (see [`McpConnectionDefinition`](/docs/reference/agent-api/#mcpconnectiondefinition)).
-- Duplicate server names in one render throw. Subagent renders throw — declare the connection on the root agent.
+- The instance connects every declared server in parallel when a message is delivered, before the lifecycle hooks run. A failed connection to a server without `optional: true` rejects the delivery with a 502 `mcp_connection_failed` ([`McpConnectionError`](/docs/reference/errors/#mcpconnectionerror)). A failed `optional` server logs a warning and contributes no tools; the next delivery retries it.
+- When the instance opens with interrupted work to resume (a live task or an unsettled submission), it starts connecting the servers the current render declares and logs failures. The open does not wait for them: the resumed work proceeds at once and gets each server's tools when its connection opens. Opening an idle instance connects nothing.
+- A connected server's tools are mounted as `mcp__<server>__<tool>` in every render that declares the server. A connection opening or closing re-renders the agent, so its tools mount once it connects and unmount once it closes. Each server name keeps one connection while the instance stays open. A server first declared by a render during a run connects at the next delivery. A render that changes the server's `url`, `headers`, static `auth` token, `tools`, or `requestTimeoutMs` mounts none of the old connection's tools, and the next delivery closes it and connects again; an `auth` provider and `fetch` are read when the connection is made. A failed connection is not cached, and a connection whose client has closed, or whose server dropped its session, is replaced at the next delivery.
+- Duplicate server names in one render throw, and so do two names that differ only in `-` and `_`, since their tools would share the `mcp__<server>__` namespace. Subagent renders throw.
 
 ## `useSkill()`
 
@@ -151,17 +223,14 @@ type Skill = SkillReference | SkillDefinition;
 
 interface SkillReference {
   readonly __flueSkillReference: true;
-  readonly id: string;
   readonly name: string;
   readonly description: string;
 }
 ```
 
-Mount a skill in the agent's catalog. Skills are progressive disclosure: every mounted skill costs one always-present catalog line (name + description) in the system prompt, and the model pulls the full instructions on demand with the framework's `activate_skill` tool — the briefing arrives as a tool result, so the prompt prefix never changes. Supporting files stay lazy until explicitly read.
+Mount a skill in the agent's catalog. Accepts a `SkillReference` (the default export of a `SKILL.md` import, packaged by the build, or a [`defineSkill()`](/docs/reference/agent-api/#defineskill) result) or a [`SkillDefinition`](/docs/reference/agent-api/#skilldefinition), validated and packaged at the mount site. The catalog, the `activate_skill` and `read_skill_resource` tools, and workspace skill discovery are documented in [Agent Behavior](/docs/reference/agent-behavior/#skills).
 
-- Accepts a `SkillReference` — the value of a `SKILL.md` import (packaged automatically by the build; see [Skills](/docs/guide/skills/#import-and-mount-a-skill)) or a [`defineSkill(...)`](/docs/reference/agent-api/#defineskill) result — or an inline [`SkillDefinition`](/docs/reference/agent-api/#skilldefinition) object, validated at the mount site. The definition contract — every field and constraint — is documented in the Agent API.
 - Mounting the same skill name twice in one render throws.
-- Mounts may be conditional; catalog changes are narrated (see [Dynamic resources](/docs/reference/agent-api/#dynamic-resources)).
 - Always-on content needs no skill: import the markdown as a string (any `.md` import loads as text) and pass it to [`useInstruction()`](#useinstruction).
 
 ## `useSubagent()`
@@ -170,11 +239,11 @@ Mount a skill in the agent's catalog. Skills are progressive disclosure: every m
 function useSubagent(subagent: SubagentDefinition): void;
 ```
 
-Declare a delegate the model can hand focused work to via the framework's `task` tool. Delegation is a declared capability: the `task` tool is always in the tool set with a fully static spec (either changing would rewrite the serialized tools block and invalidate the provider's prompt cache), the roster lives in the system prompt's "Available Agents" section, and the tool's required `agent` parameter only resolves against declared subagents — with an empty roster the tool is inert. The definition shape — [`SubagentDefinition`](/docs/reference/agent-api/#subagentdefinition), the [`defineSubagent()`](/docs/reference/agent-api/#definesubagent) helper, and the blank general-purpose [`GeneralSubagent`](/docs/reference/agent-api/#generalsubagent) — is documented in the Agent API.
+Declare a delegate the model can hand work to through the `task` tool. The definition shape, [`defineSubagent()`](/docs/reference/agent-api/#definesubagent), and [`generalSubagent`](/docs/reference/agent-api/#generalsubagent) are documented in the Agent API; the `task` tool and the delegated conversation are documented in [Agent Behavior](/docs/reference/agent-behavior/#subagents).
 
-- Duplicate delegate names in one render throw. Declarations may be conditional; roster changes are narrated ([Dynamic resources](/docs/reference/agent-api/#dynamic-resources)).
-- The delegate's `agent` function is rendered at delegation time, in its own frame, fresh per task — closures read current values, and two delegations to the same subagent render independently.
-- The delegate is isolated from the parent: nothing flows in except the shared environment and, unless overridden on the definition, the parent's model and reasoning effort. It runs a detached session, and only its final text returns to the parent. See [Subagents](/docs/guide/subagents/) and the [subagent-render hook rules](#rendering-and-the-rules-of-hooks).
+- The definition is validated at the mount site. Duplicate delegate names in one render throw.
+- The delegate's `agent` function renders in a subagent frame on every render of the root agent, so its closures read current values. Every declared delegate renders, nested delegates included, whether or not the model calls it.
+- With at least one declared delegate, the render mounts the `task` tool and an "Available Agents" prompt section listing each delegate's name and description.
 
 ## `useInstruction()`
 
@@ -182,30 +251,33 @@ Declare a delegate the model can hand focused work to via the framework's `task`
 function useInstruction(text: string): void;
 ```
 
-Append raw instruction text for the current render — the deliberately low-level escape hatch. Text lands after the agent's returned instruction, in call order, joined with blank lines; the author owns all formatting. No structure, no identity, no per-fragment change tracking (the composed document is digest-tracked as a whole; see the [`instructions` signal](/docs/reference/agent-api/#dynamic-resources)).
+Append raw instruction text for the current render. The agent's returned instruction comes first, then `useInstruction` texts in call order, joined with blank lines, as the `flue-instructions` prompt section. The author owns all formatting.
 
-- `text` — required, non-empty after trimming; anything else throws.
+- `text` — non-empty after trimming; anything else throws.
 - Callable in root and subagent renders, any number of times.
 
 ## `usePersistentState()`
 
 ```ts
 function usePersistentState<T>(name: string, defaultValue: T): [T, StateSetter<T>];
-function usePersistentState<T = unknown>(name: string): [T | undefined, StateSetter<T | undefined>];
+function usePersistentState<T = unknown>(
+  name: string,
+): [T | undefined, StateSetter<T, T | undefined>];
 
-type StateSetter<T> = (value: T | ((previous: T) => T)) => void;
+type StateSetter<T, P = T> = (value: T | ((previous: P) => T)) => void;
 ```
 
-Durable agent state: an API over the instance's record log. The hook reads the value as of this render and returns a setter that persists a new value — directly, or through an updater resolved at call time. Reads are render-time snapshots; writes are silent — they never post a message, never wake the agent, and never re-render mid-run. The next render reads the latest persisted values.
+Durable per-instance state, stored in the `values` of the instance's `flue.instance` session document and keyed by `name`. The hook returns the committed value as of this render (or `defaultValue` before the first write) and a setter.
 
-- Values are JSON: writes are normalized through a JSON round-trip and throw on non-serializable input. Setting `undefined` throws — there is no unset; a name, once written, always has a value. `defaultValue` fills in before the first write and is never persisted itself.
-- The updater form (`set((previous) => next)`) is the read-modify-write path: `previous` resolves at **call** time through the attempt's write buffer, not the render snapshot the closure was born with — two callbacks in one turn composing with updaters cannot drop each other's writes. Any function argument is treated as an updater (a function was never a legal value).
-- Writing a value deep-equal to the current one is a no-op; no record is appended.
-- Writes made by tools become durable atomically with the tool batch that made them: if the batch settles, the write is durable; if recovery settles the batch as interrupted, the write never happened. See [Durability](/docs/guide/durability/#persisted-state).
-- The setter throws during render (renders are pure reads) and on bare tooling/test renders with no durable runtime behind them.
-- State is scoped to the agent instance, keyed by `name`. Declaring the same name twice in one render throws; declaring a name conditionally across renders is legal — a render that skips the declaration is a render that didn't touch it, and the recorded value is read again when the declaration returns.
-- Subagent renders throw — durable state is instance-scoped, and delegates run detached tasks. Pass what a delegate needs through the task prompt.
-- The type parameter is compile-time only; nothing parses persisted values at runtime. For enforcement, assert at the call site or compose a schema-checking custom hook over this one.
+- Values must be JSON: plain objects, arrays, strings, finite numbers, booleans, and null. A write of a `Date`, a class instance, or `NaN` throws. Setting `undefined` throws; there is no unset. `defaultValue` is never persisted.
+- The updater form runs when the write commits: `previous` is the committed value with the earlier writes applied, or `defaultValue` before the first write. Updaters from parallel tool calls compose. An updater that throws or returns a non-JSON value fails its write, and the tool call or lifecycle point that made it fails with that error. Any function argument is treated as an updater.
+- Writing a value structurally equal to the committed one is a no-op.
+- A write made inside a tool's `run` commits with that call when `run` returns or throws, in write order, including in a subagent's tool that captured the setter. An aborted call's writes commit too, once its `run` settles. Every write is committed before the commit that records the tool's result, and a write made before a replay-safe tool's `memo` store is committed before the memo, so a rerun that skips the memoized work keeps it. Writes made after the last `memo` store are lost when the call settles as interrupted after a crash. A running call's writes are not visible to renders or to other tool calls until they commit.
+- Lifecycle callbacks' writes commit once every callback of that point returns; a throw at that point commits none of them.
+- Writes never post a message or start a model request. A committed write marks the agent for a render, which runs at the next task phase and reads it.
+- The setter throws during render, and when called outside a tool's `run` and outside a lifecycle callback of its render, for example after its tool returned.
+- `name` must be a non-empty string. Declaring the same name twice in one render throws. Subagent renders throw.
+- The type parameter is compile-time only; nothing validates persisted values.
 
 ## `useInitialData()`
 
@@ -213,12 +285,13 @@ Durable agent state: an API over the instance's record log. The hook reads the v
 function useInitialData<T = unknown>(): T;
 ```
 
-Read the instance's creation data — the `initialData` a caller sent with this instance's first contact, recorded exactly once at creation and constant for the instance's whole life. Evolving facts belong in `usePersistentState`; per-message facts in `useDelivery`.
+Read the instance's creation data: the `initialData` sent with the delivery that created the instance, recorded once in the `flue.instance` session document.
 
-- With an [`initialData` schema static](/docs/reference/agent-api/#agent-statics) on the agent, the value is validated at creation (a mismatch fails the creating send, so the value is always present here) and the hook returns the schema-parsed output. Without a schema, whatever the creator sent is returned untyped.
-- `initialData` sent to an existing instance is ignored; nothing can change the recorded value.
-- The return type is exactly the type parameter asserted. At runtime the value **is** `undefined` when creation carried no data, on bare tooling/test renders, and in subagent renders (a delegate has no creation data of its own). When those cases apply, say so in the type: `useInitialData<Config | undefined>()`.
-- The recorded value is part of the instance's durable record stream but is never served to clients. It is still not a secrets channel — keys and tokens stay in the environment.
+- With an [`initialData` schema static](/docs/reference/agent-api/#agent-statics), the value was validated at creation and the hook returns the schema's parsed output. Without one, the value is returned as sent.
+- `initialData` sent to an existing instance is ignored; the recorded value never changes.
+- While the creating delivery is admitted, every render already reads its creation data. The value is recorded once that admission succeeds.
+- The value is `undefined` when creation carried no data. The type parameter is compile-time only.
+- It throws in a subagent render: a delegate has no creation data of its own, so close over a value to share it.
 
 ## `useDelivery()`
 
@@ -226,47 +299,56 @@ Read the instance's creation data — the `initialData` a caller sent with this 
 function useDelivery(): DeliveredMessage;
 ```
 
-Read the message currently in front of the model, as the same validated [`DeliveredMessage`](/docs/reference/agent-api/#deliveredmessage) shape every transport admits. The value is a cursor: it starts as the delivery that woke the response and advances whenever a new message reaches the model — a delivery joining the live response at a turn boundary, or a signal appended by an event-hook callback. It gives code the same access the model has, so tools need not depend on the model echoing values back into their input.
-
-- Transport- and origin-agnostic: a direct HTTP prompt, a `dispatch()` call, and an event hook's `append` produce the same shapes here.
-- [Framework narration signals](/docs/reference/agent-api/#dynamic-resources) (`resources`/`instructions`/`environment`) do not advance the cursor — bookkeeping about the agent's own declared surface never displaces the input the response is answering.
-- Constant within one render; fresh at the next. Renders happen before every model call, and when several messages collect into one response the cursor walks them in the order the model read them. A `useAgentStart` callback firing for a joined message reads that message.
-- Crash-safe: a resumed attempt derives the same cursor from the durable record stream the live attempt saw.
-- In a subagent render, the delivery is the parent's task prompt as a `kind: 'user'` message (task images and documents ride as `attachments`).
-- Always present in the runtime: every response starts from a delivered message. A bare tooling/test render with no delivery behind it throws.
-
-## `useDispatchMessage()`
+Read the most recent delivered message the root conversation has placed: the newest `flue.message` entry in its history, as the [`DeliveredMessage`](/docs/reference/agent-api/#deliveredmessage) it carries. During admission, the render sees the message being delivered.
 
 ```ts
-function useDispatchMessage(): (message: DeliveredMessageInput) => Promise<DispatchReceipt>;
+const delivery = useDelivery();
+const transport = delivery.kind === 'user' ? delivery.metadata?.transport : undefined;
 ```
 
-Get a dispatcher bound to this agent instance — the agent-scoped form of the top-level [`dispatch()`](/docs/reference/agent-api/#dispatch). The returned function takes just the message: the instance already exists, so there is no `initialData` and no `uid` condition. Semantics are identical to the global verb by construction — same queue, same admission, same delivery, one accepted order shared with direct HTTP prompts.
+- A user message's `metadata` is here exactly as delivered; the model never sees it.
+- Signals appended by `useAgentStart` or `useAgentFinish` are not delivered messages and do not change the value.
+- A message delivered while a run is busy changes the value once Pi places it into the transcript.
+- The value comes from the durable transcript, so a run resumed after a crash reads the same value the interrupted one did.
+- Throws when there is no delivered message behind the render: in subagent renders, and in a render that runs while the creating delivery's `useAgentStart` callbacks run.
 
-- Both message kinds work; a bare string is shorthand for `{ kind: 'user', body }`.
-- A dispatch to the busy own instance joins the live response at the next turn boundary — durably admitted, its own `useAgentStart` run, read by the model on its next turn — without interrupting the turn in flight. A dispatch to an idle instance wakes a new response. A delivery that misses the live response runs as its own submission from the durable queue; it is never lost.
-- A joined delivery settles when the response that carried it settles, with the same outcome, under the host response's durability budget. A joined HTTP prompt still writes its own `submission_settled` record, so an SDK `wait()` resolves exactly as if it had run alone.
-- Each call is a durable delivery with its own receipt. Like any external side effect in a re-attempted tool, a re-run dispatches again — design for at-least-once.
-- The dispatcher throws when called during render, on bare tooling/test renders, and before a runtime is configured. The hook itself throws in subagent renders — a delegate has no instance of its own; it returns what it produced as its task result instead.
+## `useDispatch()`
+
+```ts
+function useDispatch(): (
+  request: DeliveredMessageInput | Omit<DispatchRequest, 'initialData'>,
+) => Promise<DispatchReceipt>;
+```
+
+Get a dispatcher bound to this agent instance. The returned function delivers a message to the instance through the same admission as [`dispatch()`](/docs/reference/agent-api/#dispatch) and resolves with its [`DispatchReceipt`](/docs/reference/agent-api/#dispatchreceipt). It takes a message, or a [`DispatchRequest`](/docs/sdk/flue-client/#dispatchrequest) without `initialData`: `{ message, requestId, whenBusy }`.
+
+- A bare string is shorthand for `{ kind: 'user', body }`.
+- A request carrying `initialData` throws, because the instance already exists and its creation data never changes.
+- The delivery runs the admission hooks (`useAgentStart`, `useResponseStart`) like any other delivery. A tool's own dispatch always finds a run in progress: the message waits as a Pi follow-up and starts the next run once the running one settles. With `whenBusy: 'steer'`, Pi steers it into the running run at its next tool-round boundary instead, one waiting message per boundary, oldest first. A dispatch to an idle instance starts a run.
+- Each call without a `requestId` is a new delivery, so a tool rerun after a crash dispatches again. A key derived from the tool's `taskId` (`` `${taskId}:intake` ``), which a rerun keeps, makes the rerun's dispatch return the original receipt. Do not derive it from `toolCallId`: provider call ids are not unique across a conversation, so a later call's dispatch would return an earlier call's receipt and deliver nothing.
+- A delivery the instance rejects fails with the [`FlueApiError`](/docs/reference/errors/#flueapierror) an HTTP caller gets for it, with the same `status`, `type`, and envelope. A malformed `requestId` is a `400` `invalid_request`.
+- The dispatcher throws during render and from a [`useAgentStart()`](#useagentstart) callback. The hook throws in subagent renders.
 
 ## `useDataWriter()`
 
 ```ts
-function useDataWriter<TSchema extends v.GenericSchema>(
+function useDataWriter<TSchema extends StandardSchemaV1>(
   name: string,
   options: { schema: TSchema },
-): (data: v.InferOutput<TSchema>) => void;
+): (data: StandardSchemaV1.InferInput<TSchema>) => void;
 function useDataWriter(name: string): (data: unknown) => void;
 ```
 
-Declare a named, client-facing data part and get back a write-only function that streams it. Output is one-way and non-reactive: the model never sees data parts, writes never re-run the agent, and nothing is read back. Each write is appended durably and streamed to clients immediately, so a part can show live progress mid-tool-run.
+Declare a named data part and get a write-only function for it. The name is the part's identity within the run: the first write places the part, and later writes update it, so the part holds the latest value written. The model never sees data parts, and writes never trigger a render.
 
-- `name` — the part's identity within the response (AI SDK convention: `data-<name>` in the response message's parts). The first write places the part; later writes update it in place. Mounting emits nothing; the part exists only once first written.
-- `options.schema` — a Valibot schema validating every write; the writer throws on mismatch. Unknown option fields throw.
-- Values are JSON: writes are normalized through a JSON round-trip; `undefined` and non-serializable values throw.
-- The writer throws during render and on bare tooling/test renders with no durable runtime behind it.
-- Names are unique per render **and part of the render's structural identity** — declare `useDataWriter` calls unconditionally, identical on every render; a delta between renders throws. A custom hook that declares one inherits that rule. The hook throws in subagent renders.
-- Parts land on the wire as data parts of the conversation message and on [`AgentReply.data`](/docs/reference/agent-api/#agentreply); see [Streaming data to the client](/docs/guide/agent-hooks/#streaming-data-to-the-client).
+- `name` — non-empty string, unique per render.
+- `options.schema` — a [schema](/docs/reference/agent-api/#schemas) that validates synchronously; each write is validated and the schema's output is written. A mismatch throws. A schema that validates asynchronously throws: an async Valibot schema when the hook runs, any other on its first write. Unknown option fields throw.
+- Values must be JSON: plain objects, arrays, strings, finite numbers, booleans, and null. A write of `undefined`, a `Date`, a class instance, or `NaN` throws.
+- Parts written by a delivered message's [`useAgentStart()`](#useagentstart) callbacks belong to the run it starts or joins.
+- A write made inside a tool's `run` sets the tool call's Pi `details` to `{ data: { [name]: latest } }`, holding the latest value of every name the call wrote. Pi commits details while the call runs, throttled, so clients see progress before the call finishes, and the call's `pi.tool-result` entry carries the final values. A call that throws keeps every value it wrote. A call that is aborted or interrupted by a crash keeps the values committed before it ended. A replay-safe tool that runs again on recovery reports from scratch: the rerun's writes replace the interrupted attempt's.
+- Writes from lifecycle callbacks commit once every callback of that point returns; a throw at that point commits none of them. `useAgentStart()` writes travel in the delivered message's `flue.message` entry; `useAgentFinish()` writes travel in the `flue.response` entry of the answer they ran for, as `data`, an object holding each name's latest value.
+- The writer throws during render, when called outside a tool's `run` and outside a lifecycle callback of its render, and inside a delegate's tool call, whose details stay in the delegate's conversation. The hook throws in subagent renders.
+- Parts reach clients in the conversation view, placed per run by [`conversationMessages()`](/docs/sdk/conversation-messages/#dataconversationmessage), and as the latest value by name across the run on [`AgentReply.data`](/docs/reference/agent-api/#agentreply), the reply body of [`GET /:id/submissions/:submissionId`](/docs/reference/http-protocol/#get-idsubmissionssubmissionid).
 
 ## `useAgentStart()`
 
@@ -275,20 +357,26 @@ function useAgentStart(run: (ctx: AgentStartContext) => void | Promise<void>): v
 
 interface AgentStartContext {
   readonly append: (message: AgentAppendMessage) => void;
-  readonly harness: FlueHarness;
+  readonly sandbox: ExecutionEnv;
+  readonly context: Context;
   readonly log: FlueLogger;
-  readonly signal: AbortSignal;
 }
 ```
 
-Run a callback when the agent starts work on a delivered message — after the input is durable, before the model's first turn. The intake seam: load what the model should wake up knowing, seed files, write durable state, and announce it by dispatching a signal. Callbacks are awaited and may be async; a throw fails the submission, and execution is at-least-once with durable outcomes committed atomically per seam — the [shared event-hook contract](#rendering-and-the-rules-of-hooks).
+Run a callback each time a message is delivered to the instance, during admission, after the message's MCP connections and model resolve and before the message enters the transcript.
 
-- Runs once per delivered message, before the model reads it — including deliveries that join a live response mid-run. Not reactive: callbacks never re-run for a message already dealt with. For once-per-instance work, guard with durable state.
-- A delivery's callbacks run **concurrently, in no guaranteed order**; the model waits for the slowest. Never rely on a sibling callback's writes — work that needs ordering composes into one callback. Appended signals reach the conversation grouped in declaration order regardless of completion order.
-- All output is explicit: model-facing signals via the [`useDispatchMessage()`](#usedispatchmessage) dispatcher (each is a real delivery that fires these hooks itself — guard with durable state), durable values via state setters, files via the harness.
-- `ctx.append` writes a signal into this response **without** registering a delivery — no `useAgentStart` run of its own, no submission. It accepts the same [`AgentAppendMessage`](#useagentfinish) shape and validation as `useAgentFinish`'s `append`, and it is legal only during the callback's execution window; a captured reference throws afterwards. Prefer dispatching; reach for `append` only when a delivery is wrong.
-- `ctx.harness` is the [harness](/docs/reference/agent-api/#harness), materialized lazily on first access. `ctx.signal` is the submission's abort signal. `ctx.log` emits progress lines into the conversation stream; the model never sees them.
-- Compaction can eventually fold signals away — keep a callback's substance in durable state and files; a signal is the announcement, not the storage.
+- Runs once per delivery, including deliveries to a busy instance. Guard once-per-instance work with persistent state.
+- Deliveries to one instance are admitted one at a time, in arrival order. Each delivery's callbacks see the state the deliveries before it committed, and its message enters the transcript after theirs. A slow callback delays the admission of every delivery behind it.
+- Callbacks run in declaration order, each awaited before the next.
+- `ctx.append` adds a signal to the delivered message: each appended signal is rendered as signal XML and added as a text block after the message's own content, in append order, in the same transcript entry. It accepts an [`AgentAppendMessage`](#useagentfinish) and validates it.
+- `ctx.sandbox` is the agent's [`sandbox`](/docs/reference/agent-api/#sandbox). Reading it throws when the agent has none. In an agent that declares a sandbox, the sandbox is created before the hook runs.
+- `ctx.context` is the callback's Pi `Context`. Pass it to `sandbox` methods.
+- `ctx.log` is the instance logger; the model never sees it.
+- Admission is not cancelled. Aborting the instance waits for the admission to finish, then aborts the admitted message, which settles `unanswered` with reason `aborted`.
+- A throw rejects the delivery: the delivered message is not admitted, and no callback's state writes or data parts commit, so a retry finds the state as it was before the rejected delivery and runs the callbacks again; keep their external side effects idempotent. A rejected delivery that would have created the instance does not create it, and its `initialData` is not recorded.
+- Appended signals reach the model only with an admitted message. Acknowledge external work they carry, such as deleting a queue row, once the delivery is admitted (after `dispatch()` resolves, or from a later hook or tool), not from the callback. The callbacks' writes commit in the same commit that admits the message, so a crash keeps both or neither, and a retry with the delivery's `requestId` returns the original receipt without running the callbacks again.
+- The `useDispatch()` dispatcher throws when called from a callback, because the dispatched delivery would run the callbacks again. Do not dispatch to this instance, or abort it, from a callback by any other route either: the send never settles. Use `ctx.append` to put extra context in front of the model.
+- Throws in subagent renders.
 
 ## `useAgentFinish()`
 
@@ -296,19 +384,15 @@ Run a callback when the agent starts work on a delivered message — after the i
 function useAgentFinish(run: (ctx: AgentFinishContext) => void | Promise<void>): void;
 
 interface AgentFinishContext {
-  readonly response: {
-    readonly toolCalls: readonly AgentResponseToolCall[];
-    readonly usage: PromptUsage;
-  };
+  readonly response: AgentResponse;
   readonly append: (message: AgentAppendMessage) => void;
-  readonly harness: FlueHarness;
+  readonly sandbox: ExecutionEnv;
+  readonly context: Context;
   readonly log: FlueLogger;
-  readonly signal: AbortSignal;
 }
 
-interface AgentResponseToolCall {
-  tool: string;
-  isError: boolean;
+interface AgentResponse {
+  readonly messages: readonly Message[];
 }
 
 interface AgentAppendMessage {
@@ -320,22 +404,24 @@ interface AgentAppendMessage {
 }
 ```
 
-Run a callback when the agent would otherwise finish responding — the model has no more tool calls and the response is about to settle. The enforcement seam: inspect what the response actually did and, if the work is not done, `append` a signal to send the model back to work within the same response. Callbacks are awaited and may be async, receive a [harness](/docs/reference/agent-api/#harness), and a throw fails the submission — the [shared event-hook contract](#rendering-and-the-rules-of-hooks).
+Run a callback each time the root conversation's model yields a final answer, before Pi records it. The callback runs from Pi's `onYield` generation hook.
 
-- A control seam, not a passive tap: callbacks are awaited before the response settles. `ctx.append` steers a signal into the same response — another turn runs, and once that continuation is dealt with the hook runs again at the next would-stop point. The response settles only when a cycle completes with no appends **and** no delivered input is waiting; queued deliveries join before any finish evaluation, so several messages collect into several `useAgentStart` runs and one final `useAgentFinish`.
-- `append` accepts only `kind: 'signal'` messages, with the same validation as delivered signals (non-empty `type`, string `body`, string-to-string `attributes`, XML-name `tagName`); a `kind: 'user'` message throws — real new input belongs on `useDispatchMessage()`. [Framework-reserved signal types](/docs/reference/agent-api/#dynamic-resources) throw too. It is legal only during the callback's execution window.
-- Append vs. dispatch: an append is the response steering itself — no `useAgentStart` run, no submission of its own, counted against the continuation ceiling. A dispatch from this callback is a real delivery — it joins the same response and the hook fires again at the new true end, with its own `useAgentStart` run, never counted against the ceiling.
-- Runs on delivered submissions only, in declaration order, sequentially; multiple hooks share each cycle, and the response continues if any of them appended.
-- `response.toolCalls` aggregates every tool call the response has made — across all turns and re-attempts, derived from durable records. `response.usage` is the aggregate usage so far (the settled total belongs to `useResponseFinish`).
-- Durable: a continued cycle is a response-control checkpoint, recorded atomically with its signals — a resumed response drives a checkpoint's pending continuation instead of re-evaluating, so it never re-runs a completed cycle or appends twice. An evaluation interrupted before its checkpoint re-runs wholesale on the re-attempt (at-least-once).
-- Runaway protection is a fixed framework ceiling of 32 continuation cycles per response, not configurable: a hook that appends unconditionally fails the submission loudly instead of settling as a success. The submission's [durability timeout](/docs/reference/agent-api/#durabilityconfig) remains the total wall-clock backstop — neither continuations nor joins extend it.
+- Callbacks run in declaration order, each awaited before the next.
+- `ctx.append` adds a signal. When any callback appended, the signals are rendered as signal XML, joined with blank lines, and returned to Pi as the `onYield` continuation: Pi records the answer, appends the text as a user message, and continues the run with another generation. Pi drops the continuation when a delivered message is waiting at that boundary; the run then ends and the waiting message starts the next run. An appended signal is not a delivery: it runs no `useAgentStart` callbacks and creates no submission.
+- `append` accepts only `kind: 'signal'` messages with a non-empty `type`, a string `body`, string-valued `attributes`, and a `tagName` matching `/^[A-Za-z_][A-Za-z0-9_.-]*$/`. Unknown fields throw. A `kind: 'user'` message throws.
+- `ctx.response.messages` are the response's Pi `Message`s (from `@earendil-works/pi-ai`, re-exported as a type from `@flue/runtime`), read from the transcript: everything from the first input of the current run through the yielded answer, which is last. They include the inputs (and inputs steered into the run), Pi's system prompt updates, assistant turns, tool results, and the user messages of earlier continuations. Use them to check what the response did, for example whether a `toolResult` for a given `toolName` exists without `isError`.
+- Answers that end with an `error` or `aborted` stop reason do not run the callbacks.
+- No continuation limit is applied by Flue.
+- `ctx.sandbox`, `ctx.context`, and `ctx.log` are as for [`useAgentStart()`](#useagentstart), except that `ctx.context.abortSignal` is the run's abort signal: it fires when the instance is aborted.
+- A throw from any `useAgentFinish` or `useResponseFinish` callback at the yield is reported to [`onReport()`](/docs/reference/agent-api/#onreport), and the answer settles without a continuation: none of the yield's state writes, data parts, appended signals, or metadata commit. Throws in subagent renders.
+- After a crash, `useAgentFinish` may run again; keep side effects idempotent. A crash before Pi records the answer reruns the model request, and the callbacks run again for the new answer.
 
 ## `useResponseStart()`
 
 ```ts
-function useResponseStart(run: ResponseMetadataCallback<ResponseStartContext>): void;
-
-type ResponseMetadataCallback<TCtx> = (ctx: TCtx) => Record<string, unknown> | void;
+function useResponseStart(
+  run: (ctx: ResponseStartContext) => Record<string, unknown> | void,
+): void;
 
 interface ResponseStartContext {
   readonly metadata: Record<string, unknown>;
@@ -343,38 +429,42 @@ interface ResponseStartContext {
 }
 ```
 
-Observe the response's true start — once per response, synchronously, before the first model call and before any `useAgentStart` callback. Return a plain object to deep-merge onto the response message's metadata (AI SDK convention: the message's `metadata` field — envelope facts clients read outside the content flow). Return nothing to observe without attaching.
+Record response metadata for a delivered message. Callbacks run synchronously during admission, after the `useAgentStart` callbacks. A non-empty deep-merged result is stored as `startMetadata` on the message's `flue.message` entry. Clients do not read it there: each time the run the message joins yields an answer, the start metadata of every input in the run is merged into that answer's `flue.response` entry, described under [`useResponseFinish()`](#useresponsefinish). That entry is written even when the agent declares no `useResponseFinish`.
 
-- Once per response: deliveries that join a live response re-fire `useAgentStart`, but the response only wakes once — this hook does not re-fire. A resume whose response already has durable assistant steps skips it; a re-attempt from before the first durable step re-runs it (at-least-once).
-- Synchronous observer: no append, no dispatch, no harness. A returned promise fails the submission; async start-seam work belongs in `useAgentStart`.
-- `ctx.metadata` is the metadata accumulated so far this response (earlier hooks' contributions, in declaration order), handed in at call time — never a stale render capture. Returns compose by deep-merge; later keys win, `undefined` values are skipped, prototype-polluting keys (`__proto__`, `constructor`, `prototype`) are dropped. A non-object, array, or promise return fails the submission.
-- Fail-fast: a throw fails the submission — no retry, no recovery.
-- Metadata is model-invisible and non-reactive; the runtime stamps no keys of its own. It reaches clients on the conversation stream and on [`AgentReply.metadata`](/docs/reference/agent-api/#agentreply).
+- Runs once per delivery.
+- `ctx.metadata` is the metadata accumulated by earlier callbacks of this delivery, in declaration order.
+- When a message is steered into a running response, its start metadata merges into that response's metadata after the earlier inputs', so its keys win.
+- Returns compose by deep merge: plain objects merge recursively, later keys win, `undefined` values are skipped, and the keys `__proto__`, `constructor`, and `prototype` are dropped. Returning `undefined` or `null` contributes nothing.
+- A returned promise, array, or non-object throws. A throw rejects the delivery.
+- The model never sees response metadata, and recording it does not trigger a render.
+- Clients read the metadata on the response's final answer, [`AssistantConversationMessage.metadata`](/docs/sdk/conversation-messages/#assistantconversationmessage), and in the reply's `metadata`. A response that fails before yielding an answer carries no metadata.
+- Throws in subagent renders.
 
 ## `useResponseFinish()`
 
 ```ts
-function useResponseFinish(run: ResponseMetadataCallback<ResponseFinishContext>): void;
+function useResponseFinish(
+  run: (ctx: ResponseFinishContext) => Record<string, unknown> | void,
+): void;
 
 interface ResponseFinishContext {
   readonly metadata: Record<string, unknown>;
-  readonly response: {
-    readonly usage: PromptUsage;
-    readonly toolCalls: readonly AgentResponseToolCall[];
-  };
+  readonly response: AgentResponse;
   readonly log: FlueLogger;
 }
 ```
 
-Observe the response's true end — once per response, synchronously, after the last `useAgentFinish` cycle settles and every queued output write has flushed. Same return contract, merge rules, and failure semantics as [`useResponseStart()`](#useresponsestart).
+Record response metadata when the model yields an answer. Callbacks run synchronously at each yield, after the `useAgentFinish` callbacks, whether or not the run continues: Pi decides that when it records the answer. The answer's metadata, the `useResponseStart` metadata of the run's inputs deep-merged with what the callbacks contribute, is then written as the `metadata` of one `flue.response` entry, committed directly before Pi records the answer. A response that `useAgentFinish` continues has one entry per answer, and the response's metadata is its final answer's.
 
-- Runs after the final finish cycle, when the response is actually settling; its `response.usage` and `response.toolCalls` aggregates are final.
-- `ctx.metadata` includes what `useResponseStart` hooks attached — read from the durable record log, so it survives re-attempts — plus earlier finish hooks' contributions.
-- Async finish-seam work belongs in `useAgentFinish`.
+- `ctx.metadata` starts as the `useResponseStart` metadata of the run's inputs, deep-merged in input order, and accumulates earlier callbacks' contributions. A message steered into a running response is one of the run's inputs, so its start metadata joins the response it is answered in, and its keys win over the earlier inputs'.
+- `ctx.response` is the same view as `useAgentFinish`'s, with the yielded answer last.
+- The return and merge rules match [`useResponseStart()`](#useresponsestart). A throw, or a returned promise, array, or non-object, is reported to [`onReport()`](/docs/reference/agent-api/#onreport) and the answer settles without metadata, and without the yield's `useAgentFinish` state writes, data parts, and appended signals.
+- Clients read the metadata on the response's final answer, [`AssistantConversationMessage.metadata`](/docs/sdk/conversation-messages/#assistantconversationmessage), and in the reply's `metadata`. A response that fails before yielding an answer carries no metadata.
+- Throws in subagent renders.
 
 ## Custom hooks
 
-A custom hook is a plain function, named with a `use` prefix by convention, that calls other hooks. There is no registration and no wrapper: because the render frame is ambient, hooks called inside it record exactly as if the agent body had called them directly, in the same call order. Custom hooks may take arguments and return values to the agent body, and they compose — a custom hook may call other custom hooks.
+A custom hook is a plain function, named with a `use` prefix by convention, that calls other hooks. Hooks called inside it record exactly as if the agent body had called them directly, in the same call order. Custom hooks may take arguments, return values to the agent body, and call other custom hooks.
 
 ```ts
 function useRetention(active: () => boolean) {
@@ -388,11 +478,10 @@ function useRetention(active: () => boolean) {
 }
 ```
 
-All [rules of hooks](#rendering-and-the-rules-of-hooks) apply through custom hooks unchanged — a custom hook called outside a render throws at its first inner hook call, and per-render uniqueness (one `useModel`, one `useSandbox`, unique names) counts hooks called through any depth of custom hooks.
+All [rules of hooks](#rendering-and-the-rules-of-hooks) apply through custom hooks unchanged. Per-render uniqueness (one `useModel`, one `useSandbox`, unique names) counts hooks called through any depth of custom hooks.
 
 ## See also
 
-- [Agent API](/docs/reference/agent-api/) — the agent module contract, `dispatch()`, `init()`, `start()`, routing, the harness surface, and the `defineTool`/`defineSkill`/`defineSubagent` resource helpers.
-- [Agent Hooks guide](/docs/guide/agent-hooks/) — the walkthrough of hooks, state, event hooks, and data writers.
-- [Tools](/docs/guide/tools/), [Skills](/docs/guide/skills/), [Subagents](/docs/guide/subagents/), [Models](/docs/guide/models/), [Sandboxes](/docs/guide/sandboxes/) — per-capability guides.
+- [Agent API](/docs/reference/agent-api/) — agent functions, `dispatch()`, `init()`, `start()`, routing, the harness, and the resource helpers.
+- [Agent Behavior](/docs/reference/agent-behavior/) — the tools, prompt sections, and limits an agent runs with.
 - [Errors](/docs/reference/errors/) — the error classes hooks and tools throw.

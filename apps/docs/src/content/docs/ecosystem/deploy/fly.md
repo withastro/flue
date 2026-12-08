@@ -44,7 +44,7 @@ primary_region = "iad"
   memory = "512mb"
 ```
 
-`auto_stop_machines` and `auto_start_machines` are meant to move together. Leaving auto-stop on (`"stop"` or `"suspend"`) with `min_machines_running = 0` is scale-to-zero — appropriate for stateless web apps, but wrong for a Flue server: a stopped Machine severs any in-flight streaming connection and discards in-memory session state. Keep at least one Machine running with `auto_stop_machines = "off"` (or `min_machines_running = 1`), and put durable state in Postgres.
+`auto_stop_machines` and `auto_start_machines` are meant to move together. Leaving auto-stop on (`"stop"` or `"suspend"`) with `min_machines_running = 0` is scale-to-zero, which suits stateless web apps and not a Flue server: a stopped Machine severs any in-flight streaming connection and discards in-memory agent instances. Keep at least one Machine running with `auto_stop_machines = "off"` (or `min_machines_running = 1`), and keep durable state on a volume or in a database.
 
 ## Secrets
 
@@ -59,52 +59,58 @@ Use the env var your provider expects — `ANTHROPIC_API_KEY` for Anthropic, `OP
 
 ## Persistence
 
-On Node.js, canonical agent conversations, attachments, and accepted submissions live in memory by default — fine for a single Machine, but lost on restart. Back Flue with Postgres for replacement recovery. Multiple Machines must route each agent instance to one live owner; shared storage alone does not make same-instance active-active execution safe.
+On Node.js, agent instances live in memory by default, which is lost whenever the Machine restarts. To keep them, create a [Fly Volume](https://docs.fly.io/launch/volume-storage) and mount it into the Machine:
 
-[Fly Managed Postgres](https://fly.io/docs/mpg/) (MPG) is the recommended option; the older unmanaged Fly Postgres (`fly postgres`) still exists, but Fly no longer provides support or guidance for it. `fly mpg create` prompts for a name, region, and plan (or pass `--name` / `--region` / `--plan`); `fly mpg attach` sets `DATABASE_URL` as a secret on the app — the pooled (PgBouncer) connection URL — and restarts it:
+```bash
+fly volumes create flue_data -r iad
+```
+
+```toml
+[mounts]
+  source = "flue_data"
+  destination = "/data"
+```
+
+Then export a file-backed storage from `db.ts`:
+
+```typescript title="src/db.ts"
+import { sqlite } from '@flue/runtime/node';
+
+export default sqlite('/data/flue');
+```
+
+`sqlite(directory)` writes one SQLite file per agent instance. A volume belongs to one Machine and its data is not replicated, so this layout fits a single Machine, or several Machines that each serve their own set of agent instances.
+
+To share state across Machines, provision [Fly Managed Postgres](https://fly.io/docs/mpg/) (MPG) instead. `fly mpg create` prompts for a name, region, and plan (or pass `--name` / `--region` / `--plan`); `fly mpg attach` sets `DATABASE_URL` as a secret on the app and restarts it:
 
 ```bash
 fly mpg create
 fly mpg attach <cluster-id> -a my-flue-agents
 ```
 
-Install the adapter and read `DATABASE_URL` in `db.ts`:
+Flue has no built-in Postgres storage, so build one for your project with the database blueprint and have it read `DATABASE_URL`:
 
 ```bash
-npm install @flue/postgres
+flue add database https://node-postgres.com
 ```
 
-```typescript title="src/db.ts (abridged)"
-import { postgres } from '@flue/postgres';
-import { Pool } from 'pg';
-
-const pool = new Pool({ connectionString: process.env.DATABASE_URL });
-
-export default postgres({
-  query: async (text, params) => (await pool.query(text, params)).rows,
-  transaction: async (fn) => {
-    /* one checked-out client per transaction; see the Postgres guide */
-  },
-  close: () => pool.end(),
-});
-```
-
-Flue discovers `db.ts` at build time and wires it into the generated server. The adapter handles schema creation, canonical conversation streams, immutable attachments, and durable submission state. See [Database](/docs/guide/database/) for adapter details, [Postgres](/docs/ecosystem/databases/postgres/) for the bring-your-own-driver runner, and [Data Persistence API](/docs/reference/data-persistence-api/) for the contract.
+Each agent instance still needs one live owner: route every request for an instance to the same Machine. See [Database](/docs/guide/database/) for `db.ts` and the storage contract.
 
 ## Health and streaming
 
 Flue does not generate a `/health` route — define one in `app.ts` for the `[[http_service.checks]]` path above, or drop the check. Fly's HTTP checks expect a 2xx and do not follow redirects, so with `force_https = true` either run the check over `https` or add `X-Forwarded-Proto = "https"` to its headers.
 
-Agent conversations use long-lived `GET` reads on the conversation URL (long-poll/SSE). Keep at least one Machine running so auto-stop does not cut these connections. For long-running work, retain the admission's `streamUrl` and `offset` and resume the conversation stream instead of holding one blocking request. See the [Streaming Protocol](/docs/reference/streaming-protocol/).
+Clients observe a conversation with a long-lived `GET` on the instance URL that streams Server-Sent Events. Keep at least one Machine running so auto-stop does not cut these connections. For long-running work, keep the receipt's `submissionId` and wait on the submission URL, which holds each request for up to 30 seconds, instead of holding one blocking request; a reconnecting stream starts again from the current conversation view. See the [HTTP Protocol](/docs/reference/http-protocol/).
 
 ## Going further
 
-- **Regions and scaling.** `fly scale count` adds Machines and `fly scale vm` resizes them. Multi-Machine deployments need shared Postgres for replacement recovery, plus routing that keeps each agent instance on one live Machine and prevents overlapping owners.
-- **Scheduled agents.** Use Fly [scheduled Machines](https://fly.io/docs/machines/) to call the deployed application's authenticated agent endpoint — a `POST` to the agent's conversation URL with a `kind: 'signal'` message. Calling the deployed application avoids building and starting another local runtime for every fire. See [Schedules](/docs/guide/schedules/).
+- **Regions and scaling.** `fly scale count` adds Machines and `fly scale vm` resizes them. Multi-Machine deployments need routing that keeps each agent instance on one live Machine, plus shared storage when another Machine must take an instance over.
+- **Scheduled agents.** Use Fly [scheduled Machines](https://fly.io/docs/machines/) to call the deployed application's authenticated agent endpoint with a `POST` to an agent instance URL with a `kind: 'signal'` message. Calling the deployed application avoids building and starting another local runtime for every fire. See [Schedules](/docs/guide/schedules/).
 
 ## References
 
 - [fly.toml configuration reference](https://fly.io/docs/reference/configuration/) — `[http_service]`, `[[http_service.checks]]`, `[[vm]]` fields and accepted values
 - [Deploy an app](https://fly.io/docs/launch/deploy/) — the `fly launch` / `fly deploy` flow and Dockerfile detection
+- [Add volume storage](https://docs.fly.io/launch/volume-storage) — `fly volumes create` and the `[mounts]` section
 - [Managed Postgres: create and connect](https://fly.io/docs/mpg/create-and-connect/) — `fly mpg create` / `fly mpg attach` and the `DATABASE_URL` secret
 - [Deploying Node.js apps to Fly.io](https://sevic.dev/nodejs-deployment-flyio/) — a community walkthrough of the same Node/Docker deploy path

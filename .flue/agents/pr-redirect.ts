@@ -14,7 +14,7 @@
  * "handle this one specially") run in the workflow's collect job — by
  * the time this agent sees a PR number, the redirect decision is made.
  *
- * Pipeline (all of it inside the `redirect_pr` harness tool)
+ * Pipeline (all of it inside the `redirect_pr` tool)
  * --------
  *   1. LLM phase (uses `gh` inside the sandbox with read-only GITHUB_TOKEN):
  *        - fetch PR details
@@ -33,11 +33,11 @@
  * deterministic phase from typed inputs validated by the tool's input
  * schema and the structured-result schemas below.
  *
- * If you change the `useSandbox(local({ env }))` call below, re-read
- * this paragraph before adding any secret to the sandbox.
+ * If you change the `local({ env })` sandbox below, re-read this
+ * paragraph before adding any secret to the sandbox.
  */
 
-import { type FlueHarness, useModel, useSandbox, useTool } from '@flue/runtime';
+import { type ExecutionEnv, type FlueHarness, useModel, useSandbox, useTool } from '@flue/runtime';
 import { local } from '@flue/runtime/node';
 import * as v from 'valibot';
 import {
@@ -63,6 +63,9 @@ const FEATURE_REQUEST_CATEGORY = 'Feature Request';
 
 const ghToken = process.env.GITHUB_TOKEN;
 
+// Module scope: the runtime keeps one environment per factory object.
+const ghSandbox = local({ env: { GH_TOKEN: ghToken } });
+
 export function PrRedirect() {
 	useModel('anthropic/claude-opus-4-6');
 
@@ -74,7 +77,7 @@ export function PrRedirect() {
 		throw new Error('FREDKBOT_GITHUB_TOKEN env var is required.');
 	}
 
-	useSandbox(local({ env: { GH_TOKEN: ghToken } }));
+	useSandbox(ghSandbox);
 
 	useTool({
 		name: 'redirect_pr',
@@ -85,11 +88,13 @@ export function PrRedirect() {
 			'Returns the action taken and the destination URL.',
 		input: v.object({ prNumber: v.pipe(v.number(), v.integer()) }),
 		harness: true,
-		async run({ data, harness, log }) {
+		sandbox: true,
+		async run({ data, harness, sandbox, context, log }) {
 			const { prNumber } = data;
+			const exec: Exec = (command) => runCommand(sandbox, command, context);
 
 			// ─── LLM phase ──────────────────────────────────────────────────
-			const pr = await fetchPullRequest(harness, prNumber);
+			const pr = await fetchPullRequest(exec, prNumber);
 			log.info('pr-redirect: fetched PR', { prNumber, author: pr.author, title: pr.title });
 
 			const classification = await classify(harness, pr);
@@ -106,8 +111,8 @@ export function PrRedirect() {
 			for (const q of queries) {
 				const results =
 					classification.kind === 'bug'
-						? await searchIssues(harness, log, pr.baseRepo, q)
-						: await searchDiscussions(harness, log, pr.baseRepo, q);
+						? await searchIssues(exec, log, pr.baseRepo, q)
+						: await searchDiscussions(exec, log, pr.baseRepo, q);
 				allCandidates.push(...results);
 			}
 			log.info('pr-redirect: candidates', { prNumber, count: allCandidates.length });
@@ -190,7 +195,7 @@ export function PrRedirect() {
 			await closePullRequest(prNumber);
 
 			log.info('pr-redirect: done', { prNumber, action: decision.action, destinationUrl });
-			return { output: { action: decision.action, destinationUrl, prNumber } };
+			return JSON.stringify({ action: decision.action, destinationUrl, prNumber });
 		},
 	});
 
@@ -238,14 +243,50 @@ type Decision =
 			commentBody: string;
 	  };
 
+// ─── Shell ──────────────────────────────────────────────────────────────────
+
+interface CommandResult {
+	stdout: string;
+	stderr: string;
+	exitCode: number;
+}
+
+/** Runs one shell command in the sandbox and collects its output. */
+type Exec = (command: string) => Promise<CommandResult>;
+
+/**
+ * A non-zero exit is a normal result; a command that could not run at
+ * all throws the sandbox's `ExecutionError`.
+ */
+async function runCommand(
+	sandbox: ExecutionEnv,
+	command: string,
+	context: Parameters<ExecutionEnv['exec']>[2],
+): Promise<CommandResult> {
+	let stdout = '';
+	let stderr = '';
+	const result = await sandbox.exec(
+		command,
+		{
+			onOutput(text, _context, info) {
+				if (info.stream === 'stdout') stdout += text;
+				else stderr += text;
+			},
+		},
+		context,
+	);
+	if (!result.ok) throw result.error;
+	return { stdout, stderr, exitCode: result.value.exitCode };
+}
+
 // ─── Step 0: fetch PR via `gh` ──────────────────────────────────────────────
 
-async function fetchPullRequest(harness: FlueHarness, prNumber: number): Promise<PrDetails> {
+async function fetchPullRequest(exec: Exec, prNumber: number): Promise<PrDetails> {
 	// `gh pr view --json` returns structured data, so PR-controlled
 	// strings (title, body, branch name) never reach a shell parser.
 	const fields =
 		'number,title,body,author,headRefName,headRepository,headRepositoryOwner,url,baseRefName,files,changedFiles';
-	const result = await harness.sandbox.exec(`gh pr view ${prNumber} --json ${fields}`);
+	const result = await exec(`gh pr view ${prNumber} --json ${fields}`);
 	if (result.exitCode !== 0) {
 		throw new Error(`gh pr view ${prNumber} failed: ${result.stderr}`);
 	}
@@ -346,7 +387,7 @@ function shellEscape(s: string): string {
 }
 
 async function searchIssues(
-	harness: FlueHarness,
+	exec: Exec,
 	log: Logger,
 	repo: string,
 	query: string,
@@ -356,7 +397,7 @@ async function searchIssues(
 	const cmd = `gh search issues --repo ${shellEscape(repo)} --state open --limit 10 ${shellEscape(
 		query,
 	)} --json number,title,url,body`;
-	const result = await harness.sandbox.exec(cmd);
+	const result = await exec(cmd);
 	if (result.exitCode !== 0) {
 		// Search failures shouldn't crash the pipeline — log and move on.
 		log.warn('gh search issues failed', { query, stderr: result.stderr });
@@ -378,7 +419,7 @@ async function searchIssues(
 }
 
 async function searchDiscussions(
-	harness: FlueHarness,
+	exec: Exec,
 	log: Logger,
 	repo: string,
 	query: string,
@@ -393,7 +434,7 @@ async function searchDiscussions(
 		}
 	}`;
 	const cmd = `gh api graphql -f query=${shellEscape(graphql)} -f q=${shellEscape(ghQuery)}`;
-	const result = await harness.sandbox.exec(cmd);
+	const result = await exec(cmd);
 	if (result.exitCode !== 0) {
 		log.warn('gh api graphql (discussion search) failed', { query, stderr: result.stderr });
 		return [];

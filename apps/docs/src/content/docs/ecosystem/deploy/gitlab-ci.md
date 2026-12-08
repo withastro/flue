@@ -31,7 +31,7 @@ import { local } from '@flue/runtime/node';
 
 export function Hello() {
   useModel('anthropic/claude-sonnet-4-6');
-  useSandbox(local());
+  useSandbox(() => local(), []);
   return 'Greet the person the user names and share an interesting fact.';
 }
 ```
@@ -108,14 +108,14 @@ Once wired up, open an issue and you'll see a passing pipeline with the agent's 
 
 Now let's build something useful — an issue triage agent that analyzes an issue and reports back. This is where Flue's agent features start to shine.
 
-### Structured work with skills and actions
+### Structured work with harness tools
 
-An agent's deterministic orchestration lives in [harness tools](/docs/guide/tools/#harness-tools) — finite, schema-validated jobs the model calls — and [skills](/docs/guide/skills/), reusable instruction files. Inside either, the harness gives you two core methods:
+An agent's deterministic orchestration lives in [harness tools](/docs/guide/tools/#harness-tools): finite, schema-validated jobs the model calls. Two flags on the tool each add one parameter to its `run`:
 
-- **`harness.sandbox.exec(cmd)`** — Run a shell command in the sandbox. Returns `{ stdout, stderr, exitCode }`.
-- **`harness.prompt(text, opts)`** — Send a prompt to the agent and get back a result. `harness.prompt(...)` runs in the same conversation context as the agent's own turns, so naming a mounted skill in the instruction is enough to direct the model to apply it.
+- **`sandbox: true` adds `sandbox`**: the agent's sandbox. `exec(command, options, context)` runs a shell command and `readTextFile(path, context)` reads a file; pass the tool call's `context` and check each result's `ok` field.
+- **`harness: true` adds `harness`**: `harness.prompt(text, opts)` sends a prompt to the model and returns a result. The prompt runs in a bare scratch conversation owned by the tool call, without the agent's instructions, tools, or skills, so include the material the model needs in the prompt. With both flags, the prompt's model also gets the sandbox's tools.
 
-`prompt()` accepts a `result` option — a [Valibot](https://valibot.dev) schema that defines the expected output shape. Flue parses the agent's response and returns it on `response.data`, fully typed:
+`prompt()` accepts a `result` option, a [Standard Schema](https://standardschema.dev) (Valibot, Zod, ArkType, ...) that defines the expected output shape. Flue validates the model's answer and returns it on `response.data`, fully typed:
 
 ```typescript
 import * as v from 'valibot';
@@ -127,7 +127,7 @@ const { data: summary } = await harness.prompt(`Summarize this diff:\n${diff}`, 
 
 // diagnosis: { reproducible: boolean, skipped: boolean }
 const { data: diagnosis } = await harness.prompt(
-  `Apply the triage skill to issue !${issueIid}:\n\n${issue}`,
+  `Assess whether this issue can be reproduced:\n\n${issue}`,
   {
     result: v.object({
       reproducible: v.boolean(),
@@ -150,9 +150,11 @@ import { local } from '@flue/runtime/node';
 export function Triage() {
   useModel('anthropic/claude-opus-4-7');
   useSandbox(
-    local({
-      env: { GITLAB_TOKEN: process.env.GITLAB_TOKEN },
-    }),
+    () =>
+      local({
+        env: { GITLAB_TOKEN: process.env.GITLAB_TOKEN },
+      }),
+    [],
   );
   return 'When given an issue IID, run the `triage` skill on it and report severity, reproducibility, and a summary.';
 }
@@ -162,7 +164,7 @@ If you want a tighter boundary — the agent can call a specific operation but n
 
 ### Subagents
 
-Named subagents can run focused detached tasks. `useSubagent(...)` declares one, backed by its own agent function:
+Named subagents run focused tasks in their own conversations. `useSubagent(...)` declares one, backed by its own agent function:
 
 ```typescript title="src/agents/triage.ts"
 'use agent';
@@ -173,6 +175,7 @@ function Reviewer() {
 }
 
 export function Triage() {
+  useModel('anthropic/claude-sonnet-4-6');
   useSubagent({
     name: 'reviewer',
     description: 'Reviews a merge request for correctness, security, and project standards.',
@@ -248,7 +251,7 @@ Add these as CI/CD variables (**Settings > CI/CD > Variables**, masked):
 
 ## Typed results and orchestration
 
-Result schemas aren't just for type safety — they're how you orchestrate multi-step work. Wrap the orchestration in a harness-connected tool (`useTool({ harness: true })`): you get typed data back from `prompt()` and can branch on it in plain code, all inside one durable conversation:
+Result schemas are also how you orchestrate multi-step work. Wrap the orchestration in a tool with `harness: true` and `sandbox: true`: it runs commands in the sandbox, gets typed data back from `prompt()`, and branches on it in plain code:
 
 ```typescript title="src/agents/auto-triage.ts"
 'use agent';
@@ -258,37 +261,50 @@ import * as v from 'valibot';
 
 export function AutoTriage() {
   useModel('anthropic/claude-sonnet-4-6');
-  useSandbox(local());
+  useSandbox(() => local({ env: { GITLAB_TOKEN: process.env.GITLAB_TOKEN } }), []);
   useTool({
     name: 'triage-issue',
-    description: 'Triage one GitLab issue and auto-fix critical reproducible ones.',
+    description: 'Triage one GitLab issue and label critical reproducible ones.',
     input: v.object({ issueIid: v.number() }),
     harness: true,
-    async run({ harness, data }) {
-      const { data: triage } = await harness.prompt(
-        `Apply the triage skill to issue !${data.issueIid}.`,
+    sandbox: true,
+    async run({ harness, sandbox, data, context }) {
+      let issue = '';
+      const fetched = await sandbox.exec(
+        ['glab', 'issue', 'view', String(data.issueIid)],
         {
-          result: v.object({
-            severity: v.picklist(['low', 'medium', 'high', 'critical']),
-            reproducible: v.boolean(),
-            summary: v.string(),
-          }),
+          onOutput: (text, _context, info) => {
+            if (info.stream === 'stdout') issue += text;
+          },
         },
+        context,
       );
+      if (!fetched.ok) throw fetched.error;
+
+      const { data: triage } = await harness.prompt(`Triage this GitLab issue:\n\n${issue}`, {
+        result: v.object({
+          severity: v.picklist(['low', 'medium', 'high', 'critical']),
+          reproducible: v.boolean(),
+          summary: v.string(),
+        }),
+      });
 
       if (triage.severity === 'critical' && triage.reproducible) {
-        await harness.prompt(`Apply the auto-fix skill to issue !${data.issueIid}.`, {
-          result: v.object({ fix_applied: v.boolean(), branch: v.optional(v.string()) }),
-        });
+        const labeled = await sandbox.exec(
+          ['glab', 'issue', 'update', String(data.issueIid), '--label', 'critical'],
+          undefined,
+          context,
+        );
+        if (!labeled.ok) throw labeled.error;
       }
-      return { output: triage };
+      return JSON.stringify(triage);
     },
   });
   return 'When given an issue IID, call the `triage-issue` tool and report its result.';
 }
 ```
 
-This pattern — prompt, check the result, decide what to do next — is how you build sophisticated agents that go beyond single-shot prompts.
+Prompting, checking the result, and deciding what to do next in code lets a tool combine model judgment with deterministic steps.
 
 ## Running agents locally
 
@@ -299,7 +315,7 @@ During development, `flue run` executes the same module the pipeline step will r
 npx flue run src/agents/auto-triage.ts --message "Triage issue !42"
 
 # Machine-readable output for scripting
-npx flue run src/agents/auto-triage.ts --message "Triage issue !42" --json | jq -r '.message'
+npx flue run src/agents/auto-triage.ts --message "Triage issue !42" --json | jq -r '.text'
 
 # Continue the same conversation across invocations
 npx flue run src/agents/auto-triage.ts --message "What did you conclude?" --id issue-42

@@ -19,10 +19,10 @@ flue add sandbox islo
 The islo blueprint creates `sandboxes/islo.ts` in your source-root without adding an npm dependency. The generated adapter uses Node's child-process API and expects an authenticated `islo` binary plus an application-managed sandbox name.
 
 ```ts title="<source-root>/sandboxes/islo.ts (abridged)"
-// flue-blueprint: sandbox/islo@1
+// flue-blueprint: sandbox/islo@2
 import { spawn } from 'node:child_process';
 import { sandboxFromDriver } from '@flue/runtime';
-import type { SandboxDriver, SandboxFactory, Sandbox, FileStat } from '@flue/runtime';
+import type { SandboxDriver, SandboxFactory, ExecutionEnv, FileStat } from '@flue/runtime';
 
 export interface IsloAdapterOptions {
   cwd?: string;
@@ -60,22 +60,22 @@ class IsloSandboxDriver implements SandboxDriver {
     /* ... spawn the islo CLI and map its output and exit code ... */
   }
 
-  /* ... generated file operations using quoted remote shell commands ... */
+  /* ... readFile and writeFile through quoted remote shell commands; Flue runs stat, readdir, mkdir, and rm through exec() ... */
 }
 
 export function islo(name: string, options?: IsloAdapterOptions): SandboxFactory {
   const cliPath = options?.cliPath ?? 'islo';
   return {
-    async createSandbox(): Promise<Sandbox> {
+    async createSandbox(request): Promise<ExecutionEnv> {
       const sandboxCwd = options?.cwd ?? '/workspace';
       const driver = new IsloSandboxDriver(name, cliPath);
-      return sandboxFromDriver(driver, sandboxCwd);
+      return sandboxFromDriver(driver, sandboxCwd).createSandbox(request);
     },
   };
 }
 ```
 
-Pass a sandbox name to `islo(...)` and assign the returned factory to an agent's `sandbox` property. Flue resolves relative paths from `/workspace`; the adapter converts `timeoutMs` from milliseconds to seconds for GNU `timeout` inside the sandbox, while the CLI handles remote execution and file operations.
+Pass a sandbox name to `islo(...)` and return the factory from the agent's `useSandbox(() => ..., [])` function. Flue resolves relative paths from `/workspace`; the adapter converts `timeoutMs` from milliseconds to seconds for GNU `timeout` inside the sandbox, while the CLI handles remote execution and file operations.
 
 ## Configure
 

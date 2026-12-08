@@ -1,21 +1,19 @@
 const EXECUTION_SHUTDOWN_TIMEOUT_MS = 5000;
 
 /** The slice of a running execution the signal handler needs. */
-export interface AbortableExecution {
+interface AbortableExecution {
 	cancel(reason?: unknown): void;
 	close(): Promise<void>;
 	forceCloseSync(): void;
 }
 
-export interface BoundedShutdownOptions {
+interface BoundedShutdownOptions {
 	close(): Promise<void>;
 	forceCloseSync(): void;
 	exitCode: number;
-	timeoutMs?: number;
-	terminate?: (code: number) => unknown;
 }
 
-export async function boundedShutdown(options: BoundedShutdownOptions): Promise<void> {
+async function boundedShutdown(options: BoundedShutdownOptions): Promise<void> {
 	process.exitCode = options.exitCode;
 	let timer: NodeJS.Timeout | undefined;
 	let timedOut = false;
@@ -28,14 +26,14 @@ export async function boundedShutdown(options: BoundedShutdownOptions): Promise<
 				timer = setTimeout(() => {
 					timedOut = true;
 					resolve();
-				}, options.timeoutMs ?? EXECUTION_SHUTDOWN_TIMEOUT_MS);
+				}, EXECUTION_SHUTDOWN_TIMEOUT_MS);
 			}),
 		]);
 	} finally {
 		if (timer) clearTimeout(timer);
 		if (timedOut) {
 			options.forceCloseSync();
-			(options.terminate ?? process.exit)(options.exitCode);
+			process.exit(options.exitCode);
 		}
 	}
 }
@@ -43,7 +41,6 @@ export async function boundedShutdown(options: BoundedShutdownOptions): Promise<
 export function closeExecutionForSignal(
 	signal: NodeJS.Signals,
 	execution: AbortableExecution,
-	terminate?: (code: number) => unknown,
 ): Promise<void> {
 	const exitCode = signal === 'SIGINT' ? 130 : 143;
 	execution.cancel();
@@ -51,6 +48,5 @@ export function closeExecutionForSignal(
 		close: () => execution.close(),
 		forceCloseSync: () => execution.forceCloseSync(),
 		exitCode,
-		terminate,
 	});
 }

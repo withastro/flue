@@ -19,17 +19,20 @@ then `<root>/`. Inspect existing agents, `app.ts` (the application's route
 map), environment types, secret conventions, Zendesk account configuration,
 and the event families the application needs.
 
-Install `@flue/zendesk` and `lossless-json@^4.3.0`. Do not install
+Install `hono`, `valibot`, and `lossless-json@^4.3.0` as direct dependencies
+if the project does not already have them. Do not install
 `node-zendesk` for this blueprint: Zendesk lists it as community maintained rather
 than officially supported, and a narrow native Fetch client is portable across
 Node and Cloudflare Workers. Add a compatible `@types/node` development
 dependency only when the project needs types for `process` or `Buffer`.
 
-Flue owns exact-body signature verification, required delivery metadata,
-account consistency checks, body limits, and passing through the
-provider-native common event envelope. The project owns webhook creation and
-subscription selection, API tokens and OAuth, tenant credential lookup,
-deduplication, persistence, ticket policy, and every outbound tool.
+The channel is a plain Hono sub-app in the project's source. It verifies the
+signature over the timestamp and exact request bytes with Web Crypto, requires
+the delivery metadata headers, checks account consistency, parses the
+provider-native common event envelope losslessly, and calls `dispatch()`. The
+project also owns webhook creation and subscription selection, API tokens and
+OAuth, tenant credential lookup, persistence, ticket policy, and every
+outbound tool.
 
 ## Create the client
 
@@ -177,20 +180,17 @@ exceed JavaScript's safe integer range.
 ## Create the channel
 
 Create `<source-dir>/channels/zendesk.ts`. Adapt the imported agent, selected
-event types, and payload validation to the application:
+event types, and payload validation to the application, but keep the
+verification code intact:
 
 ```ts
 // flue-blueprint: channel/zendesk@1
-import {
-  createZendeskChannel,
-  type JsonValue,
-  type ZendeskTicketRef,
-} from '@flue/zendesk';
 import { defineTool, dispatch } from '@flue/runtime';
+import { Hono } from 'hono';
+import { bodyLimit } from 'hono/body-limit';
+import { isLosslessNumber, isSafeNumber, parse } from 'lossless-json';
 import { Assistant } from '../agents/assistant.ts';
 import { createZendeskClient } from '../zendesk-client.ts';
-
-const accountId = requiredEnv('ZENDESK_ACCOUNT_ID');
 
 export const client = createZendeskClient({
   subdomain: requiredEnv('ZENDESK_SUBDOMAIN'),
@@ -198,31 +198,57 @@ export const client = createZendeskClient({
   apiToken: requiredEnv('ZENDESK_API_TOKEN'),
 });
 
-export const channel = createZendeskChannel({
-  signingSecret: requiredEnv('ZENDESK_WEBHOOK_SIGNING_SECRET'),
-  accountId,
-  webhookId: optionalEnv('ZENDESK_WEBHOOK_ID'),
+export const zendesk = new Hono();
 
-  // Path: /channels/zendesk/webhook
-  async webhook({ c, payload, delivery }) {
-    switch (payload.type) {
-      case 'zen:event-type:ticket.created':
-      case 'zen:event-type:ticket.comment_added': {
-        const ticketId = ticketIdFromEvent(payload.subject, payload.detail);
-        if (!ticketId) {
-          return c.json({ error: 'Expected a Zendesk ticket event.' }, 400);
-        }
-        const ticket: ZendeskTicketRef = {
-          accountId: payload.account_id,
-          ticketId,
-        };
+const MAX_BODY_BYTES = 1024 * 1024;
+const encoder = new TextEncoder();
+
+// Path: /channels/zendesk/webhook
+zendesk.post('/webhook', bodyLimit({ maxSize: MAX_BODY_BYTES }), async (c) => {
+  if (mediaType(c.req.header('content-type')) !== 'application/json') return c.body(null, 415);
+  const signature = parseSignature(c.req.header('x-zendesk-webhook-signature'));
+  if (!signature) return c.body(null, 401);
+  const delivery = {
+    accountId: c.req.header('x-zendesk-account-id'),
+    webhookId: c.req.header('x-zendesk-webhook-id'),
+    invocationId: c.req.header('x-zendesk-webhook-invocation-id'),
+    signatureTimestamp: c.req.header('x-zendesk-webhook-signature-timestamp'),
+  };
+  if (
+    !delivery.accountId ||
+    !/^[1-9]\d*$/.test(delivery.accountId) ||
+    !delivery.webhookId ||
+    !delivery.invocationId ||
+    !delivery.signatureTimestamp
+  ) {
+    return c.body(null, 400);
+  }
+  const body = new Uint8Array(await c.req.arrayBuffer());
+  if (!(await verifyZendeskSignature(signature, delivery.signatureTimestamp, body))) {
+    return c.body(null, 401);
+  }
+  const payload = parseEvent(body);
+  if (!payload) return c.body(null, 400);
+  // The account and webhook headers are unsigned; the signed account_id must
+  // agree with them and with the configured account.
+  if (payload.account_id !== delivery.accountId) return c.body(null, 403);
+  if (payload.account_id !== requiredEnv('ZENDESK_ACCOUNT_ID')) return c.body(null, 403);
+  const webhookId = process.env.ZENDESK_WEBHOOK_ID;
+  if (webhookId && delivery.webhookId !== webhookId) return c.body(null, 403);
+
+  switch (payload.type) {
+    case 'zen:event-type:ticket.created':
+    case 'zen:event-type:ticket.comment_added': {
+      const ticketId = ticketIdFromEvent(payload.subject, payload.detail);
+      if (!ticketId) return c.json({ error: 'Expected a Zendesk ticket event.' }, 400);
+      const ticket: ZendeskTicketRef = { accountId: payload.account_id, ticketId };
+      try {
         await dispatch(Assistant, {
-          id: channel.instanceId(ticket),
+          id: `zendesk:v1:account:${encodeURIComponent(ticket.accountId)}:ticket:${encodeURIComponent(ticket.ticketId)}`,
+          // Zendesk redelivers with the same signed event id.
+          requestId: payload.id,
           // Recorded once when this event creates the instance; ignored after.
-          initialData: {
-            accountId: ticket.accountId,
-            ticketId: ticket.ticketId,
-          },
+          initialData: { accountId: ticket.accountId, ticketId: ticket.ticketId },
           message: {
             kind: 'signal',
             type: `zendesk.${payload.type}`,
@@ -237,40 +263,67 @@ export const channel = createZendeskChannel({
             },
           },
         });
-        return;
+      } catch (error) {
+        // 409 is the status Zendesk documents as retryable.
+        console.error('Zendesk webhook dispatch failed:', error);
+        return c.body(null, 409);
       }
-      default:
-        return;
+      return c.body(null, 200);
     }
-  },
+    default:
+      return c.body(null, 200);
+  }
 });
 
+export interface ZendeskTicketRef {
+  /** Positive decimal Zendesk account id. */
+  accountId: string;
+  /** Positive decimal ticket id within the account. */
+  ticketId: string;
+}
+
 export function retrieveTicket(ref: ZendeskTicketRef) {
-  if (ref.accountId !== accountId) {
+  if (ref.accountId !== requiredEnv('ZENDESK_ACCOUNT_ID')) {
     throw new TypeError('Expected the configured Zendesk account.');
   }
   return defineTool({
     name: 'retrieve_zendesk_ticket',
     description: 'Retrieve the Zendesk ticket already bound to this agent.',
     async run() {
-      return { output: await client.getTicket(ref.ticketId) };
+      return JSON.stringify(await client.getTicket(ref.ticketId));
     },
   });
 }
 
-function ticketIdFromEvent(
-  subject: string,
-  detail: Record<string, JsonValue>,
-): string | undefined {
+type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
+type JsonObject = { [key: string]: JsonValue };
+
+/**
+ * Zendesk's common event envelope. `account_id` is a positive decimal string;
+ * other safe numbers stay numbers and unsafe integers keep their exact decimal
+ * spelling as strings. `type`, `zendesk_event_version`, `detail`, and `event`
+ * stay open; narrow them for the event families the application consumes.
+ */
+interface ZendeskEvent {
+  account_id: string;
+  id: string;
+  type: string;
+  subject: string;
+  time: string;
+  zendesk_event_version: string;
+  event: JsonObject;
+  detail: JsonObject;
+  [key: string]: JsonValue;
+}
+
+function ticketIdFromEvent(subject: string, detail: JsonObject): string | undefined {
   const subjectMatch = /^zen:ticket:([1-9]\d*)$/.exec(subject);
   if (!subjectMatch?.[1]) return undefined;
   const detailId = detail.id;
   if (
     !(
       (typeof detailId === 'string' && /^[1-9]\d*$/.test(detailId)) ||
-      (typeof detailId === 'number' &&
-        Number.isSafeInteger(detailId) &&
-        detailId > 0)
+      (typeof detailId === 'number' && Number.isSafeInteger(detailId) && detailId > 0)
     )
   ) {
     return undefined;
@@ -278,43 +331,118 @@ function ticketIdFromEvent(
   return String(detailId) === subjectMatch[1] ? subjectMatch[1] : undefined;
 }
 
+// Zendesk signs `<signature timestamp><exact request body>` with no delimiter,
+// using HMAC-SHA256 keyed by the webhook signing secret, and sends the base64
+// digest. It documents no timestamp acceptance window.
+async function verifyZendeskSignature(
+  signature: Uint8Array<ArrayBuffer>,
+  timestamp: string,
+  body: Uint8Array<ArrayBuffer>,
+): Promise<boolean> {
+  const prefix = encoder.encode(timestamp);
+  const signed = new Uint8Array(prefix.byteLength + body.byteLength);
+  signed.set(prefix);
+  signed.set(body, prefix.byteLength);
+  const key = await crypto.subtle.importKey(
+    'raw',
+    encoder.encode(requiredEnv('ZENDESK_WEBHOOK_SIGNING_SECRET')),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['verify'],
+  );
+  // HMAC verify compares the digests in constant time.
+  try {
+    return await crypto.subtle.verify('HMAC', key, signature, signed);
+  } catch {
+    return false;
+  }
+}
+
+function parseSignature(value: string | undefined) {
+  if (!value || !/^[A-Za-z0-9+/]{43}=$/.test(value)) return undefined;
+  return Uint8Array.from(atob(value), (char) => char.charCodeAt(0));
+}
+
+// Parses the verified body losslessly so large Zendesk ids keep their exact
+// value. The envelope's account_id must be a JSON integer literal.
+function parseEvent(body: Uint8Array): ZendeskEvent | undefined {
+  let raw: unknown;
+  try {
+    raw = parse(new TextDecoder('utf-8', { fatal: true }).decode(body));
+  } catch {
+    return undefined;
+  }
+  if (!isRecord(raw)) return undefined;
+  const accountId = raw.account_id;
+  if (!isLosslessNumber(accountId) || !/^[1-9]\d*$/.test(accountId.value)) return undefined;
+  const event = normalizeJson(raw) as JsonObject;
+  event.account_id = accountId.value;
+  for (const field of ['id', 'type', 'zendesk_event_version', 'subject', 'time']) {
+    if (typeof event[field] !== 'string' || event[field] === '') return undefined;
+  }
+  if (!isRecord(event.detail) || !isRecord(event.event)) return undefined;
+  return event as ZendeskEvent;
+}
+
+function normalizeJson(value: unknown): JsonValue {
+  if (isLosslessNumber(value)) {
+    return isSafeNumber(value.value) ? Number(value.value) : value.value;
+  }
+  if (Array.isArray(value)) return value.map(normalizeJson);
+  if (isRecord(value)) {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, normalizeJson(item)]));
+  }
+  return value as JsonValue;
+}
+
+function isRecord(value: unknown): value is Record<string, any> {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    !Array.isArray(value) &&
+    Object.getPrototypeOf(value) === Object.prototype
+  );
+}
+
+function mediaType(header: string | undefined): string | undefined {
+  return header?.split(';', 1)[0]?.trim().toLowerCase();
+}
+
 function requiredEnv(name: string): string {
   const value = process.env[name];
   if (!value) throw new Error(`${name} is required.`);
   return value;
 }
-
-function optionalEnv(name: string): string | undefined {
-  return process.env[name] || undefined;
-}
 ```
+
+`bodyLimit` answers `413` for bodies over 1 MiB, and other content types get
+`415`. A missing or malformed signature gets `401`, missing or malformed
+delivery headers get `400`, and an account or webhook mismatch gets `403`
+before any application code runs.
 
 ## Mount the channel
 
-A channel serves HTTP routes only where `app.ts` mounts it. Mount the
-channel's router explicitly:
+The channel serves HTTP only where `app.ts` mounts it:
 
 ```ts
 // app.ts
 import { Hono } from 'hono';
-import { channel } from './channels/zendesk.ts';
+import { zendesk } from './channels/zendesk.ts';
 
 const app = new Hono();
-app.route('/channels/zendesk', channel.route());
+app.route('/channels/zendesk', zendesk);
 
 export default app;
 ```
 
-`channel.route()` is a pure router factory serving the channel's routes
-relative to the mount path. The `// Path:` comment in this guide assumes the
-conventional `/channels/zendesk` mount; a different mount path shifts every
-provider URL accordingly.
+The `// Path:` comment assumes the conventional `/channels/zendesk` mount; a
+different mount path shifts the provider URL accordingly.
 
-The callback receives the provider-native common event envelope as `payload`
-with Zendesk's own field names (`account_id`, `id`, `type`, `subject`, `time`,
-`zendesk_event_version`, `event`, `detail`), plus unsigned `delivery` metadata
-from the request headers (`webhookId`, `invocationId`, `signatureTimestamp`).
-The package keeps `type` and `zendesk_event_version` open. Validate fields used
+`payload` is the provider-native common event envelope with Zendesk's own
+field names (`account_id`, `id`, `type`, `subject`, `time`,
+`zendesk_event_version`, `event`, `detail`), and `delivery` holds the unsigned
+request-header metadata (`webhookId`, `invocationId`, `signatureTimestamp`).
+The route keeps `type` and `zendesk_event_version` open. Validate fields used
 by each selected event family. The example requires matching ticket identity in
 both `subject` and `detail.id`; customize that policy only from Zendesk's
 documented payload for the event types you subscribe to.
@@ -329,13 +457,13 @@ channel instead of passing it through this fixed event-envelope contract.
 
 Zendesk's HMAC covers the signature timestamp concatenated directly with the
 exact request body. It does not cover the account, webhook, or invocation
-headers. The package requires those headers and checks payload `account_id`
+headers. The route requires those headers and checks payload `account_id`
 against the account header, but they remain provider routing metadata rather
 than independent authorization capabilities.
 
 `initialData` is the instance's creation data: recorded once when the event creates
-the instance and ignored afterward, so the channel passes it on every
-dispatch. It carries the ticket identity — the agent reads it with
+the instance and ignored afterward, so the route passes it on every
+dispatch. It carries the ticket identity, which the agent reads with
 `useInitialData()` instead of parsing the instance id. Per-message facts stay
 on the signal's `attributes`.
 
@@ -369,9 +497,9 @@ The `initialData` static validates the dispatched `initialData` when the
 instance is created; `useInitialData()` returns the parsed value on every
 render.
 
-The `'use agent'` directive (the module's first statement) is what registers
-the agent with the application — `dispatch(...)` from the channel callback
-needs no `app.ts` mounting. Add
+The `'use agent'` directive (the module's first statement) registers the agent
+with the application, so `dispatch(...)` from the channel route needs no
+`app.ts` mounting. Add
 `app.route('/agents/<name>', createAgentRouter(Assistant))` (from
 `@flue/runtime/routing`) in `app.ts` only when the agent
 should also be reachable over HTTP directly.
@@ -381,13 +509,12 @@ model. The instance id is an identifier, not an authorization capability;
 apply the project's normal policy to direct agent routes.
 
 The channel-agent import cycle is supported because imported bindings are read
-inside deferred callbacks and agent function bodies.
+inside route handlers and agent function bodies, never at module scope.
 
 ## Configure the endpoint
 
 Create a Zendesk webhook event subscription with the channel's mount path in
-`app.ts` plus the route suffix — with the conventional
-`app.route('/channels/zendesk', ...)` mount:
+`app.ts` plus the route suffix, shown with the conventional mount:
 
 ```txt
 https://example.com/channels/zendesk/webhook
@@ -412,12 +539,11 @@ The signature is base64 HMAC-SHA256 over:
 <signature timestamp><exact request body>
 ```
 
-There is no delimiter. The channel verifies the bytes before UTF-8 decoding
+There is no delimiter. The route verifies the bytes before UTF-8 decoding
 or JSON parsing. Zendesk does not document a timestamp acceptance window, so
-the channel exposes the timestamp but does not invent a clock-skew or freshness
-rule. Persist the signed provider event id when duplicate admission is
-unacceptable. Use the unsigned invocation header only to correlate provider
-delivery attempts.
+the route does not invent a clock-skew or freshness rule. The signed event
+`id` is the `requestId`; use the unsigned invocation header only to
+correlate provider delivery attempts.
 
 `ZENDESK_WEBHOOK_SIGNING_SECRET` verifies ingress.
 `ZENDESK_API_TOKEN` authenticates the project-owned Ticketing API client. They
@@ -426,17 +552,13 @@ restriction for deployments dedicated to one webhook.
 
 ## Response and delivery behavior
 
-Returning nothing produces an empty `200`. A JSON-compatible value becomes the
-response body. A normal Hono or Fetch `Response` passes through unchanged. A
-thrown callback or unsupported return value produces `409`, which Zendesk
-retries up to three times.
+The route answers an empty `200` once the event is admitted or ignored. When
+`dispatch()` fails, it logs the error and answers `409`, which Zendesk retries
+up to three times.
 
-Zendesk allows 12 seconds for the complete request. The channel does not
-enforce a deadline, because racing the application callback against a timer
-cannot actually cancel JavaScript work that has already started — the timed-out
-work keeps running while a misleading failure is returned. Instead, admit
-durable work promptly (for example `dispatch(...)` then return) and rely on
-idempotency rather than blocking on slow operations before acknowledging.
+Zendesk allows 12 seconds for the complete request. `dispatch()` returns once
+the message is durably admitted, before the agent runs, so the route answers
+well within that window. Keep slow work out of the route.
 
 Zendesk retries `409` responses up to three times. It retries `429` and `503`
 when `Retry-After` is less than 60 seconds, and retries timeouts up to five
@@ -449,7 +571,7 @@ statuses only when their retry behavior is intentional.
 ## Scope boundaries
 
 This blueprint targets provider-defined JSON event subscriptions. Do not broaden
-the same callback to customizable trigger or automation payloads: those can
+the same route to customizable trigger or automation payloads: those can
 use different HTTP methods, media types, and developer-authored schemas.
 
 Sunshine Conversations uses a separate API-key protocol, explicit event
@@ -457,9 +579,9 @@ batches, and different retry behavior. Zendesk AI Agent webhooks currently
 lack a documented trustworthy inbound authentication contract. Treat either
 as separate future channel research rather than silently accepting them here.
 
-The package does not create a webhook, choose subscriptions, configure
-triggers, perform OAuth, store tokens, deduplicate events, persist tickets, or
-define support workflow policy.
+The route does not create a webhook, choose subscriptions, configure
+triggers, perform OAuth, store tokens, persist tickets, or define support
+workflow policy.
 
 ## Test without Zendesk
 
@@ -477,8 +599,8 @@ those bytes, and base64-encode the digest. Cover:
 - selected ticket events plus a future event type and schema version;
 - an unsafe numeric `account_id` preserved without rounding;
 - malformed UTF-8 and JSON, media type, and declared and streamed body limits;
-- no-value, JSON, and normal `Response` results;
-- a thrown callback failing closed with `409` and canonical instance-id round trip.
+- the empty `200` acknowledgment and the event id as the `requestId`;
+- a failed dispatch answering `409`, and the canonical instance id.
 
 Test the exported client in Node and workerd with injected fail-closed Fetch.
 Assert the exact `*.zendesk.com/api/v2/tickets/{id}.json` URL, `GET` method,
@@ -493,6 +615,6 @@ When updating an existing integration, inspect and compare it against this compl
 
 ## Upgrade Guide
 
-### Version 1 — 2026-06-14
+### Version 1 — 2026-10-16
 
 Initial version.

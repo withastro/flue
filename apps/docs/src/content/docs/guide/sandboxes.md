@@ -1,28 +1,54 @@
 ---
 title: Sandboxes
-description: Give your agent a workspace — the filesystem and shell where it reads, writes, and runs commands.
+description: Give your agent a workspace, the filesystem and shell where it reads, writes, and runs commands.
 lastReviewedAt: 2026-07-21
 ---
 
-A **sandbox** is an execution environment you attach to an agent: a filesystem and shell where it reads, writes, and runs commands. An agent doesn't have one unless you give it one — `useSandbox()` is what adds file and command access. This guide covers what attaching a sandbox brings, the in-memory virtual sandbox, binding an agent to the host machine with `local()`, remote provider sandboxes, and how an agent's environment can change over its life.
+A **sandbox** is an execution environment you attach to an agent: a filesystem and shell where it reads, writes, and runs commands. An agent has no sandbox until you give it one with `useSandbox()`.
+
+This guide covers what attaching a sandbox brings, the in-memory virtual sandbox, binding an agent to the host machine with `local()`, remote provider sandboxes, and how an agent's environment can change over its life.
 
 ## What a sandbox adds
 
-An agent has at most one environment, and attaching it defines several capabilities at once:
+An agent has at most one environment, and attaching it adds several capabilities at once:
 
-- **The file and shell tools.** With a sandbox attached, the agent's tool set gains `read`, `write`, `edit`, `bash`, `grep`, and `glob`, all operating on it. When the model runs `bash`, the command executes wherever the sandbox says commands execute. (A sandbox can also replace this tool set with its own — see [Sandbox-provided tools](#sandbox-provided-tools).)
-- **Workspace context.** At initialization, Flue looks around the sandbox's working directory and composes what it finds into the agent's system prompt: the working directory path, a directory listing, and the contents of `AGENTS.md` when present.
-- **Workspace skills.** Skill directories under `<cwd>/.agents/skills/` are discovered at the same time and offered to the agent by name, no import required. See [Skills](/docs/guide/skills/#workspace-skills).
-- **Subagents.** Delegates share the parent's environment — same filesystem, same tools. A `task` call can scope a child to a different working directory, but never to a different sandbox. See [Subagents](/docs/guide/subagents/#what-a-subagent-inherits).
-- **Your application code.** [Harness tools](/docs/guide/tools/#harness-tools) reach the same environment as `harness.sandbox`, for staging files in and out without a conversation record.
+- **File and shell tools.** The agent's tool set gains Pi's `read`, `write`, `edit`, and `bash` tools, all operating on the sandbox. When the model runs `bash`, the command executes wherever the sandbox runs commands.
+- **Project instructions.** Flue reads `AGENTS.md` and `CLAUDE.md` from the sandbox's working directory and adds their contents to the agent's system prompt.
+- **Workspace skills.** Skill directories under `<cwd>/.agents/skills/` are discovered and offered to the agent by name, with no import. See [Skills](/docs/guide/skills/#workspace-skills).
+- **Subagents.** Delegates share the parent's environment, with the same filesystem and tools. See [Subagents](/docs/guide/subagents/#what-a-subagent-inherits).
+- **Your application code.** Tools declared with [`sandbox: true`](/docs/guide/tools/#harness-tools) and lifecycle hooks reach the same environment as `sandbox`, to move files in and out without a conversation record.
 
-Without a sandbox, an agent simply has none of this: no file or shell tools, no workspace in its prompt, and `harness.sandbox` throws. Everything else — custom tools, skills, subagents, state — works the same either way, and plenty of agents never need more.
+Without a sandbox, an agent has no file or shell tools, no project instructions, and reading `sandbox` throws. Custom tools, skills, subagents, and state work the same either way, and many agents never need a sandbox.
 
-Choose the narrowest environment that supports the task: expanding it expands what model-directed work can read, change, execute, and reach.
+Choose the narrowest environment that supports the task. A wider environment widens what model-directed work can read, change, execute, and reach.
+
+## Attaching a sandbox
+
+The `useSandbox()` hook attaches an environment inside the agent function, like any other [agent hook](/docs/guide/agent-hooks/). It takes a **sandbox factory** created at module scope, or a function that returns one with a deps array:
+
+```ts
+const workspace = local({ cwd: '/srv/checkouts/flue' }); // module scope
+
+useSandbox(workspace);
+useSandbox(
+  () =>
+    cloudflareSandbox({ image: getDurableObjectContainer().images.sandbox, enableInternet: true }),
+  [],
+);
+```
+
+`useSandbox()` follows these rules:
+
+- **At most once per render.** An agent has one environment. Call it in the agent body or inside a single custom hook. A second call in the same render throws, and so does a call inside a subagent's render, since delegates share the parent's environment.
+- **A static sandbox never changes.** The agent re-renders whenever a message arrives or state changes. `useSandbox(sandbox)` must receive the same factory at every render while the sandbox is attached, and a different value throws. Create the factory at module scope: one built inline, like `useSandbox(local())`, is a new value at every render and fails the agent's renders.
+- **The function follows its deps.** When the factory reads render values, such as the instance id or state, pass a function and a deps array, as with React's `useMemo`. The function runs on the first render and again only when a dep changes, so `[]` creates the factory once per instance. The deps are required.
+- **The factory value is the sandbox's identity.** The runtime calls the factory's `createSandbox()` the first time the agent needs its environment and keeps the result while renders produce the same factory. A different factory, from a changed dep, replaces the sandbox, and the old one is cleaned up.
+- **The factory receives the agent instance id.** Adapters can key provider resources on it, which is how a remote sandbox gives each instance its own durable workspace (see [Remote sandboxes](#remote-sandboxes)).
+- **The factory sets the working directory**, such as `local({ cwd })` or `cloudflareSandbox({ cwd, ... })`. It is where commands run by default and where project instructions and workspace skills are discovered.
 
 ## The virtual sandbox
 
-The lightest environment is a **virtual sandbox** — an in-memory filesystem paired with an emulated bash, implemented entirely in TypeScript (the [just-bash](https://github.com/vercel-labs/just-bash) engine). Most of the standard unix toolbox works — `ls`, `sed`, `awk`, `jq`, `sort`, pipes, redirects — plus `curl` for HTTP. No real process is ever spawned.
+The lightest environment is a **virtual sandbox**: an in-memory filesystem paired with an emulated bash, implemented in TypeScript by the [just-bash](https://github.com/vercel-labs/just-bash) engine. Most of the standard unix toolbox works, including `ls`, `sed`, `awk`, `jq`, `sort`, pipes, and redirects, plus `curl` for HTTP. No real process is ever spawned.
 
 Add `just-bash` to your project's dependencies and wrap an instance with the `bash(...)` helper:
 
@@ -31,45 +57,41 @@ Add `just-bash` to your project's dependencies and wrap an instance with the `ba
 import { bash, useModel, useSandbox } from '@flue/runtime';
 import { Bash, InMemoryFs } from 'just-bash';
 
+const scratch = bash(() => new Bash({ fs: new InMemoryFs() }));
+
 export function ScratchWorker() {
   useModel('anthropic/claude-haiku-4-5');
-  useSandbox(bash(() => new Bash({ fs: new InMemoryFs() })));
+  useSandbox(scratch);
   return 'Fetch, reshape, and summarize the data the user points you at.';
 }
 ```
 
-Two properties define it:
+The virtual sandbox has two defining properties:
 
-- **It's isolated from the host.** Commands are emulated in-process; the model cannot reach your host filesystem, processes, or environment variables. The network is opt-in: pass `network: { allowedUrlPrefixes: [...] }` (or `dangerouslyAllowFullInternetAccess: true`) to let the emulated `curl` reach out.
-- **It's ephemeral.** The filesystem starts empty and is rebuilt fresh each time the runtime initializes the agent for new work. Files written while processing one message are gone by the next. Keep durable knowledge in [persistent state](/docs/guide/agent-hooks/#persisted-state), and use a real sandbox when files themselves must last.
+- **It's isolated from the host.** Commands are emulated in-process, and the model cannot reach your host filesystem, processes, or environment variables. Network access is opt-in: pass `network: { allowedUrlPrefixes: [...] }` (or `dangerouslyAllowFullInternetAccess: true`) to let the emulated `curl` make requests.
+- **It's ephemeral.** The filesystem starts empty and lives in memory while the instance is open. A restart or redeploy starts it empty again. Keep durable knowledge in [persistent state](/docs/guide/agent-hooks/#persisted-state), and use a real sandbox when files themselves must last.
 
-This is enough for many production agents — `curl`-and-`jq` data work, text reshaping, anything that only needs scratch space.
+The virtual sandbox covers many production agents: `curl`-and-`jq` data work, text reshaping, and anything else that only needs scratch space.
 
-Application code reaches the same environment as `harness.sandbox`, so a [harness tool](/docs/guide/tools/#harness-tools) can stage an input file, let the agent work on it, and collect the result:
+Application code reaches the same environment as `sandbox`. Its methods take the tool call's `context` and return a result object:
 
-```ts title="src/shared/review-tools.ts"
+```ts title="src/shared/report-tools.ts"
 import { defineTool } from '@flue/runtime';
-import * as v from 'valibot';
 
-export const reviewDocument = defineTool({
-  name: 'review_document',
-  description: 'Review one supplied document and report findings.',
-  input: v.object({ document: v.string() }),
-  harness: true,
-
-  async run({ harness, data }) {
-    await harness.sandbox.writeFile('document.md', data.document);
-    await harness.prompt('Review document.md and write your findings to review.md.');
-    return { output: { review: await harness.sandbox.readFile('review.md') } };
+export const readReport = defineTool({
+  name: 'read_report',
+  description: 'Return the contents of report.md once the report is written.',
+  sandbox: true,
+  async run({ sandbox, context }) {
+    const result = await sandbox.readTextFile('report.md', context);
+    return result.ok ? result.value : 'report.md has not been written yet.';
   },
 });
 ```
 
-The model sees `document.md` appear in its workspace and works on it with the file tools; your application provides the input and retrieves `review.md`; none of the staging enters the conversation.
-
 ### Seeding files and commands
 
-The just-bash instance is yours to configure — seed files, allowlist network access, or add custom commands:
+The just-bash instance is yours to configure. Seed files, allowlist network access, or add custom commands:
 
 ```ts title="src/agents/catalog-analyst.ts"
 'use agent';
@@ -77,66 +99,52 @@ import { bash, useModel, useSandbox } from '@flue/runtime';
 import { Bash, InMemoryFs } from 'just-bash';
 import { exportCatalogCsv } from '../shared/catalog.ts';
 
+const catalog = bash(
+  () =>
+    new Bash({
+      fs: new InMemoryFs({ '/data/catalog.csv': exportCatalogCsv() }),
+      network: { allowedUrlPrefixes: ['https://api.example.com/'] },
+    }),
+);
+
 export function CatalogAnalyst() {
   useModel('anthropic/claude-haiku-4-5');
-  useSandbox(
-    bash(
-      () =>
-        new Bash({
-          fs: new InMemoryFs({ '/data/catalog.csv': exportCatalogCsv() }),
-          network: { allowedUrlPrefixes: ['https://api.example.com/'] },
-        }),
-    ),
-  );
+  useSandbox(catalog);
   return 'Answer questions about the product catalog in /data/catalog.csv.';
 }
 ```
 
-The agent gets a filesystem with the catalog in place and a `curl` that only reaches your API, all still in-memory.
-
-## Attaching a sandbox
-
-The `useSandbox()` hook attaches an environment inside the agent function, like any other [agent hook](/docs/guide/agent-hooks/):
-
-```ts
-useSandbox(factory);
-useSandbox(factory, { cwd: '/srv/checkouts/flue' });
-```
-
-A few rules shape how it behaves:
-
-- **At most once per render.** An agent has one environment. Call it in the agent body or inside a single custom hook; a second call in the same render throws. It also throws inside a subagent's render — delegates share the parent's environment.
-- **The factory is lazy.** Constructing the factory value on every render is cheap by design. The expensive work happens inside the factory's `createSandbox()`, which the runtime calls once when it initializes the agent — never on re-renders.
-- **The factory receives the agent instance id.** Adapters can key provider resources on it, which is how a remote sandbox gives each conversation its own durable workspace (more below).
-- **`cwd` scopes the working directory** inside the environment, resolved once at initialization against the sandbox's own base directory. It determines where commands run by default and where workspace discovery (`AGENTS.md`, skills, the directory listing) happens.
+The agent gets an in-memory filesystem with the catalog in place and a `curl` that only reaches your API.
 
 ## The local sandbox
 
-On the [Node.js target](/docs/guide/node-target/), the built-in `local()` factory binds the agent directly to the host: file operations use the real filesystem, and `bash` commands run as real processes through the host shell. There is no isolation, by design. Use it for development tools, CI tasks, coding agents, and self-hosted automation where the host environment either is the workspace or already provides the isolation (a container, a dedicated VM). Do not use it as an isolation boundary for untrusted requests or multiple tenants.
+On the [Node.js target](/docs/guide/node-target/), the built-in `local()` factory binds the agent directly to the host: file operations use the real filesystem, and `bash` commands run as real processes through the host shell. It provides no isolation. Use it for development tools, CI tasks, coding agents, and self-hosted automation where the host environment is the workspace or already provides the isolation (a container or a dedicated VM). Do not use it as an isolation boundary for untrusted requests or multiple tenants.
 
 ```ts title="src/agents/release-manager.ts"
 'use agent';
 import { useModel, useSandbox } from '@flue/runtime';
 import { local } from '@flue/runtime/node';
 
+const host = local({ env: { GH_TOKEN: process.env.GH_TOKEN } });
+
 export function ReleaseManager() {
   useModel('anthropic/claude-sonnet-4-6');
-  useSandbox(local({ env: { GH_TOKEN: process.env.GH_TOKEN } }));
+  useSandbox(host);
   return 'Prepare the release: check CI status, draft the changelog, tag the release.';
 }
 ```
 
-The working directory defaults to `process.cwd()`; override it with `local({ cwd })`.
+The working directory defaults to `process.cwd()`. Override it with `local({ cwd })`.
 
-The model's shell does **not** inherit your process environment. Only a short allowlist of shell essentials passes through by default — `PATH`, `HOME`, `USER`, `LANG`, `TERM`, `TMPDIR`, and the like — and never API keys, tokens, or cloud credentials. Anything else is an explicit, per-variable opt-in through the `env` option, as `GH_TOKEN` is above. Set a key to `undefined` to drop one of the defaults. Passing `env: { ...process.env }` hands the model's shell your entire host environment, secrets included — do that only in environments you fully trust. The snapshot is taken once when the sandbox is constructed; later changes to `process.env` are not picked up.
+The model's shell does **not** inherit your process environment. Only a short allowlist of shell essentials passes through by default, such as `PATH`, `HOME`, `USER`, `LANG`, `TERM`, and `TMPDIR`, and never API keys, tokens, or cloud credentials. Anything else is an explicit opt-in per variable through the `env` option, as `GH_TOKEN` is above. Set a key to `undefined` to drop one of the defaults. Passing `env: { ...process.env }` gives the model's shell your entire host environment, secrets included, so do that only in environments you fully trust.
 
-Before widening the shell's credentials, consider whether a narrow application [tool](/docs/guide/tools/) can perform the privileged action instead — a model-directed shell should hold as little as possible.
+Before widening the shell's credentials, consider whether a narrow application [tool](/docs/guide/tools/) can perform the privileged action instead. A model-directed shell should hold as little as possible.
 
-See the [Node.js target guide](/docs/guide/node-target/#local-sandbox) for the full `local()` reference.
+See the [Node.js target guide](/docs/guide/node-target/#local-sandbox) for more on `local()`.
 
 ## Remote sandboxes
 
-When agent work needs per-conversation isolation, a full Linux toolchain, or code you wouldn't run on your own host, attach a provider-managed sandbox through a **sandbox adapter**. An adapter is a small file in your project that wraps a provider's SDK into the sandbox factory contract.
+When agent work needs isolation per instance, a full Linux toolchain, or code you wouldn't run on your own host, attach a provider-managed sandbox through a **sandbox adapter**. An adapter is a small file in your project that wraps a provider's SDK into the sandbox factory contract.
 
 Add one with the [`flue add`](/docs/cli/add/) blueprint command:
 
@@ -144,45 +152,45 @@ Add one with the [`flue add`](/docs/cli/add/) blueprint command:
 flue add sandbox e2b
 ```
 
-The blueprint walks your coding agent through creating `<source-dir>/sandboxes/e2b.ts` and installing the provider SDK. The Ecosystem catalog lists supported providers — including [Daytona](/docs/ecosystem/sandboxes/daytona/), [E2B](/docs/ecosystem/sandboxes/e2b/), [Modal](/docs/ecosystem/sandboxes/modal/), [Cloudflare Sandbox](/docs/ecosystem/sandboxes/cloudflare/), and [Cloudflare Computer](/docs/ecosystem/sandboxes/cloudflare-computer/) — see [Sandboxes in the Ecosystem](/docs/ecosystem/#sandboxes). For an unsupported provider, run `flue add sandbox <docs-url>` and your coding agent can build the adapter against the [Sandbox Adapter API](/docs/reference/sandbox-api/).
+The blueprint guides your coding agent through creating `<source-dir>/sandboxes/e2b.ts` and installing the provider SDK. The [Ecosystem](/docs/ecosystem/) catalog lists the supported providers, including [Daytona](/docs/ecosystem/sandboxes/daytona/), [E2B](/docs/ecosystem/sandboxes/e2b/), [Modal](/docs/ecosystem/sandboxes/modal/), [Vercel](/docs/ecosystem/sandboxes/vercel/), and [Cloudflare Sandbox](/docs/ecosystem/sandboxes/cloudflare/). For an unsupported provider, run `flue add sandbox <docs-url>` and your coding agent can build the adapter against the [Sandbox Adapter API](/docs/reference/sandbox-api/).
 
-Adapters are deliberately thin: your application creates, reuses, and deletes provider sandboxes; Flue only connects to what you hand it and never destroys provider infrastructure. The usual pattern wraps the provider call in the factory itself, so the sandbox is created (or reconnected) lazily at initialization:
+Your application creates, reuses, and deletes provider sandboxes. Flue connects to what you hand it and never destroys provider infrastructure. The usual pattern wraps the provider call in a factory of your own, so the sandbox is created or reconnected the first time the agent needs it:
 
 ```ts title="src/agents/code-runner.ts"
 'use agent';
 import { Daytona } from '@daytona/sdk';
-import { useModel, useSandbox } from '@flue/runtime';
+import { type SandboxFactory, useModel, useSandbox } from '@flue/runtime';
 import { daytona } from '../sandboxes/daytona.ts';
+import { findOrCreateSandbox } from '../shared/daytona-workspaces.ts';
+
+const workspaces: SandboxFactory = {
+  async createSandbox(options) {
+    const sandbox = await findOrCreateSandbox(new Daytona(), options.id);
+    return daytona(sandbox).createSandbox(options);
+  },
+};
 
 export function CodeRunner() {
   useModel('anthropic/claude-sonnet-4-6');
-  useSandbox({
-    async createSandbox(options) {
-      const client = new Daytona();
-      const sandbox = await client.create();
-      return daytona(sandbox).createSandbox(options);
-    },
-  });
+  useSandbox(workspaces);
   return 'Clone the repository the user names, run its test suite, and report results.';
 }
 ```
 
-`createSandbox({ id })` receives the agent instance id. A factory that looks up an existing provider sandbox by that id before creating one gives each conversation a durable workspace that survives across messages and process restarts.
+`createSandbox({ id })` receives the agent instance id. A factory that looks up an existing provider sandbox by that id before creating one, as `findOrCreateSandbox` does here, gives each instance a durable workspace that survives across messages and process restarts. The runtime may call `createSandbox()` again with the same id after a restart, so the lookup must tolerate repeated calls.
 
-Cancelling a running command — the model's own `timeout`, or your application aborting the surrounding task — always rejects promptly, whatever the provider does under the hood. `local()`'s process-group kill actually stops the command, but most provider SDKs have no mid-flight cancellation: the remote command keeps running in the background after the rejection, and its eventual output is discarded rather than appearing later in the conversation. A provider whose SDK does support cancellation (Vercel, Mirage) stops the command for real instead of just abandoning it.
-
-### Sandbox-provided tools
-
-A sandbox factory may also carry a `tools` function. When present, it **replaces** the framework's default model-facing tool set for that agent — an adapter for an exec-less environment, for example, keeps the `read`/`write`/`edit` file tools but swaps the shell-backed `bash`/`grep`/`glob` for its own executor tool. Adapters compose these sets from the exported per-tool factories (`createReadTool`, `createBashTool`, and friends) rather than rebuilding from scratch. Because capabilities vary this way, check an integration's documentation before assuming ordinary file or command tools are available. See the [Sandbox Adapter API](/docs/reference/sandbox-api/) for the contract.
+Cancelling a running command, through the model's own `timeout` or an abort of the surrounding work, rejects promptly whatever the provider does. `local()` kills the command's process group. Many provider SDKs have no cancellation for a running command, so the remote command keeps running in the background and its eventual output is discarded.
 
 ## Conditional attachment
 
-Like other hooks, `useSandbox()` may be called conditionally — an agent can legally gain or lose its sandbox mid-conversation. Gate the call on [persistent state](/docs/guide/agent-hooks/#persisted-state) and let a tool flip it:
+Like other hooks, `useSandbox()` may be called conditionally, so an agent can gain or lose its sandbox mid-conversation. Gate the call on [persistent state](/docs/guide/agent-hooks/#persisted-state) and let a tool set it:
 
 ```ts title="src/agents/support-engineer.ts"
 'use agent';
 import { useModel, usePersistentState, useSandbox, useTool } from '@flue/runtime';
 import { local } from '@flue/runtime/node';
+
+const repro = local({ cwd: '/srv/support/repro' });
 
 export function SupportEngineer() {
   useModel('anthropic/claude-sonnet-4-6');
@@ -198,7 +206,7 @@ export function SupportEngineer() {
   });
 
   if (investigating) {
-    useSandbox(local({ cwd: '/srv/support/repro' }));
+    useSandbox(repro);
   }
 
   return investigating
@@ -207,18 +215,16 @@ export function SupportEngineer() {
 }
 ```
 
-Presence of the `useSandbox()` call is read at initialization and again at every turn boundary. When it flips, the environment swaps before the next model call: attaching resolves the declared factory, and detaching removes the environment — the file and shell tools drop with it, and nothing carries over either way. The model is told about the swap with a single `environment` signal in the conversation that restates the complete current state — the new working directory plus the full tool, skill, and subagent rosters — and warns that files and results from the previous environment may no longer be accessible (see [Dynamic resources](/docs/reference/agent-api/#dynamic-resources)).
+The state write re-renders the agent, so a change takes effect at the next model request or tool call. Attaching adds the file and shell tools, project instructions, and workspace skills. Detaching removes them. Each change is recorded in the conversation, so the model's view of its tools stays consistent with the transcript. Changing the tool set can invalidate the provider's prompt cache.
 
-The system prompt stays frozen: it keeps describing the workspace discovered at initialization until the next [compaction](/docs/reference/agent-hooks-api/#compactionconfig), which re-discovers against the current environment. A swap also rewrites the native tools array, since the file and shell tools come and go with it, and that invalidates the provider's prompt cache.
-
-Only _presence_ is observable: factories are fresh objects on every render, so replacing sandbox A with sandbox B while staying attached doesn't swap mid-run — it takes effect when the next submission initializes. And because the condition lives in persistent state, it replays durably: every later submission re-attaches the same declaration, and an adapter keyed on the instance id resolves back to the same workspace.
+Switching from one factory to another while staying attached also takes effect at the next model request or tool call, and nothing carries over between the two environments. Because the condition lives in persistent state, every later render attaches the same factory, and an adapter keyed on the instance id resolves back to the same workspace.
 
 ## Next steps
 
-- [Agent Hooks](/docs/guide/agent-hooks/) — the hook model `useSandbox()` participates in.
-- [Agent API](/docs/reference/agent-api/) — the full `useSandbox(...)` and `harness.sandbox` contracts.
-- [Sandbox Adapter API](/docs/reference/sandbox-api/) — build an adapter for your own sandbox provider.
-- [Ecosystem: Sandboxes](/docs/ecosystem/#sandboxes) — the catalog of supported providers.
-- [Node.js target](/docs/guide/node-target/#local-sandbox) — the `local()` reference and host deployment.
-- [Cloudflare target](/docs/guide/cloudflare-target/#cloudflare-sandbox) — container-backed sandboxes on Workers.
-- [Durability](/docs/guide/durability/#keep-workspace-state-separate) — conversation persistence and workspace persistence are independent choices.
+- [Agent Hooks](/docs/guide/agent-hooks/): the hook model `useSandbox()` belongs to.
+- [Agent API](/docs/reference/agent-api/): the full `useSandbox(...)` and `sandbox` contracts.
+- [Sandbox Adapter API](/docs/reference/sandbox-api/): build an adapter for your own sandbox provider.
+- [Ecosystem](/docs/ecosystem/): the catalog of supported providers.
+- [Node.js target](/docs/guide/node-target/#local-sandbox): `local()` and host deployment.
+- [Cloudflare target](/docs/guide/cloudflare-target/#cloudflare-sandbox): container-backed sandboxes on Workers.
+- [Durability](/docs/guide/durability/#keep-workspace-state-separate): conversation storage and workspace persistence are independent choices.

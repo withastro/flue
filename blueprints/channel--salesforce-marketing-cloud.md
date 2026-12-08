@@ -20,16 +20,17 @@ then `<root>/`. Inspect existing agents, `app.ts` (the application's route
 map), environment types, secret conventions, Marketing Cloud tenant
 configuration, and the ENS event families the application subscribes to.
 
-Install `@flue/salesforce`. Do not install
-`@salesforce/core`: ingress and the narrow REST operation in this blueprint use
-standard Fetch and Web Crypto in Node and Cloudflare Workers.
+Install `hono` as a direct dependency if the project does not already have it.
+Do not install `@salesforce/core`: ingress and the narrow REST operation in
+this blueprint use standard Fetch and Web Crypto in Node and Cloudflare
+Workers.
 
-Flue owns exact-body signature verification, body and batch limits, minimal
-common-field validation, and response serialization. The project owns callback
-registration, `/platform/v1/ens-verify`, OAuth,
-token storage and refresh, subscription lifecycle, event-family validation,
-deduplication, persistence, agent routing policy, and every outbound
-operation.
+The channel is a plain Hono sub-app in the project's source. It verifies the
+exact-body signature with Web Crypto, enforces body and batch limits, checks
+the common event field, and calls `dispatch()`. The project also owns callback
+registration, `/platform/v1/ens-verify`, OAuth, token storage and refresh,
+subscription lifecycle, event-family validation, persistence, agent routing
+policy, and every outbound operation.
 
 ## Create the client
 
@@ -186,15 +187,14 @@ refresh, and broader Marketing Cloud APIs outside this client.
 ## Create the channel
 
 Create `<source-dir>/channels/salesforce-marketing-cloud.ts`. Adapt environment
-access, the selected event families, and the dispatched message to the project:
+access, the selected event families, and the dispatched message to the
+project, but keep the verification code intact:
 
 ```ts
 // flue-blueprint: channel/salesforce-marketing-cloud@1
-import {
-  createSalesforceMarketingCloudChannel,
-  type SalesforceMarketingCloudEvent,
-} from '@flue/salesforce';
-import { defineTool, dispatch, type JsonValue } from '@flue/runtime';
+import { defineTool, dispatch } from '@flue/runtime';
+import { Hono } from 'hono';
+import { bodyLimit } from 'hono/body-limit';
 import { Assistant } from '../agents/assistant.ts';
 import { createSalesforceMarketingCloudClient } from '../salesforce-marketing-cloud-client.ts';
 import {
@@ -204,51 +204,92 @@ import {
 } from '../salesforce-marketing-cloud-email.ts';
 
 const callbackId = requiredEnv('SALESFORCE_MARKETING_CLOUD_CALLBACK_ID');
+const MAX_BODY_BYTES = 1024 * 1024;
+const MAX_BATCH_SIZE = 1000;
+const encoder = new TextEncoder();
 
 export const client = createSalesforceMarketingCloudClient({
   restBaseUrl: requiredEnv('SALESFORCE_MARKETING_CLOUD_REST_BASE_URL'),
   accessToken: requiredEnv('SALESFORCE_MARKETING_CLOUD_ACCESS_TOKEN'),
 });
 
-export const channel = createSalesforceMarketingCloudChannel({
-  signatureKey: requiredEnv('SALESFORCE_MARKETING_CLOUD_SIGNATURE_KEY'),
-  callbackId,
+export const salesforceMarketingCloud = new Hono();
 
-  // Path: /channels/salesforce-marketing-cloud/events
-  async events({ c, batch }) {
-    const usefulEvents: Array<{
-      event: SalesforceMarketingCloudEvent;
-      ref: SalesforceMarketingCloudEmailRef;
-    }> = [];
+/** One ENS event. Fields other than `eventCategoryType` vary by family. */
+export interface SalesforceMarketingCloudEvent {
+  eventCategoryType: string;
+  timestampUTC?: unknown;
+  compositeId?: unknown;
+  composite?: unknown;
+  definitionKey?: unknown;
+  definitionId?: unknown;
+  mid?: unknown;
+  eid?: unknown;
+  info?: unknown;
+  [key: string]: unknown;
+}
 
-    for (const event of batch.events) {
-      switch (event.eventCategoryType) {
-        case 'TransactionalSendEvents.EmailSent':
-        case 'TransactionalSendEvents.EmailNotSent':
-        case 'TransactionalSendEvents.EmailBounced':
-        case 'EngagementEvents.EmailOpen':
-        case 'EngagementEvents.EmailClick':
-        case 'EngagementEvents.EmailUnsubscribe': {
-          const ref = emailRefFromEvent(callbackId, event);
-          if (!ref) {
-            return c.json(
-              { error: 'Expected a supported Marketing Cloud email event.' },
-              400,
-            );
-          }
-          usefulEvents.push({ event, ref });
-          break;
+// Path: /channels/salesforce-marketing-cloud/events
+salesforceMarketingCloud.post('/events', bodyLimit({ maxSize: MAX_BODY_BYTES }), async (c) => {
+  if (mediaType(c.req.header('content-type')) !== 'application/json') return c.body(null, 415);
+  const body = new Uint8Array(await c.req.arrayBuffer());
+  const rawBody = decodeUtf8(body);
+  if (rawBody === undefined) return c.body(null, 400);
+
+  const signature = c.req.header('x-sfmc-ens-signature');
+  // Unsigned requests are callback-verification setup traffic, rejected
+  // outside the setup workflow (see "Callback verification").
+  if (signature === undefined) return c.body(null, 401);
+  if (!(await verifyEnsSignature(signature, body))) return c.body(null, 401);
+
+  const events = parseBatch(rawBody);
+  if (!events) return c.body(null, 400);
+
+  const usefulEvents: Array<{
+    event: SalesforceMarketingCloudEvent;
+    ref: SalesforceMarketingCloudEmailRef;
+  }> = [];
+  for (const event of events) {
+    switch (event.eventCategoryType) {
+      case 'TransactionalSendEvents.EmailSent':
+      case 'TransactionalSendEvents.EmailNotSent':
+      case 'TransactionalSendEvents.EmailBounced':
+      case 'EngagementEvents.EmailOpen':
+      case 'EngagementEvents.EmailClick':
+      case 'EngagementEvents.EmailUnsubscribe': {
+        const ref = emailRefFromEvent(callbackId, event);
+        if (!ref) {
+          return c.json({ error: 'Expected a supported Marketing Cloud email event.' }, 400);
         }
-        default:
-          break;
+        usefulEvents.push({ event, ref });
+        break;
       }
+      default:
+        break;
     }
+  }
 
-    for (const { event, ref } of usefulEvents) {
-      await dispatch(Assistant, {
-        id: emailEventInstanceId(ref),
-        // Recorded once when this event creates the instance; ignored after.
-        initialData: {
+  for (const { event, ref } of usefulEvents) {
+    await dispatch(Assistant, {
+      id: emailEventInstanceId(ref),
+      // Recorded once when this event creates the instance; ignored after.
+      initialData: {
+        callbackId: ref.callbackId,
+        mid: ref.mid,
+        eid: ref.eid,
+        jobId: ref.jobId,
+        batchId: ref.batchId,
+        listId: ref.listId,
+        subscriberId: ref.subscriberId,
+      },
+      message: {
+        kind: 'signal',
+        type: `salesforce-marketing-cloud.${event.eventCategoryType}`,
+        // `info` carries the family-specific event fields; there is no
+        // natural message text for an engagement event.
+        body: JSON.stringify(event.info ?? {}),
+        attributes: {
+          ...(typeof event.timestampUTC === 'string' ? { occurredAt: event.timestampUTC } : {}),
           callbackId: ref.callbackId,
           mid: ref.mid,
           eid: ref.eid,
@@ -257,30 +298,11 @@ export const channel = createSalesforceMarketingCloudChannel({
           listId: ref.listId,
           subscriberId: ref.subscriberId,
         },
-        message: {
-          kind: 'signal',
-          type: `salesforce-marketing-cloud.${event.eventCategoryType}`,
-          // `info` carries the family-specific event fields; there is no
-          // natural message text for an engagement event.
-          body: JSON.stringify(event.info ?? {}),
-          attributes: {
-            ...(typeof event.timestampUTC === 'string'
-              ? { occurredAt: event.timestampUTC }
-              : {}),
-            callbackId: ref.callbackId,
-            mid: ref.mid,
-            eid: ref.eid,
-            jobId: ref.jobId,
-            batchId: ref.batchId,
-            listId: ref.listId,
-            subscriberId: ref.subscriberId,
-          },
-        },
-      });
-    }
+      },
+    });
+  }
 
-    return c.body(null, 204);
-  },
+  return c.body(null, 204);
 });
 
 export function retrieveCallback(ref: SalesforceMarketingCloudEmailRef) {
@@ -291,9 +313,74 @@ export function retrieveCallback(ref: SalesforceMarketingCloudEmailRef) {
     name: 'retrieve_salesforce_marketing_cloud_callback',
     description: 'Retrieve the Marketing Cloud ENS callback bound to this agent.',
     async run() {
-      return { output: (await client.getCallback(callbackId)) as unknown as JsonValue };
+      return JSON.stringify(await client.getCallback(callbackId));
     },
   });
+}
+
+// A nonempty ordered array of at most 1000 events, each a JSON object with a
+// nonempty eventCategoryType. Every other field stays as delivered.
+function parseBatch(rawBody: string): SalesforceMarketingCloudEvent[] | undefined {
+  let value: unknown;
+  try {
+    value = JSON.parse(rawBody);
+  } catch {
+    return undefined;
+  }
+  if (!Array.isArray(value) || value.length === 0 || value.length > MAX_BATCH_SIZE) {
+    return undefined;
+  }
+  const valid = value.every(
+    (item) =>
+      isPlainObject(item) &&
+      typeof item.eventCategoryType === 'string' &&
+      item.eventCategoryType.length > 0,
+  );
+  return valid ? (value as SalesforceMarketingCloudEvent[]) : undefined;
+}
+
+// Marketing Cloud signs the raw body with HMAC-SHA256 keyed by the callback's
+// signature key, used as UTF-8 bytes, and sends the base64 digest in
+// x-sfmc-ens-signature.
+async function verifyEnsSignature(header: string, body: Uint8Array<ArrayBuffer>): Promise<boolean> {
+  // A base64-encoded 32-byte digest is always 43 characters plus one `=`.
+  if (!/^[A-Za-z0-9+/]{43}=$/.test(header)) return false;
+  const key = await crypto.subtle.importKey(
+    'raw',
+    // The signature key is opaque UTF-8 key material; do not base64-decode it.
+    encoder.encode(requiredEnv('SALESFORCE_MARKETING_CLOUD_SIGNATURE_KEY')),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['verify'],
+  );
+  const signature = Uint8Array.from(atob(header), (char) => char.charCodeAt(0));
+  // HMAC verify compares the digests in constant time.
+  try {
+    return await crypto.subtle.verify('HMAC', key, signature, body);
+  } catch {
+    return false;
+  }
+}
+
+function mediaType(header: string | undefined): string | undefined {
+  return header?.split(';', 1)[0]?.trim().toLowerCase();
+}
+
+function decodeUtf8(body: Uint8Array): string | undefined {
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(body);
+  } catch {
+    return undefined;
+  }
+}
+
+function isPlainObject(value: unknown): value is Record<string, any> {
+  return (
+    value !== null &&
+    typeof value === 'object' &&
+    !Array.isArray(value) &&
+    Object.getPrototypeOf(value) === Object.prototype
+  );
 }
 
 function requiredEnv(name: string): string {
@@ -305,41 +392,40 @@ function requiredEnv(name: string): string {
 
 ## Mount the channel
 
-A channel serves HTTP routes only where `app.ts` mounts it. Mount the
-channel's router explicitly:
+The channel serves HTTP only where `app.ts` mounts it:
 
 ```ts
 // app.ts
 import { Hono } from 'hono';
-import { channel } from './channels/salesforce-marketing-cloud.ts';
+import { salesforceMarketingCloud } from './channels/salesforce-marketing-cloud.ts';
 
 const app = new Hono();
-app.route('/channels/salesforce-marketing-cloud', channel.route());
+app.route('/channels/salesforce-marketing-cloud', salesforceMarketingCloud);
 
 export default app;
 ```
 
-`channel.route()` is a pure router factory serving the channel's routes
-relative to the mount path. The `// Path:` comment in this guide assumes the
-conventional `/channels/salesforce-marketing-cloud` mount; a different mount
-path shifts every provider URL accordingly.
+The `// Path:` comment assumes the conventional
+`/channels/salesforce-marketing-cloud` mount; a different mount path shifts
+the provider URL accordingly.
 
 For each family, validate every provider-specific field before using it for
 routing, authorization, persistence, or tool binding.
 
-`initialData` is the instance's creation data: recorded once when the event creates
-the instance and ignored afterward, so the channel passes it on every
-dispatch. It carries the validated email reference fields — the agent reads
-them with `useInitialData()` instead of parsing the instance id. Per-message
+`initialData` is the instance's creation data: recorded once when the event
+creates the instance and ignored afterward, so the route passes it on every
+dispatch. It carries the validated email reference fields, which the agent
+reads with `useInitialData()` instead of parsing the instance id. Per-message
 facts stay on the signal's `attributes`.
 
-The route is always `POST /events`. Signed notifications require
-`SALESFORCE_MARKETING_CLOUD_SIGNATURE_KEY`. This is the opaque UTF-8 HMAC key
-returned during callback creation. Do not base64-decode it. Only the
-`x-sfmc-ens-signature` header is base64-decoded.
+Signed notifications require `SALESFORCE_MARKETING_CLOUD_SIGNATURE_KEY`. This
+is the opaque UTF-8 HMAC key returned during callback creation. Do not
+base64-decode it. Only the `x-sfmc-ens-signature` header is base64-decoded.
 
-Unsigned callback verification is accepted only when the `verification`
-handler is present. The body must contain exactly:
+## Callback verification
+
+When Marketing Cloud creates a callback, it sends one unsigned POST to the
+same route whose body is exactly:
 
 ```json
 {
@@ -348,22 +434,49 @@ handler is present. The body must contain exactly:
 }
 ```
 
-Enable the handler only for the setup workflow that owns the callback, check
-the configured `callbackId`, call `/platform/v1/ens-verify` from application
-code, and then disable unsigned verification. Flue does not perform callback
-registration, OAuth, or verification API calls automatically.
+The ordinary route above rejects every unsigned request with `401`. Only for
+the setup workflow that owns the callback, replace the unsigned-request line
+with this branch, which checks the configured `callbackId`, then disable it
+again once the callback is verified:
 
-Do not add `verification` to the ordinary event-serving configuration above.
-When setup is explicitly in scope, implement the application-owned call with
-the same trusted tenant-origin and Bearer-token rules as the lookup client, and
-test it only through injected fake Fetch.
+```ts
+// Setup only: replaces the unsigned-request line in the channel route.
+if (signature === undefined) {
+  let value: unknown;
+  try {
+    value = JSON.parse(rawBody);
+  } catch {
+    return c.body(null, 401);
+  }
+  if (
+    !isPlainObject(value) ||
+    typeof value.callbackId !== 'string' ||
+    value.callbackId.length === 0 ||
+    typeof value.verificationKey !== 'string' ||
+    value.verificationKey.length === 0
+  ) {
+    return c.body(null, 401);
+  }
+  if (value.callbackId !== callbackId) return c.body(null, 403);
+  // Application-owned: POST { callbackId, verificationKey } to
+  // /platform/v1/ens-verify with the trusted tenant origin and access token.
+  await verifyCallback({ callbackId: value.callbackId, verificationKey: value.verificationKey });
+  return c.body(null, 200);
+}
+```
+
+Implement `verifyCallback` with the same trusted tenant-origin and
+Bearer-token rules as the lookup client, and test it only through injected
+fake Fetch. The route never performs callback registration, OAuth, or
+verification API calls on its own.
 
 ## Create family identity
 
 Create `<source-dir>/salesforce-marketing-cloud-email.ts` for the selected
 email families. Validate `mid`, `eid`, and the family-specific fields under
 `event.composite`, then serialize those values with `callbackId` into a
-canonical local agent id. Provide matching functions such as:
+canonical local agent id. Import the `SalesforceMarketingCloudEvent` type from
+the channel module and provide matching functions such as:
 
 ```ts
 emailRefFromEvent(
@@ -420,9 +533,9 @@ The `initialData` static validates the dispatched `initialData` when the
 instance is created; `useInitialData()` returns the parsed value on every
 render.
 
-The `'use agent'` directive (the module's first statement) is what registers
-the agent with the application — `dispatch(...)` from the channel callback
-needs no `app.ts` mounting. Add
+The `'use agent'` directive (the module's first statement) registers the agent
+with the application, so `dispatch(...)` from the channel route needs no
+`app.ts` mounting. Add
 `app.route('/agents/<name>', createAgentRouter(Assistant))` (from
 `@flue/runtime/routing`) in `app.ts` only when the agent
 should also be reachable over HTTP directly.
@@ -434,9 +547,9 @@ have been checked and remains an identifier rather than authorization.
 
 ## Configure the endpoint
 
-Register the complete HTTPS callback URL in Marketing Cloud Engagement — the
+Register the complete HTTPS callback URL in Marketing Cloud Engagement: the
 channel's mount path in `app.ts` plus the route suffix, with the conventional
-`app.route('/channels/salesforce-marketing-cloud', ...)` mount:
+mount:
 
 ```txt
 https://example.com/channels/salesforce-marketing-cloud/events
@@ -450,9 +563,10 @@ Marketing Cloud sends signed notification batches with:
 x-sfmc-ens-signature: <base64 HMAC-SHA256 digest>
 ```
 
-The HMAC input is the exact request body. The package verifies those bytes
-before UTF-8 decoding or JSON parsing. The configured `signatureKey` is used
-directly as UTF-8 key material.
+The HMAC input is the exact request body. The route verifies those bytes
+before JSON parsing. The signature key is used directly as UTF-8 key
+material. Marketing Cloud supplies no signed timestamp, so there is no replay
+window to enforce.
 
 Each signed payload is an ordered, nonempty JSON array with at most 1000
 events. Ingress requires only a nonempty `eventCategoryType` on each event — a
@@ -462,7 +576,7 @@ Every other field — `timestampUTC`, `compositeId`, `composite`,
 is forwarded exactly as Marketing Cloud delivered it, with the provider's own
 names and nesting (`timestampUTC` is the provider UTC epoch in milliseconds and
 is not validated). Narrow on `eventCategoryType` and read the family fields you
-expect. The batch also exposes the exact decoded `rawBody`.
+expect.
 
 There is no common ENS delivery id, resource id, actor id, or conversation id.
 Validate and compose application identity from the documented fields of each
@@ -470,21 +584,21 @@ subscribed event family.
 
 ## Response and delivery behavior
 
-Returning nothing produces an empty `200`. A JSON-compatible value produces a
-JSON `200`. A normal Hono or Fetch `Response` passes through unchanged. ENS
-treats any status outside `200` through `204` as a delivery failure and
-retries, so use a passthrough response outside that range only when redelivery
-is intentional. A thrown callback or a non-serializable result returns `500`.
+The route answers a handled batch with an empty `204`. ENS treats any status
+outside `200` through `204` as a delivery failure and retries, so answer
+outside that range only when redelivery is intentional. A thrown route error
+returns `500`.
 
 Marketing Cloud expects a prompt acknowledgement: it fails callback creation
 if the verification POST is not answered with `200` within 30 seconds, and it
-retries deliveries that are not acknowledged quickly. Admit durable work fast —
-dispatch to an agent or enqueue, then return — instead of blocking on slow
-operations before responding. Flue does not impose its own route timeout.
+retries deliveries that are not acknowledged quickly. `dispatch()` returns
+once each message is durably admitted, before the agent runs, so the route
+answers quickly. Do not block it on slow operations.
 
 ENS delivery is at least once and retries can continue for up to seven days.
-The channel does not deduplicate. Persist a family-appropriate application key
-before performing non-idempotent work.
+ENS has no delivery id, so the route passes no `requestId`. When a
+duplicate turn is unacceptable, derive a family-appropriate key from the
+event's documented fields and pass it as `requestId`.
 
 ## Test without Salesforce
 
@@ -500,15 +614,14 @@ then base64-encode only the digest. Cover:
 - valid exact bytes and rejection after changing one byte;
 - missing, malformed, and incorrect signatures;
 - proof that `signatureKey` is not base64-decoded;
-- the exact unsigned `{ callbackId, verificationKey }` setup shape;
-- unsigned rejection when the verification handler is absent;
-- callback-id mismatch;
+- the exact unsigned `{ callbackId, verificationKey }` setup shape and a
+  callback-id mismatch, with the setup branch enabled;
+- unsigned rejection with the ordinary route;
 - ordered batches of 1 and 1000 events, plus empty and oversized batches;
 - required common fields and verbatim forwarding of optional and unmodeled
   family-dependent fields with their provider names and nesting;
 - malformed UTF-8 and JSON, media type, and declared and streamed body limits;
-- no-value, JSON, and normal `Response` results, including acknowledgment
-  boundaries;
+- the `204` acknowledgement;
 - application failure returning `500`.
 
 Test the exported client in Node and workerd with injected fail-closed Fetch.
@@ -532,6 +645,6 @@ When updating an existing integration, inspect and compare it against this compl
 
 ## Upgrade Guide
 
-### Version 1 — 2026-06-14
+### Version 1 — 2026-10-16
 
 Initial version.

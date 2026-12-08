@@ -13,26 +13,27 @@
 		"build": "turbo build",
 		"test": "turbo test",
 		"test:integration": "pnpm --dir packages/vite run test:integration:cloudflare",
-		"check": "turbo run build check:lint check:types && turbo run test",
+		"check": "turbo run build check:lint check:types && pnpm run check:flue && turbo run test && pnpm run test:integration",
 		"check:lint": "biome lint . && knip",
 		"check:knip": "knip",
-		"check:types": "turbo run check:types --filter=!apps-www",
+		"check:flue": "tsc --noEmit -p .flue",
+		"check:types": "turbo run check:types --filter=!apps-www && pnpm run check:flue",
 		"format": "turbo run format:lint format:style",
 		"format:lint": "biome check . --write",
 		"format:style": "prettier . --cache --write --list-different"
 	},
 	"devDependencies": {
-		"@biomejs/biome": "^2.2.0",
+		"@biomejs/biome": "^2.5.15",
 		"@flue/runtime": "workspace:*",
-		"@types/node": "^26.1.1",
+		"@types/node": "^26.6.5",
 		"bgproc": "^0.3.0",
-		"knip": "^6.14.2",
-		"prettier": "^3.4.2",
-		"turbo": "^2.3.3",
+		"knip": "^6.42.0",
+		"prettier": "^3.9.10",
+		"turbo": "^2.11.9",
 		"typescript": "^7.0.2"
 	},
 	"dependencies": {
-		"just-bash": "^3.0.1",
-		"valibot": "^1.1.0"
+		"just-bash": "^3.6.0",
+		"valibot": "^1.5.0"
 	}
 }

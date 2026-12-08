@@ -1,5 +1,21 @@
 # Changelog
 
+## 3.0.0-beta.1 - 2026-12-07
+
+Flue 3 is a beta, published to the `next` dist-tag (`npm i @flue/runtime@next`). It rebuilds Flue on [Pi Durable](https://github.com/earendil-works/pi/tree/main/packages/durable): every agent instance is a Pi Durable storage, and conversations, submissions, and runs are Pi's. Agent functions, hooks, routing, and `dispatch(...)` keep their shape. The [migration guide](https://beta.flueframework.com/docs/guide/migration/) covers every change from Flue 2 with before-and-after code, and the beta docs are at [beta.flueframework.com](https://beta.flueframework.com/docs/).
+
+### Headline changes
+
+- **Flue 2 data is not carried over.** Flue 3 reads nothing written by Flue 2; export what you need before upgrading.
+- **Storage.** `db.ts` default-exports a storage that opens one Pi storage per instance: `sqlite(directory)`, `jsonl(directory)`, or `memory()` from `@flue/runtime/node`. The Flue 2 database packages are removed; generate a storage for any other backend with the database blueprint.
+- **Sandboxes are Pi's `ExecutionEnv`,** and the built-in tools are Pi's coding tools (`read`, `write`, `edit`, `bash`).
+- **A new wire protocol and SDK.** `@flue/sdk` and `@flue/react` follow the rebuilt instance HTTP surface: `POST /:id` answers `{ submissionId }`, `GET /:id` serves Pi's conversation view, and `init()` returns the SDK client.
+- **Channels are blueprints.** The `@flue/<provider>` channel packages are removed; `flue add channel <provider>` generates a plain Hono route that calls `dispatch(...)`.
+- **Telemetry is removed.** `observe()`, `instrument()`, `@flue/opentelemetry`, and Cloudflare tracing are gone; background failures go to `onReport()`.
+- **Cloudflare** agents run on the Agents SDK's Pi harness, configured through `flueWorkerConfig()`.
+- **MCP connections** use Pi's MCP client (Streamable HTTP).
+- Updated Pi to 1.8.0.
+
 ## 2.3.1 - 2026-11-18
 
 ### Fixes & Other Changes

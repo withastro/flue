@@ -1,4 +1,4 @@
-import type { FlueConversationPart } from '@flue/react';
+import type { ToolCallState } from '@flue/react';
 import {
 	Bot,
 	FilePen,
@@ -12,8 +12,6 @@ import {
 	Wrench,
 } from 'lucide-react';
 import type { ReactNode } from 'react';
-
-type ToolPart = Extract<FlueConversationPart, { type: 'dynamic-tool' }>;
 
 interface ToolDisplay {
 	icon: LucideIcon;
@@ -57,9 +55,9 @@ function command(verb: string, arg?: string): ReactNode {
  * renderers (e.g. `read /path/file.ts`); the framework `task` tool names the
  * subagent it delegated to; unknown tools fall back to their bare name.
  */
-export function describeToolCall(part: ToolPart): ToolDisplay {
-	const input = part.input;
-	switch (part.toolName) {
+export function describeToolCall(tool: ToolCallState): ToolDisplay {
+	const input = tool.args;
+	switch (tool.name) {
 		case 'read':
 			return { icon: FileText, summary: command('read', field(input, 'path')) };
 		case 'write':
@@ -84,6 +82,6 @@ export function describeToolCall(part: ToolPart): ToolDisplay {
 				),
 			};
 		default:
-			return { icon: Wrench, summary: command(part.toolName, firstArg(input)) };
+			return { icon: Wrench, summary: command(tool.name, firstArg(input)) };
 	}
 }

@@ -6,7 +6,7 @@ lastReviewedAt: 2026-07-21
 
 Flue's Node target is a long-running HTTP server, not a serverless function, so it deploys to Railway as a standard service that stays up between requests. This guide covers the Railway-specific setup; the build itself is the same `node` target described in [Deploy Agents on Node.js](/docs/ecosystem/deploy/node/) — `npx vite build` (with the `flue()` plugin in `vite.config.ts`) produces `dist/server.mjs`, which you start with `node dist/server.mjs`.
 
-Railway owns the platform — building the repo, injecting `PORT`, running the start command, provisioning Postgres. Flue owns the server it starts. The two meet at the build command, the start command, and a handful of environment variables.
+Railway owns the platform: building the repo, injecting `PORT`, running the start command, provisioning volumes and databases. Flue owns the server it starts. The two meet at the build command, the start command, and a handful of environment variables.
 
 ## Build and start
 
@@ -53,64 +53,47 @@ Use the variable name your provider expects, and **seal** the provider key so it
 
 ## Persistence
 
-The Node target keeps canonical agent conversations and accepted submissions in memory by default. That state is lost on every restart and redeploy.
+The Node target keeps agent instances in memory by default. That state is lost on every restart and redeploy.
 
-For durable process or host replacement, add a Railway Postgres service (**+ New > Database > PostgreSQL**) to the same project. A shared database does not enable active-active ownership of one agent instance: route each instance to one live Node process and avoid overlapping owners during replacement. The database exposes a `DATABASE_URL`; wire it into your Flue service with a reference variable rather than copying the value:
+To keep instances on a single service, attach a [volume](https://docs.railway.com/reference/volumes) mounted at `/data` and export a file-backed storage from `db.ts`:
+
+```typescript title="src/db.ts"
+import { sqlite } from '@flue/runtime/node';
+
+export default sqlite('/data/flue');
+```
+
+`sqlite(directory)` writes one SQLite file per agent instance. Railway services with a volume cannot use replicas, and a redeploy briefly stops the old deployment before the new one mounts the volume.
+
+For a database instead, add a Railway Postgres service (**+ New > Database > PostgreSQL**) to the same project. The database exposes a `DATABASE_URL`; wire it into your Flue service with a reference variable rather than copying the value:
 
 ```
 DATABASE_URL=${{Postgres.DATABASE_URL}}
 ```
 
-Then install the adapter and read that variable in `db.ts`:
+Flue has no built-in Postgres storage, so build one for your project with the database blueprint and have it read `DATABASE_URL`:
 
 ```bash
-npm install @flue/postgres
+flue add database https://node-postgres.com
 ```
 
-```typescript title="src/db.ts"
-import { postgres } from '@flue/postgres';
-import { Pool } from 'pg';
-
-const pool = new Pool({ connectionString: process.env.DATABASE_URL });
-
-export default postgres({
-  query: async (text, params) => (await pool.query(text, params)).rows,
-  transaction: async (fn) => {
-    const client = await pool.connect();
-    try {
-      await client.query('BEGIN');
-      const result = await fn({
-        query: async (text, params) => (await client.query(text, params)).rows,
-      });
-      await client.query('COMMIT');
-      return result;
-    } catch (error) {
-      await client.query('ROLLBACK');
-      throw error;
-    } finally {
-      client.release();
-    }
-  },
-  close: () => pool.end(),
-});
-```
-
-Flue discovers `db.ts` at build time and wires it into the generated server. Schema creation, canonical streams, attachments, and durable submission state are handled by the adapter. See [Database](/docs/guide/database/) for the adapter contract and alternatives, and [Postgres](/docs/ecosystem/databases/postgres/) for the bring-your-own-driver details.
+A shared database does not enable active-active ownership of one agent instance: route each instance to one live Node process and avoid overlapping owners during replacement. See [Database](/docs/guide/database/) for `db.ts` and the storage contract.
 
 ## Health and streaming
 
 Flue does not generate a `/health` route. If you set `deploy.healthcheckPath`, define the matching route in `app.ts` — otherwise Railway's check never passes and the deploy is held back. Without a health check, Railway considers the deploy ready once the process binds `PORT`.
 
-Agent conversations are streamed through long-lived `GET` reads on the conversation URL (long-poll or SSE). Message admission returns `streamUrl`, `offset`, and `submissionId`; clients can reconnect and resume the conversation stream from an offset. Railway's edge proxy keeps active streams open, but treat any attached request as bounded; move genuinely long work to a scheduled trigger or separate worker. See the [Streaming Protocol](/docs/reference/streaming-protocol/).
+Clients observe a conversation with a long-lived `GET` on the instance URL that streams Server-Sent Events, and wait for replies on the submission URL, which holds each request for up to 30 seconds. A client that reconnects receives a fresh snapshot of the conversation before new events. Railway's edge proxy keeps active streams open, but treat any single request as bounded; move genuinely long work to a scheduled trigger or separate worker. See the [HTTP Protocol](/docs/reference/http-protocol/).
 
 ## Going further
 
-- **Scheduled agents.** Invoke the deployed application's authenticated agent endpoint from a **Cron Schedule** — a `POST` to the agent's conversation URL with a `kind: 'signal'` message. This avoids rebuilding and starting a second application runtime for every fire. Railway enforces a minimum interval of five minutes, evaluates schedules in UTC, and skips a fire if the previous run is still active. See [Schedules](/docs/guide/schedules/).
-- **Queue-backed workers.** For continuous, queue-driven delivery, run a second always-on service that makes attached agent requests and waits for results, or have application code call `dispatch(...)` for asynchronous delivery identified by the receipt's `submissionId`. A worker service has no public port; it just runs `node dist/server.mjs` (or a custom entry) and processes work.
+- **Scheduled agents.** Invoke the deployed application's authenticated agent endpoint from a **Cron Schedule** with a `POST` to an agent instance URL with a `kind: 'signal'` message. This avoids rebuilding and starting a second application runtime for every fire. Railway enforces a minimum interval of five minutes, evaluates schedules in UTC, and skips a fire if the previous run is still active. See [Schedules](/docs/guide/schedules/).
+- **Queue-backed workers.** For continuous, queue-driven delivery, run a second always-on service that sends messages to agent instances and waits for their replies, or have application code call `dispatch(...)` for asynchronous delivery identified by the receipt's `submissionId`. A worker service has no public port; it just runs `node dist/server.mjs` (or a custom entry) and processes work.
 
 ## References
 
 - [Config as code](https://docs.railway.com/reference/config-as-code) — official `railway.json`/`railway.toml` field reference (`build.builder`, `buildCommand`, `startCommand`, `healthcheckPath`, `restartPolicyType`).
 - [Variables](https://docs.railway.com/guides/variables) — official guide to variables, sealed secrets, and the `${{Service.VAR}}` reference syntax.
+- [Volumes](https://docs.railway.com/reference/volumes) — official volume limits, including no replicas on a service with a volume.
 - [Cron jobs](https://docs.railway.com/reference/cron-jobs) — official scheduling rules: UTC, five-minute minimum, skip-if-active.
 - [Deploy an Express app](https://docs.railway.com/guides/express) — Railway's worked example of deploying a standard Node server.

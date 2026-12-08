@@ -113,9 +113,9 @@ export function Support() {
 		},
 	});
 
-	// All phases are always mounted — activation is guards and trust, never
-	// control flow. Hook calls are never conditional: the runtime enforces
-	// structural invariance across renders and fails the run otherwise.
+	// All phases are always mounted — activation is guards and trust, not
+	// control flow. Mounting tools conditionally works too; this agent keeps
+	// one stable tool set so a wrong-phase call gets a refusal that teaches.
 	useGathering({ check: machine.check('gathering'), onComplete: machine.enter('drafting') });
 	useDrafting({ check: machine.check('drafting'), onComplete: machine.enter('committing') });
 	useCommitting({ check: machine.check('committing'), onComplete: machine.enter('done') });

@@ -1,11 +1,10 @@
 'use agent';
 /**
- * Formerly a `defineAction` demo (and before that `src/workflows/demo.ts`).
- * Actions are gone: a background job is deterministic code in a model-callable
- * tool. This one needs no model access of its own, so it is a plain tool —
- * its progress lines stream through `ctx.log` and its structured result
- * returns through the conversation like any other tool call. (Code that must
- * drive models declares `harness: true` and receives `ctx.harness`.)
+ * A background job as deterministic code in a model-callable tool. This one
+ * needs no model access of its own, so it is a plain tool: its progress lines
+ * go through `log` and its structured result returns through the
+ * conversation like any other tool call. (A tool that must drive models
+ * declares `harness: true` and its `run` receives `harness`.)
  */
 import { fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall } from '@earendil-works/pi-ai';
 import { setProvider, useDataWriter, useModel, useTool } from '@flue/runtime';
@@ -14,7 +13,7 @@ import * as v from 'valibot';
 // Scripted model so the demo runs fully offline. Module scope, not the agent
 // body: the agent function is a render that may re-run. Responses are consumed
 // one per model call, so the opening turn re-queues itself — one scripted
-// run per user message, indefinitely.
+// exchange per user message, indefinitely.
 const faux = fauxProvider({
 	api: 'react-chat-demo',
 	provider: 'react-chat-demo',
@@ -54,7 +53,7 @@ export function Demo() {
 			await new Promise((resolve) => setTimeout(resolve, 500));
 			log.info('demo job completed');
 			writeJobCardData({ status: 'done', step: 'finished' });
-			return { output: { ok: true, requestedAt: data.requestedAt } };
+			return JSON.stringify({ ok: true, requestedAt: data.requestedAt });
 		},
 	});
 	return 'When asked to run the demo, call the run_demo tool and report its result.';

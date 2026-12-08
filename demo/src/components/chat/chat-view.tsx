@@ -19,15 +19,15 @@ export function ChatView({ conversationId }: { conversationId: string }) {
 	const conversation = conversations.get(conversationId);
 	const agentName = conversation?.agentName ?? '';
 
-	// One client per conversation URL: the configured agent mount URL plus this
+	// One client per instance URL: the configured agent mount URL plus this
 	// conversation's id. Recreate it only when the target or token changes.
 	const client = useMemo(
 		() => createConversationClient(connection, conversationId),
 		// oxlint-disable-next-line react-hooks/exhaustive-deps
 		[connection.agentUrl, connection.token, conversationId],
 	);
-	const agent = useFlueAgent({ client, live: connection.live });
-	const busy = agent.status === 'submitted' || agent.status === 'streaming';
+	const agent = useFlueAgent({ client });
+	const busy = agent.status === 'sending' || agent.status === 'running';
 	const [canceling, setCanceling] = useState(false);
 	const [cancelError, setCancelError] = useState<Error | undefined>();
 	const sentPendingRef = useRef(false);
@@ -40,9 +40,10 @@ export function ChatView({ conversationId }: { conversationId: string }) {
 		conversations.touch(conversationId);
 		setCancelError(undefined);
 		try {
-			await agent.sendMessage(message);
+			// A message sent while the agent answers joins that answer.
+			await agent.send({ message, whenBusy: 'steer' });
 		} catch {
-			// Surfaced through agent.error below.
+			// Surfaced through the failed send in the transcript.
 		}
 	};
 
@@ -51,7 +52,7 @@ export function ChatView({ conversationId }: { conversationId: string }) {
 		setCanceling(true);
 		setCancelError(undefined);
 		try {
-			const result = await client.abort();
+			const result = await agent.abort();
 			conversations.touch(conversationId);
 			if (!result.aborted) setCanceling(false);
 		} catch (error) {
@@ -77,19 +78,17 @@ export function ChatView({ conversationId }: { conversationId: string }) {
 		// oxlint-disable-next-line react-hooks/exhaustive-deps
 	}, [conversationId]);
 
+	const error = agent.error ?? cancelError;
+
 	return (
 		<div className="flex h-svh min-h-0 flex-1 flex-col overflow-hidden">
 			<ChatHeader title={conversation?.title ?? 'Chat'} agentName={agentName} />
-			<MessageList
-				messages={agent.messages}
-				status={agent.status}
-				failedSends={agent.failedSends}
-			/>
+			<MessageList messages={agent.messages} status={agent.status} />
 			<div className="mx-auto w-full max-w-3xl shrink-0 px-4 pb-4">
-				{agent.error || cancelError ? (
+				{error ? (
 					<div className="mb-2 flex items-start gap-2 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive">
 						<AlertCircle className="mt-0.5 size-4 shrink-0" />
-						<span className="break-words">{(agent.error ?? cancelError)?.message}</span>
+						<span className="break-words">{error.message}</span>
 					</div>
 				) : null}
 				<Composer

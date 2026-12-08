@@ -1,516 +1,534 @@
-import type * as v from 'valibot';
-import { abortErrorFor, createCallHandle } from './abort.ts';
-import { SUBMISSION_HARNESS_NAME, SUBMISSION_SESSION_NAME } from './adapter-helpers.ts';
-import { discoverSessionContext } from './context.ts';
-import type { ConversationRecordWriter } from './conversation-writer.ts';
-import { SessionNotFoundError } from './errors.ts';
-import type { FlueExecutionContext } from './execution-interceptor.ts';
-import { EMPTY_HARNESS_TOOL_LINEAGE, type HarnessToolLineage } from './harness-tool-lineage.ts';
-import type { HookStateBuffer } from './hooks/use-persistent-state.ts';
-import type { McpUnavailableConnection } from './mcp-types.ts';
-import type { AgentOutputChannel } from './message-output.ts';
-import type { AttachmentStore } from './runtime/attachment-store.ts';
-import { createConversationIdentity } from './runtime/ids.ts';
-import { createCwdSandbox } from './sandbox.ts';
+/**
+ * The `FlueHarness` a `harness: true` tool receives: model calls in a bare
+ * scratch conversation.
+ *
+ * A tool call owns one scratch conversation: it opens on the first
+ * `prompt()`, later prompts continue it, aborting the call aborts it, and a
+ * replay-safe rerun finds it again and its prompts by request id.
+ *
+ * Bare means the agent's instructions, skills, subagents, tools, and
+ * extensions stay out. With `sandbox`, the model gets the sandbox's tools,
+ * and the conversation selects the agent's `useExtension` extensions after
+ * its own, as a delegate does, so their tool hooks guard those tools too;
+ * Pi's environment provider is harness-wide, so the tools act on the
+ * agent's sandbox.
+ */
+
+import { BACKGROUND_CONTEXT, type Context, withAbortSignal } from '@earendil-works/chord/context';
+import type { JsonValue } from '@earendil-works/chord/json';
+import type { ImageContent, TextContent, Usage } from '@earendil-works/pi-ai';
 import {
-	type CreateTaskSessionOptions,
-	createPublicSession,
-	type SandboxRuntime,
-	type SandboxSlot,
-	Session,
-	type SessionRerender,
-	type SessionResourceRuntime,
-} from './session.ts';
+	type Conversation,
+	type ConversationId,
+	type ConversationInit,
+	defineExtension,
+	defineTool,
+	type EntryRecord,
+	GenerationTask,
+	hook,
+	type InputSubmissionDraft,
+	type SettledSubmissionRecord,
+	type Submission,
+	type SubmissionDraft,
+	type ToolExecutionApi,
+	type ToolRegistration,
+} from '@earendil-works/pi-durable';
+import { obj, str } from '@earendil-works/pi-schema';
 import {
-	assertPublicSessionName,
-	createActionScopeName,
-	createTaskSessionName,
-} from './session-identity.ts';
+	assistantText,
+	imageDataLength,
+	MAX_IMAGE_DATA_LENGTH,
+	promptRunEntries,
+} from './entries.ts';
+import { formatIssues, PromptFailedError, ResultUnavailableError } from './errors.ts';
+import { modelRef, resolveModel } from './model.ts';
+import type { RenderHost } from './render.ts';
+import type { StandardSchemaV1 } from './standard-schema.ts';
 import type {
-	AgentConfig,
-	CallHandle,
-	DeliveredMessage,
-	FlueEventInputCallback,
 	FlueHarness,
-	FlueSession,
 	PromptOptions,
 	PromptResponse,
 	PromptResultResponse,
-	ResolvedSubagent,
-	Sandbox,
-	SandboxToolFactory,
-	ToolDefinition,
 } from './types.ts';
+import {
+	abortErrorFor,
+	isObjectJsonSchema,
+	isStandardSchema,
+	parseSchema,
+	schemaToJsonSchema,
+} from './util.ts';
 
-const DEFAULT_SESSION_NAME = 'default';
+/** What `harness.prompt()` reads of the instance: the Harness it prompts on and the current render. */
+export type PromptHost = Pick<RenderHost, 'harness' | 'rendered'>;
 
-export interface HarnessOptions {
-	/** Harness name (`"default"` at the root; the nested scope name for action children). */
-	name: string;
-	config: AgentConfig;
-	/** Initial environment (or none); wrapped in a fresh env slot unless `envSlot` is provided. */
-	env: Sandbox | undefined;
-	eventCallback?: FlueEventInputCallback;
-	agentTools: ToolDefinition[];
-	/** Harness tools already active on this delegation branch. */
-	activeHarnessTools?: HarnessToolLineage;
-	/** Optional MCP connections that failed to resolve at initialization. */
-	mcpUnavailable?: McpUnavailableConnection[];
-	toolFactory?: SandboxToolFactory;
-	conversationWriter: ConversationRecordWriter;
-	attachmentStore: AttachmentStore;
-	executionContext?: FlueExecutionContext;
-	scopeName?: string;
-	scopeDepth?: number;
-	retainSession?: (
-		session: string,
-		conversation: { conversationId: string; affinityKey: string; createdAt: string },
-		harness: string,
-	) => Promise<void>;
-	/** Aborting this signal aborts the harness scope and its sessions. */
-	scopeSignal?: AbortSignal;
-	/**
-	 * `usePersistentState` write buffer from this harness's render, when the
-	 * agent was authored as a function. Handed to the sessions this harness
-	 * opens directly (never task/action children) so their tool batches drain
-	 * it.
-	 */
-	hookState?: HookStateBuffer;
-	/** Per-turn re-render for function agents; same routing as hookState. */
-	rerender?: SessionRerender;
-	/** Client-facing output channel (useDataWriter, lifecycle/boundary hooks); same routing as hookState. */
-	output?: AgentOutputChannel;
-	/**
-	 * Advance the render state's delivery cursor (function agents only):
-	 * `useDelivery()` returns the latest message put in front of the model,
-	 * so the session moves it when a delivery joins the live response or a
-	 * lifecycle callback appends a signal. Same routing as hookState.
-	 */
-	advanceDelivery?: (message: DeliveredMessage) => void;
-	/** Dynamic-resource runtime (function agents only); same routing as hookState. */
-	resources?: SessionResourceRuntime;
-	/**
-	 * Shared mutable environment slot from harness init (function agents
-	 * only). When absent, a fresh slot wraps `env`/`toolFactory` — same
-	 * behavior as before, nothing ever swaps it.
-	 */
-	envSlot?: SandboxSlot;
-	/** Environment-swap wiring (function agents only); same routing as hookState. */
-	envRuntime?: SandboxRuntime;
+interface FlueHarnessScope {
+	host: PromptHost;
+	context: Context;
+	/** The tool call that owns the scratch conversation. */
+	api: ToolExecutionApi;
+	/** Give prompts the sandbox's tools (when the agent declares a sandbox). */
+	sandbox: boolean;
 }
 
-export class Harness implements FlueHarness {
-	/**
-	 * The agent's CURRENT environment — the live {@link Sandbox} behind the
-	 * shared env slot. A live getter, not a snapshot: a conditional
-	 * `useSandbox()` may swap the environment at a turn boundary, and this
-	 * surface follows. Code doing conditional swaps owns not caching the
-	 * returned reference across boundaries. The public direct-to-sandbox
-	 * surface. THROWS when the agent declared no sandbox — there is no
-	 * default environment.
-	 */
-	get sandbox(): Sandbox {
-		const env = this.envSlot.env;
-		if (!env) {
-			throw new Error(
-				'[flue] This agent has no sandbox. Declare one with useSandbox() to use shell and filesystem operations.',
+type AnyPromptOptions = PromptOptions<StandardSchemaV1 | undefined>;
+
+export function createFlueHarness(scope: FlueHarnessScope): FlueHarness {
+	const { api } = scope;
+	let scratch: Promise<Conversation> | undefined;
+	// How many prompts of each fingerprint this execution has issued.
+	const issued = new Map<string, number>();
+	// Prompts share the scratch conversation, so they run one at a time: each
+	// starts once the previous one's run has settled, whatever its outcome.
+	let queue: Promise<void> = Promise.resolve();
+	const harness = {
+		prompt(text: string, options: AnyPromptOptions = {}) {
+			const invalid = invalidResultSchema(options);
+			if (invalid) return Promise.reject(invalid);
+			if (imageDataLength(options.images ?? []) > MAX_IMAGE_DATA_LENGTH) {
+				return Promise.reject(
+					new Error(
+						`[flue] harness.prompt() options.images exceed the ${MAX_IMAGE_DATA_LENGTH} character ` +
+							"limit on a prompt's base64 image data.",
+					),
+				);
+			}
+			const fingerprint = promptFingerprint(text, options);
+			const occurrence = issued.get(fingerprint) ?? 0;
+			issued.set(fingerprint, occurrence + 1);
+			const key = `${api.taskId}:${fingerprint}:${occurrence}`;
+			if (!scratch) {
+				scratch = openToolScratch(scope, api);
+				// A failed open is retried by the next prompt instead of being kept.
+				scratch.catch(() => {
+					scratch = undefined;
+				});
+			}
+			const opening = scratch;
+			const signal = promptSignal(options, scope);
+			const previous = queue;
+			const turn = opening
+				.then((conversation) =>
+					conversation.commit(
+						(tx) => tx.submissionByRequest(conversation.id, `flue.prompt:${key}`),
+						scope.context,
+					),
+				)
+				.then(async (existing) => {
+					// A run a restart cut off resumes on its own: its extension is
+					// installed now, as it would wait behind that very run.
+					const resuming = existing?.status === 'queued' || existing?.status === 'placed';
+					if (!resuming) await previous;
+					if (signal.aborted) throw abortErrorFor(signal);
+					const answered = existing !== undefined && !resuming;
+					return runPrompt(scope, opening, key, text, options, signal, answered);
+				});
+			// An aborted or failed run may still be winding down; input submitted
+			// meanwhile would queue behind it and never be placed.
+			queue = turn.then(
+				() => settleScratch(opening, scope.context),
+				() => settleScratch(opening, scope.context),
+			);
+			return turn;
+		},
+	};
+	return harness as FlueHarness;
+}
+
+/**
+ * The rejection for a `result` that is not a Standard Schema the model can
+ * read as JSON Schema; later code trusts the schema.
+ */
+function invalidResultSchema(options: AnyPromptOptions): Error | undefined {
+	if (options.result === undefined) return undefined;
+	if (!isStandardSchema(options.result)) {
+		return new Error(
+			'[flue] harness.prompt() options.result must be a Standard Schema (Valibot, Zod, ArkType, ...).',
+		);
+	}
+	try {
+		schemaToJsonSchema(options.result, 'input', 'harness.prompt() options.result');
+	} catch (error) {
+		return error as Error;
+	}
+	return undefined;
+}
+
+/** A prompt's cancellation: `options.signal` together with the caller scope's own signal. */
+function promptSignal(options: AnyPromptOptions, scope: FlueHarnessScope): AbortSignal {
+	const signals = [options.signal, scope.context.abortSignal].filter(
+		(signal): signal is AbortSignal => signal !== undefined,
+	);
+	if (signals.length === 0) return new AbortController().signal;
+	return signals.length === 1 ? (signals[0] as AbortSignal) : AbortSignal.any(signals);
+}
+
+/**
+ * What a prompt asks, hashed: its text, images, model selection, and result
+ * schema (as the JSON Schema the model reads). A prompt's key is the tool's
+ * task id, this fingerprint, and how many earlier prompts of this execution
+ * had the same one, so a rerun finds each prompt's request again whichever
+ * earlier prompts it skips. An identity within one task, not a security
+ * boundary: a 32-bit FNV-1a hash.
+ */
+function promptFingerprint(text: string, options: AnyPromptOptions): string {
+	const result = options.result
+		? schemaToJsonSchema(options.result, 'input', 'harness.prompt() options.result')
+		: null;
+	const asked = JSON.stringify([
+		text,
+		options.images ?? [],
+		options.model ?? null,
+		options.thinkingLevel ?? null,
+		result,
+	]);
+	let hash = 0x811c9dc5;
+	for (let index = 0; index < asked.length; index++) {
+		hash = Math.imul(hash ^ asked.charCodeAt(index), 0x01000193);
+	}
+	return (hash >>> 0).toString(16).padStart(8, '0');
+}
+
+/** Resolve once the scratch conversation's run has ended, never rejecting. */
+async function settleScratch(opening: Promise<Conversation>, context: Context): Promise<void> {
+	try {
+		await (await opening).waitForIdle(context);
+	} catch {
+		// A failed open or an aborted caller leaves nothing to wait for.
+	}
+}
+
+/**
+ * The conversation a tool call owns, created by its first use: Pi's
+ * ownership index remembers it, so a rerun after a crash finds it again.
+ * `init` runs only in the creating commit. A new conversation starts as a
+ * copy of the calling conversation's agent.
+ */
+export async function ownedConversation(
+	api: ToolExecutionApi,
+	context: Context,
+	init?: ConversationInit,
+): Promise<ConversationId> {
+	return api.commit(async (tx) => {
+		const existing = (await tx.scanConversations({ ownerTaskId: api.taskId }, 1)).items[0];
+		if (existing !== undefined) return existing.id;
+		const created = await tx.createConversation({
+			ownership: { kind: 'task', taskId: api.taskId },
+		});
+		await init?.(tx, created.id);
+		return created.id;
+	}, context);
+}
+
+/**
+ * Submit one input to a conversation a tool call owns, and wait for it to
+ * settle. Resolves the input's record once the conversation answered it; an
+ * input that settles unanswered rejects with `unanswered(reason)`.
+ */
+export async function answerInOwnedConversation(
+	conversation: { submit(draft: SubmissionDraft, context: Context): Promise<Submission> },
+	input: { content: InputSubmissionDraft['content']; requestId: string },
+	context: Context,
+	unanswered: (reason: string) => Error,
+): Promise<Extract<SettledSubmissionRecord, { type: 'input'; status: 'done' }>> {
+	const submission = await conversation.submit({ type: 'input', ...input }, context);
+	const settled = await submission.wait(context);
+	if (settled.status !== 'done') throw unanswered(settled.reason);
+	if (settled.type !== 'input') {
+		throw new Error('[flue] invariant: an owned conversation settled its input as a write.');
+	}
+	return settled;
+}
+
+/** A tool call's scratch conversation, owned by the call. */
+async function openToolScratch(
+	scope: FlueHarnessScope,
+	api: ToolExecutionApi,
+): Promise<Conversation> {
+	const { host, context } = scope;
+	const id = await ownedConversation(api, context);
+	const conversation = await host.harness.conversation(id, context);
+	if (!conversation) throw new Error('[flue] invariant: the harness conversation is missing.');
+	return conversation;
+}
+
+/**
+ * One prompt: configure the scratch conversation for this call (model, an
+ * extension carrying the sandbox tools and the result tools, and with the
+ * sandbox the agent's `useExtension` extensions), submit, wait, and read
+ * the answer back out of the transcript. The response has `data` only for
+ * a `result` prompt.
+ */
+async function runPrompt(
+	scope: FlueHarnessScope,
+	opening: Promise<Conversation>,
+	key: string,
+	text: string,
+	options: AnyPromptOptions,
+	signal: AbortSignal,
+	answered: boolean,
+): Promise<PromptResponse | PromptResultResponse<unknown>> {
+	const context = withAbortSignal(signal, scope.context);
+	const conversation = await opening;
+	// A prompt defaults to the agent of the conversation the tool runs in, a
+	// delegate's own useModel() included.
+	const agent = await scope.api.agent(context);
+	const current = scope.host.rendered.currentModel();
+	const model =
+		options.model !== undefined
+			? modelRef(resolveModel(options.model))
+			: (agent.model ?? { provider: current.provider, modelId: current.modelId });
+	// Unset clears the level the conversation copied from its owner, so Pi's default applies.
+	const thinkingLevel =
+		options.thinkingLevel ?? agent.thinkingLevel ?? current.thinkingLevel ?? null;
+
+	const result = options.result ? resultParts(options.result) : undefined;
+	// Named by the tool's task: provider call ids repeat across a conversation, task ids do not.
+	const requestId = `flue.prompt:${key}`;
+	const extension = defineExtension({
+		name: `flue:prompt:${key}`,
+		tools: [
+			...((scope.sandbox ? scope.host.rendered.sandboxTools() : undefined) ?? []),
+			...(result?.tools ?? []),
+		],
+		...(result ? { hooks: [hook(GenerationTask, { onYield: result.onYield })] } : {}),
+	});
+	// A settled prompt's answer is read back as it is; its conversation may have moved on.
+	const uninstall = answered ? () => {} : scope.host.rendered.install(extension);
+	// Aborting the call stops the scratch conversation's run, not only the wait.
+	const onAbort = () => void conversation.abort(BACKGROUND_CONTEXT).catch(() => {});
+	signal.addEventListener('abort', onAbort, { once: true });
+	try {
+		if (!answered) {
+			await conversation.configure(
+				{
+					model,
+					thinkingLevel,
+					extensions: [extension, ...(scope.sandbox ? scope.host.rendered.userExtensions() : [])],
+				},
+				context,
 			);
 		}
-		return env;
-	}
-
-	/**
-	 * The harness's mutable environment: shared by reference with every
-	 * session this harness opens, so a session-driven swap is visible here
-	 * and to sessions opened later. Fresh per harness when the constructor
-	 * receives none (action harnesses, task-less legacy paths).
-	 */
-	private envSlot: SandboxSlot;
-
-	private openSessions = new Map<string, Session>();
-	private pendingSessionOperations = new Map<string, Promise<void>>();
-	private scopeAbortController = new AbortController();
-	private closePromise: Promise<void> | undefined;
-
-	readonly name: string;
-	private config: AgentConfig;
-	private eventCallback: FlueEventInputCallback | undefined;
-	private agentTools: ToolDefinition[];
-	private activeHarnessTools: HarnessToolLineage;
-	private mcpUnavailable: McpUnavailableConnection[];
-	private conversationWriter: ConversationRecordWriter;
-	private attachmentStore: AttachmentStore;
-	private executionContext: FlueExecutionContext;
-	private scopeName: string | undefined;
-	private scopeDepth: number;
-	private retainSession: HarnessOptions['retainSession'];
-	private hookState: HookStateBuffer | undefined;
-	private rerender: SessionRerender | undefined;
-	private output: AgentOutputChannel | undefined;
-	private advanceDelivery: ((message: DeliveredMessage) => void) | undefined;
-	private resources: SessionResourceRuntime | undefined;
-	private envRuntime: SandboxRuntime | undefined;
-
-	constructor(options: HarnessOptions) {
-		this.name = options.name;
-		this.config = options.config;
-		this.eventCallback = options.eventCallback;
-		this.agentTools = options.agentTools;
-		this.activeHarnessTools = options.activeHarnessTools ?? EMPTY_HARNESS_TOOL_LINEAGE;
-		this.mcpUnavailable = options.mcpUnavailable ?? [];
-		this.conversationWriter = options.conversationWriter;
-		this.attachmentStore = options.attachmentStore;
-		this.executionContext = options.executionContext ?? {};
-		this.scopeName = options.scopeName;
-		this.scopeDepth = options.scopeDepth ?? 0;
-		this.retainSession = options.retainSession;
-		this.hookState = options.hookState;
-		this.rerender = options.rerender;
-		this.output = options.output;
-		this.advanceDelivery = options.advanceDelivery;
-		this.resources = options.resources;
-		this.envRuntime = options.envRuntime;
-		this.envSlot = options.envSlot ?? {
-			env: options.env,
-			toolFactory: options.toolFactory,
-			rediscoverNeeded: false,
-		};
-		const scopeSignal = options.scopeSignal;
-		if (scopeSignal) {
-			if (scopeSignal.aborted) this.scopeAbortController.abort(scopeSignal.reason);
-			else
-				scopeSignal.addEventListener(
-					'abort',
-					() => this.scopeAbortController.abort(scopeSignal.reason),
-					{ once: true },
-				);
+		const prompt = result ? `${text}\n${RESULT_FOOTER}` : text;
+		const content: string | (TextContent | ImageContent)[] = options.images?.length
+			? [{ type: 'text', text: prompt }, ...options.images]
+			: prompt;
+		const settled = await answerInOwnedConversation(
+			conversation,
+			{ content, requestId },
+			context,
+			(reason) =>
+				// An abort that cascaded from an owner settles the input `aborted` too.
+				reason === 'aborted'
+					? abortErrorFor(signal.aborted ? signal : AbortSignal.abort())
+					: new PromptFailedError({ reason }),
+		);
+		// The run's tool results (a `finish` call's among them) land after its
+		// `answer` entry; a rerun's later prompts may already follow them.
+		const entries = await promptRunEntries(conversation, settled, context);
+		const usage = sumUsage(entries);
+		const responseModel = { provider: model.provider, modelId: model.modelId };
+		if (!result) {
+			const answer = entries.find((entry) => entry.id === settled.answer);
+			return { text: assistantText(answer), usage, model: responseModel };
 		}
-	}
-
-	/**
-	 * Get or create a session by name (defaults to `'default'`). Not part of
-	 * the public {@link FlueHarness} surface — the flattened `prompt`/`compact`
-	 * methods below drive the default session.
-	 */
-	async session(name?: string): Promise<FlueSession> {
-		return this.openSession(name);
-	}
-
-	prompt<S extends v.GenericSchema>(
-		text: string,
-		options: PromptOptions<S> & { result: S },
-	): CallHandle<PromptResultResponse<v.InferOutput<S>>>;
-	prompt(text: string, options?: PromptOptions): CallHandle<PromptResponse>;
-	prompt(text: string, options?: PromptOptions<v.GenericSchema | undefined>): CallHandle<any> {
-		return this.defaultSessionCall(options?.signal, (session, signal) =>
-			session.prompt(text, { ...options, signal } as PromptOptions),
-		);
-	}
-
-	async compact(): Promise<void> {
-		const session = await this.session();
-		return session.compact();
-	}
-
-	/**
-	 * Defer one default-session operation behind the session's lazy open,
-	 * preserving the synchronous CallHandle contract: aborting the returned
-	 * handle (or the harness scope) aborts the open and the inner call.
-	 */
-	private defaultSessionCall<T>(
-		external: AbortSignal | undefined,
-		run: (session: FlueSession, signal: AbortSignal) => CallHandle<T>,
-	): CallHandle<T> {
-		const merged = external
-			? AbortSignal.any([external, this.scopeAbortController.signal])
-			: this.scopeAbortController.signal;
-		return createCallHandle(merged, async (signal) => {
-			const session = await this.session();
-			return run(session, signal);
-		});
-	}
-
-	private async openSession(name?: string): Promise<FlueSession> {
-		const sessionName = normalizeSessionName(name);
-		assertPublicSessionName(sessionName);
-		const session = await this.runSessionOperation(sessionName, () =>
-			this.loadSession(sessionName),
-		);
-		// User code only ever receives the FlueSession facade; the internal
-		// Session (durable submission executor, abort/close, metadata) stays
-		// runtime-owned.
-		return createPublicSession(session);
-	}
-
-	private runSessionOperation<T>(sessionName: string, operation: () => Promise<T>): Promise<T> {
-		const previous = this.pendingSessionOperations.get(sessionName) ?? Promise.resolve();
-		const result = previous.then(operation);
-		const tail = result.then(
-			() => {},
-			() => {},
-		);
-		this.pendingSessionOperations.set(sessionName, tail);
-		void tail.then(() => {
-			if (this.pendingSessionOperations.get(sessionName) === tail) {
-				this.pendingSessionOperations.delete(sessionName);
-			}
-		});
-		return result;
-	}
-
-	private async loadSession(sessionName: string): Promise<Session> {
-		if (this.scopeAbortController.signal.aborted)
-			throw abortErrorFor(this.scopeAbortController.signal);
-		const open = this.openSessions.get(sessionName);
-		if (open) return open;
-
-		const harnessScope = this.scopeName ? `${this.name}:${this.scopeName}` : this.name;
-		let conversation = await this.conversationWriter.findConversation(harnessScope, sessionName);
-		if (!conversation) {
-			// The submission root (default harness, default session) is the birth
-			// record — admission owns its creation, so a miss here is a lifecycle
-			// violation, never a create.
-			if (
-				!this.retainSession &&
-				harnessScope === SUBMISSION_HARNESS_NAME &&
-				sessionName === SUBMISSION_SESSION_NAME
-			) {
-				throw new Error(
-					'[flue] Instance identity must exist before execution — admission creates it.',
-				);
-			}
-			const identity = createConversationIdentity();
-			if (this.retainSession) await this.retainSession(sessionName, identity, harnessScope);
-			else
-				await this.conversationWriter.ensureConversation({
-					kind: 'root',
-					conversationId: identity.conversationId,
-					harness: harnessScope,
-					session: sessionName,
-					affinityKey: identity.affinityKey,
-					createdAt: identity.createdAt,
+		const outcome = resultOutcome(entries);
+		const transcript = entries.map(assistantText).filter(Boolean).join('\n');
+		if (outcome?.type === 'finished') {
+			return { text: transcript, data: outcome.value, usage, model: responseModel };
+		}
+		throw outcome
+			? new ResultUnavailableError({
+					outcome: 'gave_up',
+					reason: outcome.reason,
+					assistantText: transcript,
+				})
+			: new ResultUnavailableError({
+					outcome: 'no_result',
+					reason: `The model ended without calling \`${FINISH_TOOL_NAME}\`.`,
+					assistantText: transcript,
 				});
-			conversation = await this.conversationWriter.findConversation(harnessScope, sessionName);
-			if (!conversation)
-				throw new SessionNotFoundError({ session: sessionName, harness: this.name });
-		}
-
-		const session = new Session({
-			name: sessionName,
-			conversation,
-			config: this.config,
-			onAgentEvent: this.decorateEventCallback(this.eventCallback),
-			agentTools: this.agentTools,
-			activeHarnessTools: this.activeHarnessTools,
-			mcpUnavailable: this.mcpUnavailable,
-			delegationDepth: this.scopeDepth,
-			createTaskSession: (taskOptions) => this.createTaskSession(taskOptions),
-			createActionHarness: (actionOptions) => this.createActionHarness(actionOptions),
-			scopeSignal: this.scopeAbortController.signal,
-			onClose: () => this.openSessions.delete(sessionName),
-			conversationWriter: this.conversationWriter,
-			attachmentStore: this.attachmentStore,
-			executionContext: { ...this.executionContext, harness: harnessScope },
-			hookState: this.hookState,
-			rerender: this.rerender,
-			output: this.output,
-			advanceDelivery: this.advanceDelivery,
-			resources: this.resources,
-			envSlot: this.envSlot,
-			envRuntime: this.envRuntime,
-		});
-		await session.initializeCanonicalContext();
-		this.openSessions.set(sessionName, session);
-		return session;
-	}
-
-	private async createTaskSession(options: CreateTaskSessionOptions): Promise<Session> {
-		const sessionName = createTaskSessionName(options.parentSession, options.taskId);
-		const taskEnv =
-			options.parentEnv && options.cwd
-				? createCwdSandbox(options.parentEnv, options.parentEnv.resolvePath(options.cwd))
-				: options.parentEnv;
-		const taskAgent = options.agent;
-		// Task children are self-contained: behavior/identity fields
-		// (instructions, tools, skills, subagents) come only from the selected
-		// profile — omitted means none, NEVER the parent's. An agent-less task
-		// (programmatic `session.task()` without `agent`, or a durable replay
-		// of a pre-required-agent call) runs the same blank child the
-		// `GeneralSubagent` declaration names: fresh context, filesystem
-		// discovery, environment tools. Environment fields (model,
-		// thinkingLevel, compaction) inherit from the parent as runtime
-		// defaults.
-		const instructions = taskAgent?.instructions;
-		const definitionSkills = taskAgent?.skills;
-		const localContext = await discoverSessionContext(taskEnv, definitionSkills);
-		// The child's "Available Agents" section is its own (nested) roster —
-		// a blank or leaf delegate correctly reads "None".
-		localContext.setAgentCatalog(
-			(taskAgent?.subagents ?? []).map((subagent) => ({
-				name: subagent.name,
-				...(subagent.description !== undefined ? { description: subagent.description } : {}),
-			})),
-		);
-		const taskModel =
-			taskAgent?.model !== undefined
-				? this.config.resolveModel(taskAgent.model)
-				: this.config.model;
-		if (!taskModel) {
-			throw new Error(`[flue] Subagent model "${taskAgent?.model}" could not be resolved.`);
-		}
-		const taskConfig: AgentConfig = {
-			...this.config,
-			// Recompose AFTER the agent-catalog seed above — the discovery-time
-			// composition predates it.
-			systemPrompt: localContext.recompose(instructions),
-			instructions,
-			definitionSkills,
-			skills: localContext.skills,
-			subagents: Object.fromEntries(
-				(taskAgent?.subagents ?? []).map((agent) => [agent.name, agent]),
-			),
-			model: taskModel,
-			thinkingLevel: taskAgent?.thinkingLevel ?? this.config.thinkingLevel,
-			compaction: this.config.compaction,
-		};
-		const harnessScope = this.scopeName ? `${this.name}:${this.scopeName}` : this.name;
-		// Reattach (recovery) reuses the existing child conversation: its
-		// `conversation_created` + `child_session_retained` records are already
-		// durable (and reducer-validated on load), so creation is skipped. A fresh
-		// task mints a new identity and writes those records.
-		const conversationId =
-			options.existing?.conversationId ??
-			(await this.createChildConversation(options, harnessScope, sessionName, taskAgent));
-		const eventCallback: FlueEventInputCallback | undefined = this.eventCallback
-			? (event, observation) => {
-					this.eventCallback?.(
-						{
-							...event,
-							harness: event.harness ?? this.name,
-							parentSession: event.parentSession ?? options.parentSession,
-							taskId: event.taskId ?? options.taskId,
-						},
-						observation,
-					);
-				}
-			: undefined;
-
-		const conversation = await this.conversationWriter.getConversation(conversationId);
-		if (!conversation) throw new SessionNotFoundError({ session: sessionName, harness: this.name });
-		const session = new Session({
-			name: sessionName,
-			conversation,
-			config: taskConfig,
-			// A fresh detached slot: the child's environment is captured at
-			// creation and never follows the parent's turn-boundary swaps.
-			envSlot: {
-				env: taskEnv,
-				toolFactory: this.envSlot.toolFactory,
-				rediscoverNeeded: false,
-			},
-			onAgentEvent: eventCallback,
-			agentTools: taskAgent?.tools ?? [],
-			activeHarnessTools: this.activeHarnessTools,
-			delegationDepth: options.depth,
-			createTaskSession: (childOptions) => this.createTaskSession(childOptions),
-			createActionHarness: (actionOptions) => this.createActionHarness(actionOptions),
-			scopeSignal: this.scopeAbortController.signal,
-			conversationWriter: this.conversationWriter,
-			attachmentStore: this.attachmentStore,
-			executionContext: { ...this.executionContext, harness: harnessScope, taskId: options.taskId },
-		});
-		await session.initializeCanonicalContext();
-		return session;
-	}
-
-	/** Mint a fresh child conversation identity and durably record its creation
-	 *  plus the parent's retained link. Returns the new child conversation id. */
-	private async createChildConversation(
-		options: CreateTaskSessionOptions,
-		harnessScope: string,
-		sessionName: string,
-		taskAgent: ResolvedSubagent | undefined,
-	): Promise<string> {
-		const identity = createConversationIdentity();
-		await this.conversationWriter.ensureChildConversation({
-			parent: {
-				conversationId: options.parentConversationId,
-				harness: harnessScope,
-				session: options.parentSession,
-			},
-			child: {
-				kind: 'task',
-				conversationId: identity.conversationId,
-				harness: harnessScope,
-				session: sessionName,
-				affinityKey: identity.affinityKey,
-				createdAt: identity.createdAt,
-				parentConversationId: options.parentConversationId,
-				taskId: options.taskId,
-				...(taskAgent?.name ? { agent: taskAgent.name } : {}),
-			},
-			ref: {
-				conversationId: identity.conversationId,
-				harness: harnessScope,
-				session: sessionName,
-				type: 'task',
-				taskId: options.taskId,
-				...(options.parentToolCallId ? { parentToolCallId: options.parentToolCallId } : {}),
-				...(options.parentAssistantEntryId
-					? { parentAssistantEntryId: options.parentAssistantEntryId }
-					: {}),
-			},
-		});
-		return identity.conversationId;
-	}
-
-	private createActionHarness: import('./session.ts').CreateActionHarness = (options) => {
-		const scope = createActionScopeName(options.invocationId);
-		const nestedScope = this.scopeName ? `${this.scopeName}:${scope}` : scope;
-		const harness = new Harness({
-			name: this.name,
-			config: options.config,
-			env: options.env,
-			eventCallback: options.eventCallback ?? this.eventCallback,
-			agentTools: options.tools,
-			activeHarnessTools: options.activeHarnessTools,
-			toolFactory: this.envSlot.toolFactory,
-			conversationWriter: this.conversationWriter,
-			attachmentStore: this.attachmentStore,
-			executionContext: options.executionContext,
-			scopeName: nestedScope,
-			scopeDepth: options.depth,
-			retainSession: (session, conversation, harnessScope) =>
-				options.retainSession(session, conversation, harnessScope),
-			scopeSignal: options.signal,
-		});
-		return harness;
-	};
-
-	close(): Promise<void> {
-		if (this.closePromise) return this.closePromise;
-		this.scopeAbortController.abort();
-		for (const session of this.openSessions.values()) session.abort();
-		this.closePromise = (async () => {
-			await Promise.allSettled(this.pendingSessionOperations.values());
-			const sessions = [...this.openSessions.values()];
-			await Promise.allSettled(sessions.map((session) => session.close()));
-			this.openSessions.clear();
-		})();
-		return this.closePromise;
-	}
-
-	private decorateEventCallback(
-		callback: FlueEventInputCallback | undefined,
-	): FlueEventInputCallback | undefined {
-		return callback
-			? (event, observation) => {
-					callback({ ...event, harness: event.harness ?? this.name }, observation);
-				}
-			: undefined;
+	} catch (error) {
+		if (signal.aborted) throw abortErrorFor(signal);
+		throw error;
+	} finally {
+		signal.removeEventListener('abort', onAbort);
+		uninstall();
 	}
 }
 
-function normalizeSessionName(name: string | undefined): string {
-	return name ?? DEFAULT_SESSION_NAME;
+/**
+ * The spend of one operation: every assistant message and tool result
+ * between its input and its answer, summed as Pi's `pi.usage` sums them.
+ * The total is the provider's billed cost only when every summed message's
+ * was; one catalog estimate makes the sum an estimate.
+ */
+function sumUsage(entries: readonly EntryRecord[]): Usage {
+	const total: Usage = {
+		input: 0,
+		output: 0,
+		cacheRead: 0,
+		cacheWrite: 0,
+		totalTokens: 0,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+	};
+	let counted = 0;
+	let fromProvider = 0;
+	for (const entry of entries) {
+		const message = entry.model?.[0];
+		const usage =
+			message?.role === 'assistant' || message?.role === 'toolResult' ? message.usage : undefined;
+		if (!usage) continue;
+		counted += 1;
+		if (usage.cost.totalFromProvider) fromProvider += 1;
+		total.input += usage.input;
+		total.output += usage.output;
+		total.cacheRead += usage.cacheRead;
+		total.cacheWrite += usage.cacheWrite;
+		total.totalTokens += usage.totalTokens;
+		if (usage.cacheWrite1h !== undefined)
+			total.cacheWrite1h = (total.cacheWrite1h ?? 0) + usage.cacheWrite1h;
+		if (usage.reasoning !== undefined) total.reasoning = (total.reasoning ?? 0) + usage.reasoning;
+		total.cost.input += usage.cost.input;
+		total.cost.output += usage.cost.output;
+		total.cost.cacheRead += usage.cost.cacheRead;
+		total.cost.cacheWrite += usage.cost.cacheWrite;
+		total.cost.total += usage.cost.total;
+	}
+	if (counted > 0 && fromProvider === counted) total.cost.totalFromProvider = true;
+	return total;
+}
+
+/**
+ * The `finish` and `give_up` tools a `harness.prompt()` with a `result`
+ * schema gives the model, and reading the outcome back from the transcript.
+ */
+
+const FINISH_TOOL_NAME = 'finish';
+const GIVE_UP_TOOL_NAME = 'give_up';
+/** Reminders sent when the model answers in text instead of calling `finish`; then the result is unavailable. */
+const MAX_RESULT_REMINDERS = 2;
+
+const RESULT_FOOTER = [
+	`When the task is complete, call the \`${FINISH_TOOL_NAME}\` tool with your final answer as its arguments. The arguments are validated against the required schema; if validation fails you will receive an error and may try again.`,
+	`If you determine that you cannot complete the task or cannot produce a result that conforms to the required schema, call the \`${GIVE_UP_TOOL_NAME}\` tool with a clear \`reason\`.`,
+	`Do not respond with the answer in plain text — only a successful \`${FINISH_TOOL_NAME}\` (or \`${GIVE_UP_TOOL_NAME}\`) call counts.`,
+].join('\n');
+
+const RESULT_REMINDER =
+	`You ended your turn without calling \`${FINISH_TOOL_NAME}\` or \`${GIVE_UP_TOOL_NAME}\`. ` +
+	`Either call \`${FINISH_TOOL_NAME}\` with your final answer, or call \`${GIVE_UP_TOOL_NAME}\` with a reason if you cannot determine the answer.`;
+
+const GiveUpParams = obj({
+	reason: str({
+		minLength: 1,
+		description: 'A clear explanation of why the task cannot be completed.',
+	}),
+});
+
+/**
+ * The `finish` and `give_up` pair for one schema. `finish` validates with
+ * the schema (a throw is an error result the model corrects); a success ends the
+ * run through `control.terminate`. The outcome is read back from the
+ * transcript, so a rerun after a crash finds a result the child already gave.
+ */
+function resultParts(schema: StandardSchemaV1): {
+	tools: ToolRegistration[];
+	onYield: () => { kind: 'continue'; continue: string } | undefined;
+} {
+	// Tool parameters are an object at the top level; anything else is wrapped as `{ result }`.
+	const inner = schemaToJsonSchema(schema, 'input', 'harness.prompt() options.result');
+	const wrapped = !isObjectJsonSchema(inner);
+	const parameters = wrapped
+		? {
+				type: 'object',
+				properties: { result: inner },
+				required: ['result'],
+				additionalProperties: false,
+			}
+		: inner;
+	let settled = false;
+	let reminders = 0;
+	const finish = {
+		name: FINISH_TOOL_NAME,
+		label: FINISH_TOOL_NAME,
+		description:
+			'Call this tool when the task is complete, with your final answer as the arguments. ' +
+			'They are validated against the required schema; on a validation error, correct the payload and call it again. ' +
+			`The first successful \`${FINISH_TOOL_NAME}\` call ends the task; do not call it again afterwards.`,
+		parameters: parameters as never,
+		replay: 'safe' as const,
+		async execute(args: unknown) {
+			if (settled) return alreadyDone();
+			const candidate = wrapped ? (args as { result: unknown }).result : args;
+			const parsed = await parseSchema(schema, candidate);
+			if (!parsed.success) {
+				throw new Error(
+					`Result does not match the required schema: ${formatIssues(parsed.issues)}. Call \`${FINISH_TOOL_NAME}\` again with a corrected payload.`,
+				);
+			}
+			settled = true;
+			return {
+				output: [{ type: 'text' as const, text: 'Result accepted. The task is complete.' }],
+				details: { result: parsed.output as JsonValue },
+				control: { terminate: true as const },
+			};
+		},
+	} as ToolRegistration;
+	const giveUp = defineTool({
+		name: GIVE_UP_TOOL_NAME,
+		description:
+			'Call this tool only if you have determined that you cannot complete the task or cannot produce a result that conforms to the required schema. ' +
+			'Provide a clear `reason`. This ends the task with a failure.',
+		parameters: GiveUpParams,
+		replay: 'safe',
+		async execute(args) {
+			if (settled) return alreadyDone();
+			settled = true;
+			return {
+				output: [{ type: 'text', text: 'Acknowledged.' }],
+				details: { reason: args.reason },
+				control: { terminate: true },
+			};
+		},
+	});
+	return {
+		tools: [finish, giveUp],
+		onYield: () => {
+			if (settled || reminders >= MAX_RESULT_REMINDERS) return undefined;
+			reminders++;
+			return { kind: 'continue', continue: RESULT_REMINDER };
+		},
+	};
+}
+
+function alreadyDone() {
+	return {
+		output: [
+			{
+				type: 'text' as const,
+				text: 'A result was already submitted; the task is complete. Do not call this tool again.',
+			},
+		],
+		isError: true,
+		// The outcome is settled: a mixed round (finish + give_up) must still stop.
+		control: { terminate: true as const },
+	};
+}
+
+/** The first `finish` or `give_up` result in the transcript, read from the tool result's details. */
+function resultOutcome(
+	entries: readonly EntryRecord[],
+): { type: 'finished'; value: unknown } | { type: 'gave_up'; reason: string } | undefined {
+	for (const entry of entries) {
+		const message = entry.model?.[0];
+		if (message?.role !== 'toolResult' || message.isError) continue;
+		const details = message.details as { result?: unknown; reason?: unknown } | undefined;
+		if (message.toolName === FINISH_TOOL_NAME && details && 'result' in details) {
+			return { type: 'finished', value: details.result };
+		}
+		if (message.toolName === GIVE_UP_TOOL_NAME && typeof details?.reason === 'string') {
+			return { type: 'gave_up', reason: details.reason };
+		}
+	}
+	return undefined;
 }

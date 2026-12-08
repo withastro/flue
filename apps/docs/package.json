@@ -7,21 +7,21 @@
 		"dev": "astro dev",
 		"build": "rm -rf ./dist && astro build && mv ./dist/docs/_redirects ./dist/_redirects && mv ./dist/docs/_headers ./dist/_headers && pagefind --site ./dist/docs",
 		"preview": "astro preview",
-		"deploy": "pnpm run build && pnpm exec wrangler deploy",
+		"deploy": "pnpm run build && pnpm --dir ../docs-worker run deploy",
 		"astro": "astro",
 		"check:types": "tsc --noEmit"
 	},
 	"dependencies": {
-		"@astrojs/mdx": "^7.0.3",
-		"@paper-design/shaders": "0.0.78",
-		"@tailwindcss/vite": "^4.2.0",
-		"astro": "^7.0.9",
-		"tailwindcss": "^4.2.0"
+		"@astrojs/mdx": "^8.1.6",
+		"@paper-design/shaders": "0.0.82",
+		"@tailwindcss/vite": "^4.3.3",
+		"astro": "^7.4.12",
+		"tailwindcss": "^4.3.3"
 	},
 	"devDependencies": {
 		"pagefind": "^1.5.2",
 		"typescript": "^7.0.2",
-		"vite": "^8.0.14",
-		"wrangler": "^4.113.0"
+		"vite": "^8.3.4",
+		"wrangler": "^4.151.2"
 	}
 }

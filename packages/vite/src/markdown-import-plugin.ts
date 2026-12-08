@@ -19,8 +19,7 @@
  */
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import type { PackagedSkillDirectory } from '@flue/runtime';
-import { buildPackagedSkill, parseSkillMarkdown } from '@flue/runtime/internal';
+import { type PackagedSkillDirectory, parseSkillMarkdown } from '@flue/runtime/internal';
 import MagicString from 'magic-string';
 import { ulid } from 'ulidx';
 import { normalizePath, type Plugin, parseAstAsync } from 'vite';
@@ -134,8 +133,14 @@ export function markdownImportPlugin(): Plugin {
 				};
 			},
 		},
-		resolveId(source, importer) {
+		resolveId(source, importer, options) {
 			if (source.startsWith(MARKDOWN_MODULE_PREFIX)) return source;
+			// Vite's dependency scan crawls source without running transforms,
+			// so every skill import arrives here raw. Step aside: Vite resolves
+			// the Markdown file and leaves it out of pre-bundling, where a throw
+			// would abort the whole scan. (`scan` is set by Vite's scanner but
+			// missing from its public hook types.)
+			if ((options as { scan?: boolean } | undefined)?.scan) return null;
 			const internalModuleId = decodeSkillModuleId(
 				source,
 				internalSkillModulePrefix,
@@ -154,6 +159,10 @@ export function markdownImportPlugin(): Plugin {
 			if (importer.startsWith(AGENTS_SKILLS_VIRTUAL_PREFIX)) return null;
 			// Queried specifiers are delegated to Vite by the transform, so the
 			// untransformed-skill guard only applies to query-less edges.
+			// In dev, Vite resolves a queried module's own file (`SKILL.md` for
+			// `SKILL.md?raw`) with that module as the importer, to watch it.
+			// That edge is not an import statement.
+			if (stripQueryAndHash(importer) === source) return null;
 			if (importQuery(source) === undefined && isSkillMarkdownPath(source)) {
 				// The transform packages these automatically; reaching raw
 				// resolution means the importer was outside the transform's
@@ -206,20 +215,40 @@ async function packageSkill(skillPath: string): Promise<PackagedSkillDirectory> 
 		directoryName: path.basename(directory),
 		path: skillPath,
 	});
-	const files = [];
+	const files: Record<string, string> = {};
 	for (const filePath of await collectFiles(directory)) {
+		const relativePath = normalizePath(path.relative(directory, filePath));
+		if (relativePath === 'SKILL.md') continue;
 		const content = await fs.promises.readFile(filePath);
 		if (content.byteLength > PACKAGED_FILE_WARNING_BYTES) {
 			console.warn(
 				`[flue] Skill file "${filePath}" exceeds 1MB and will be packaged into the deployed application for lazy access.`,
 			);
 		}
-		files.push({
-			path: normalizePath(path.relative(directory, filePath)),
-			content: new Uint8Array(content),
-		});
+		if (!isTextContent(content)) {
+			throw new Error(
+				`[flue] Skill directory "${directory}" contains binary file "${relativePath}", which cannot be packaged: skill files hold text only. Move the file out of the skill directory and serve it from the agent's sandbox or a tool.`,
+			);
+		}
+		files[relativePath] = content.toString('utf8');
 	}
-	return buildPackagedSkill({ name: parsed.name, description: parsed.description, files });
+	return {
+		name: parsed.name,
+		description: parsed.description,
+		instructions: parsed.body,
+		files,
+	};
+}
+
+/** UTF-8 without NUL bytes is text; anything else is binary. */
+function isTextContent(content: Uint8Array): boolean {
+	if (content.includes(0)) return false;
+	try {
+		new TextDecoder('utf-8', { fatal: true }).decode(content);
+		return true;
+	} catch {
+		return false;
+	}
 }
 
 function canonicalPath(filePath: string): string {

@@ -19,9 +19,9 @@ flue add sandbox vercel
 The blueprint installs `@vercel/sandbox` when needed and creates `sandboxes/vercel.ts` in your source-root. The generated adapter accepts an initialized Vercel `Sandbox`; authentication, runtime selection, retention, and cleanup remain application-owned.
 
 ```ts title="<source-root>/sandboxes/vercel.ts (abridged)"
-// flue-blueprint: sandbox/vercel@1
-import { sandboxFromDriver, useModel } from '@flue/runtime';
-import type { SandboxDriver, SandboxFactory, Sandbox, FileStat } from '@flue/runtime';
+// flue-blueprint: sandbox/vercel@2
+import { sandboxFromDriver } from '@flue/runtime';
+import type { SandboxDriver, SandboxFactory, ExecutionEnv, FileStat } from '@flue/runtime';
 import type { Sandbox as VercelSandbox } from '@vercel/sandbox';
 
 class VercelSandboxDriver implements SandboxDriver {
@@ -90,16 +90,16 @@ class VercelSandboxDriver implements SandboxDriver {
 
 export function vercel(sandbox: VercelSandbox): SandboxFactory {
   return {
-    async createSandbox(): Promise<Sandbox> {
+    async createSandbox(request): Promise<ExecutionEnv> {
       const sandboxCwd = '/vercel/sandbox';
       const driver = new VercelSandboxDriver(sandbox);
-      return sandboxFromDriver(driver, sandboxCwd);
+      return sandboxFromDriver(driver, sandboxCwd).createSandbox(request);
     },
   };
 }
 ```
 
-Pass an initialized Vercel `Sandbox` to `vercel(...)` and pass the returned factory to the agent's `useSandbox(...)` call. The adapter maps the provider's complete file stat, resolves relative paths from `/vercel/sandbox`, forwards a composed signal to command execution and output reads, propagates caller cancellation, and maps only `timeoutMs` cancellation to exit code 124.
+Pass an initialized Vercel `Sandbox` to `vercel(...)` and return the factory from the agent's `useSandbox(() => ..., [])` function. The adapter maps the provider's complete file stat, resolves relative paths from `/vercel/sandbox`, forwards a composed signal to command execution and output reads, propagates caller cancellation, and maps only `timeoutMs` cancellation to exit code 124.
 
 ## Configure
 
@@ -122,15 +122,17 @@ import { vercel } from '../sandboxes/vercel';
 
 export function Assistant() {
   useModel('anthropic/claude-sonnet-4-6');
-  useSandbox({
-    // Lazy, per the SandboxFactory contract: constructing this object is
-    // cheap; the expensive Vercel sandbox creation happens once, inside
-    // createSandbox(), at initialization — never on a re-render.
-    async createSandbox(options) {
-      const sandbox = await Sandbox.create({ runtime: 'node24' });
-      return vercel(sandbox).createSandbox(options);
-    },
-  });
+  useSandbox(
+    () => ({
+      // With `[]` deps, the factory is created once per agent instance, so
+      // the Vercel sandbox is created on first use, not on every render.
+      async createSandbox(options) {
+        const sandbox = await Sandbox.create({ runtime: 'node24' });
+        return vercel(sandbox).createSandbox(options);
+      },
+    }),
+    [],
+  );
 }
 ```
 

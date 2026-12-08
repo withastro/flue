@@ -1,17 +1,17 @@
 /**
- * Node-specific entry point for `@flue/runtime`. Exports the `local()`
- * sandbox factory for use in `useSandbox(local(...))`,
- * and the built-in `sqlite()` persistence adapter.
- *
- * Import platform-agnostic types (`FlueEventContext`, `PersistenceAdapter`, etc.)
- * from `@flue/runtime`.
+ * Node-specific entry point for `@flue/runtime`: the `local()` sandbox
+ * factory, the instance storages (`memory()`, `sqlite()`, `jsonl()`), and
+ * `start()` for standalone scripts and tests.
  */
-export { sqlite } from './agent-execution-store.ts';
+export type { Provider } from '@earendil-works/pi-ai';
 export { type LocalSandboxOptions, local } from './local.ts';
 export {
 	type Flue,
+	jsonl,
+	memory,
 	type StartAgentConfig,
 	type StartAgentEntry,
 	type StartOptions,
+	sqlite,
 	start,
 } from './start.ts';

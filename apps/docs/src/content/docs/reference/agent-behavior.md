@@ -1,184 +1,82 @@
 ---
 title: Agent Behavior
-description: How an agent behaves when you run it — the default tools, environment, message handling, context rules, and limits, in one place.
+description: The tools, prompt sections, message handling, context management, and limits a Flue agent runs with.
 ---
 
-This page describes what a Flue agent does out of the box: the tools the model
-gets, what environment it runs in, how incoming messages are handled, what its
-context window contains, and the limits the runtime enforces. It is a map of
-runtime behavior, not an authoring API — the pages that define these behaviors
-are linked from each section. Flue's inner agent loop builds on
-[pi's](https://pi.dev) agent core; everything below is Flue's own contract, and
-where you want the pi coding agent's equivalents, see
-[pi's usage docs](https://pi.dev/docs/latest/usage).
+A Flue agent instance runs on one [Pi Durable](https://github.com/earendil-works/pi/blob/main/packages/durable/README.md) Harness with one root conversation. Pi owns the run loop: generation, tool tasks, the inbox, retries, compaction, and recovery after a restart. This page lists what Flue configures on top of Pi and the Pi defaults an agent inherits.
 
-## Built-in tools
+## Extensions
 
-An agent with a [sandbox](/docs/guide/sandboxes/) attached gets six tools that
-operate on it. These are the tools the model calls — application code and
-sandbox adapters use the [`Sandbox`](/docs/reference/sandbox-api/#sandbox)
-surface these tools are built on, which is deliberately lower-level
-(whole-file verbs, no truncation).
+The rendered agent function becomes one Pi extension named `flue:agent`, selected by the root conversation. It carries, in order:
 
-### `read`
+- Tools: the render's `useTool` tools, the tools of connected MCP servers, the [sandbox tools](#sandbox-tools) when the agent declares a sandbox, the [skill tools](#skills), and the [`task` tool](#subagents) when the agent declares subagents.
+- Prompt sections: `flue-instructions` (the agent's returned instruction and `useInstruction` texts), `project-instructions` (with a sandbox), `skills`, and `flue-agents` (with subagents).
+- One generation hook, `onYield`, which runs `useAgentFinish` and `useResponseFinish`.
 
-Reads a file. Parameters: `path`, optional `offset` (line number to start
-from, 1-indexed), optional `limit` (maximum lines).
+Extensions mounted with [`useExtension()`](/docs/reference/agent-hooks-api/#useextension) follow `flue:agent` in the root conversation's selection. Pi renders the prompt sections before each request and diffs them into the system prompt.
 
-- Output is truncated to **2000 lines or 50 KB**, whichever is hit first, and
-  never mid-line. Truncated output ends with a marker naming the shown range
-  and the offset to continue from (`Use offset=N to continue.`), so the model
-  can page through files of any length.
-- An `offset` past the end of the file is an error naming the file's actual
-  line count.
-- A single line larger than the byte budget is surfaced as its first 50 KB
-  with a note that the remainder is not reachable via `offset`/`limit`.
+## Sandbox tools
 
-### `write`
+An agent with a [sandbox](/docs/reference/sandbox-api/) gets Pi's coding tools from `@earendil-works/pi-durable/tools`. Pi documents the coding tools in its [Tools section](https://github.com/earendil-works/pi/blob/main/packages/durable/README.md#tools).
 
-Writes a file whole. Parameters: `path`, `content`. Creates the file and any
-missing parent directories; overwrites silently when the file exists.
+- `read` — `{ path, offset?, limit? }`. Text output is truncated to the first 2000 lines or 50 KB, with a continuation hint. Image files return an image block within the model's image limits.
+- `write` — `{ path, content }`. Creates or overwrites the file and creates parent directories.
+- `edit` — `{ path, edits: { oldText, newText }[] }`. Each `oldText` must match a unique region of the original file, and edits must not overlap.
+- `bash` — `{ command, timeout? }`. `timeout` is in seconds, with no default. Output is the combined stdout and stderr, truncated to the last 2000 lines or 50 KB; the full output is spilled to a temporary file in the sandbox when truncated.
 
-### `edit`
+Delegates of an agent with a sandbox get the same sandbox tools. An agent without a sandbox has no file or shell tools.
 
-Exact-text replacement. Parameters: `path`, `oldText`, `newText`, optional
-`replaceAll`.
+## Skills
 
-- `oldText` must match exactly one region of the file: zero matches is an
-  error telling the model to check whitespace and indentation; multiple
-  matches is an error asking for more surrounding context — unless
-  `replaceAll` is set, which replaces every occurrence and reports the count.
-- The read → replace → write transaction is atomic per file: tool calls in
-  one batch run in parallel, and same-file mutations from `write` and `edit`
-  are serialized through a per-path lock so a genuine conflict surfaces as a
-  "could not find" error instead of a silently lost edit. A `bash` command
-  mutating the same file concurrently is not synchronized.
+The `skills` prompt section lists every available skill as `- **<name>** — <description>` and tells the model to call `activate_skill` before work that matches a skill. It is present when the agent mounts skills or has a sandbox, and omitted when the list is empty.
 
-### `bash`
+- `activate_skill` — `{ name }`. Returns the skill's full instructions. For a packaged skill with supporting files, the result also names the skill directory once and lists each file by its path relative to it. An unknown name returns a text result listing the available skills.
+- `read_skill_resource` — `{ path, offset?, limit? }`. Present when a mounted skill packages supporting files. `path` is relative to the skill directory, `/.flue/packaged-skills/<name>/`, or the full path under it. A relative path that exists in more than one mounted skill fails with the full candidate paths, and a missing file fails with the skill directories. Text output is truncated to 2000 lines or 50 KB.
 
-Executes a shell command in the sandbox. Parameters: `command`, optional
-`timeout` (seconds).
+With a sandbox, two more sources are read from the environment's working directory once per message, by one shell command run in the sandbox. The first request after a message arrives reads them, including a message steered into a running response, and the run's later requests reuse what it read. A scan command that cannot run or fails is reported to [`onReport()`](/docs/reference/agent-api/#onreport) as an `extension_error`, with its exit code and stderr, and that request keeps the sections' previous text.
 
-- Returns combined stdout/stderr, truncated to the **last** 2000 lines or
-  50 KB (the tail is where errors and final results live). A non-zero exit
-  appends the exit code.
-- A command that exceeds `timeout` returns a recoverable exit-124 result
-  rather than failing the operation, so the model can react.
+- `project-instructions` — the contents of `AGENTS.md` and `CLAUDE.md`, concatenated with a blank line. Missing files are skipped; other read failures log a warning.
+- Workspace skills — each `.agents/skills/<name>/SKILL.md`. A malformed skill is skipped with a warning. A mounted skill with the same name shadows the workspace skill, with a warning.
 
-### `grep`
+## Subagents
 
-Searches file contents. Parameters: `pattern` (regex), optional `path`,
-`include` (glob filter), `literal`.
+An agent that declares subagents with [`useSubagent()`](/docs/reference/agent-hooks-api/#usesubagent) gets the `task` tool and a `flue-agents` prompt section headed `## Available Agents`, listing each delegate's name and description.
 
-- Runs `rg` inside the sandbox when available (probed once), falling back to
-  POSIX `grep -E`.
-- Returns matching lines with file paths and line numbers, capped at **100
-  matches** and **500 characters per line**; hitting the cap is reported with
-  advice to narrow the search.
-
-### `glob`
-
-Finds files by name. Parameters: `pattern`, optional `path`. Uses shell
-`find -name` semantics — the pattern matches file names, not paths — and
-returns up to **1000** paths.
-
-### Framework tools
-
-Independent of any sandbox, the framework adds its own tools when the
-capability exists: `task` for [subagent delegation](/docs/guide/subagents/)
-(always present; inert until agents are declared), `activate_skill` when the
-agent has [skills](/docs/guide/skills/), and `read_skill_resource` when an
-imported skill packages resource files. These names are reserved — a custom
-tool can't take them.
-
-A sandbox adapter may replace the six sandbox tools with its own set — see
-[Sandbox-provided tools](/docs/guide/sandboxes/#sandbox-provided-tools) —
-so check an integration's documentation before assuming ordinary file or
-command tools are present.
-
-## Environment defaults
-
-An agent has **no sandbox unless you attach one** with
-[`useSandbox()`](/docs/reference/agent-hooks-api/#usesandbox), and at most
-one. Without a sandbox: the six file and shell tools aren't in the tool set,
-no workspace context enters the system prompt, workspace skills aren't
-discovered, and [`harness.sandbox`](/docs/reference/agent-api/#harnesssandbox)
-throws. Everything else — custom tools, imported skills, subagents, state —
-works the same either way.
-
-Attaching one defines several behaviors at once (tools, workspace discovery,
-skills, what subagents inherit) — the [Sandboxes
-guide](/docs/guide/sandboxes/#what-a-sandbox-adds) walks through them.
-Presence is re-read at every turn boundary, so a conditional `useSandbox()`
-can attach or detach the environment mid-conversation; the swap is narrated
-to the model as an [`environment`
-signal](/docs/reference/agent-api/#dynamic-resources).
+- `task` — `{ description?, prompt, agent }`. `agent` names a declared delegate. An unknown name returns a text result listing the declared agents.
+- A call creates a conversation owned by the tool call, configured with the delegate's own extension followed by the root agent's `useExtension()` extensions (not `flue:agent`), and, when the delegate's agent function calls `useModel()`, its model, thinking level, and turn limit (an unset thinking level or turn limit clears the inherited one, as on the root). It starts with the calling conversation's model, thinking level, turn limit, and working directory otherwise.
+- The delegate's extension holds its rendered instructions, its tools, the root agent's sandbox tools, its skill tools, and its own `task` tool when it declares subagents.
+- The `prompt` is submitted to the delegate's conversation, and the call waits for it to settle. The result is the delegate's final assistant text, with details `{ agent, conversationId }`. A delegate that ends unanswered fails the call with an error result.
+- The tool is replay-safe: a rerun after a crash finds the delegate conversation and its submission.
+- Delegation nests up to depth 4. The root agent is depth 0, and an agent at depth 4 gets no `task` tool.
 
 ## Message handling
 
-Every input — HTTP prompt, `dispatch()`, channel delivery, scheduled trigger
-— is admitted as a **submission**, recorded durably before any model work
-begins. Submissions for one conversation form a queue processed in admission
-order, and the agent does not sit idle behind a busy conversation's turn:
+Every delivered message (an HTTP `POST`, `dispatch()`, `init().dispatch()`, `useDispatch()`, `flue run`) is admitted by the instance and submitted to the root conversation as a Pi input with the delivery's `whenBusy`, Pi's default `followUp` when the delivery names none. The instance admits messages one at a time, in arrival order, and the root conversation uses Pi's default `one-at-a-time` steering and follow-up modes.
 
-- One submission runs at a time.
-- A message that arrives while the agent is busy **joins the live response at
-  the next turn boundary** when it can, and otherwise waits its turn as its
-  own submission. Nothing is dropped: a delivery that misses the live
-  response runs on its own afterward.
-- Every accepted submission reaches exactly one durable terminal outcome —
-  `completed`, `failed`, or `aborted` — no matter how many crashes happen in
-  between.
+- An idle conversation starts a run with the message.
+- A message submitted while a run is busy waits in Pi's inbox. A `followUp` message waits for the run's final answer: the run settles, and the message starts the next run. A `steer` message is placed after the current tool round, joining the running work. Each boundary places one waiting message of each mode, the oldest.
+- A message waiting when the model yields a final answer ends that run and starts the next one.
+- A run that fails settles its inputs `unanswered` and leaves the inbox as it is. Messages still waiting are placed, in order, when the next message is delivered; until then their submissions stay pending, and a `read()` of one keeps waiting. Aborting the instance withdraws them instead.
+- Each submission settles once, `done` or `unanswered`, and survives a restart. A repeat delivery with the same `requestId` returns the original submission.
 
-Retries, recovery, and abort mechanics are the [Durability
-guide](/docs/guide/durability/)'s territory; the wire contract (the `202`
-admission response, streaming) is in [Routing](/docs/guide/routing/).
+## Model requests
 
-## Context composition
+Pi's defaults apply:
 
-At initialization the runtime composes the system prompt from what it finds:
-the agent function's returned instructions, and — when a sandbox is attached
-— the working directory path, a directory listing, the contents of
-`AGENTS.md` when present, plus the discovered skill, subagent, and tool
-rosters.
-
-The system prompt is then **frozen**: it keeps describing the workspace and
-catalogs discovered at initialization until the next compaction rebaselines
-it against the current environment. Mid-window changes — tools mounting or
-unmounting, skills flipping, the environment swapping — are narrated to the
-model as append-only [signals](/docs/reference/agent-api/#dynamic-resources)
-instead of prompt rewrites, which keeps the transcript's earlier turns
-consistent with the prompt they actually ran under (and keeps the system
-prompt's share of the provider's prompt cache warm, though a tool change
-invalidates the cache through the native tools array).
-
-## Context management
-
-When the conversation approaches the model's context window, the runtime
-compacts: older messages fold into a summary and recent ones are preserved
-verbatim. Threshold compaction triggers when used tokens exceed the window
-minus a model-aware reserve (capped at 20,000 tokens); the most recent 8,000
-tokens are kept verbatim by default. Both knobs, the summarization model, and
-opting out are [`CompactionConfig`](/docs/reference/agent-hooks-api/#compactionconfig);
-overflow recovery and explicit
-[`harness.compact()`](/docs/reference/agent-api/#harnesscompact) compact even
-when threshold compaction is disabled.
+- Retries: Pi's retry policy for retryable model errors, with defaults `maxRetries: 3`, `baseDelayMs: 2000`, and `maxAgentDelayMs: 60000`. `useModel()`'s [`retry`](/docs/reference/agent-hooks-api/#conversationretrypolicy) option overrides any of these values.
+- Provider requests: pi-ai's defaults for timeouts, provider SDK retries, and headers. `useModel()`'s [`stream`](/docs/reference/agent-hooks-api/#conversationstreamoptions) option sets them.
+- Compaction: Pi compacts when used tokens exceed `contextWindow - reserveTokens` (default `reserveTokens` 16,384), keeping about `keepRecentTokens` (default 20,000) verbatim. A background compaction starts 32,768 tokens below that threshold. A request rejected for context length compacts and retries once. `useModel()`'s [`compaction`](/docs/reference/agent-hooks-api/#compactionpolicy) option overrides any of these values, and `compaction: false` disables automatic compaction, including the overflow retry.
+- The model and thinking level come from [`useModel()`](/docs/reference/agent-hooks-api/#usemodel); the thinking level defaults to Pi's `off`.
+- Turn limit: none. `useModel()`'s [`maxTurns`](/docs/reference/agent-hooks-api/#usemodel) option bounds the tool rounds of one run; a run that reaches it settles its messages `unanswered` with reason `turn_limit`.
 
 ## Limits
 
-The numbers the runtime enforces, collected from the sections above plus the
-delegation machinery:
-
-| Limit                          | Value                                                                                                      |
-| ------------------------------ | ---------------------------------------------------------------------------------------------------------- |
-| `read` output                  | 2000 lines / 50 KB, head-truncated with continuation marker                                                |
-| `bash` output                  | 2000 lines / 50 KB, tail-truncated                                                                         |
-| `grep` results                 | 100 matches, 500 chars per line                                                                            |
-| `glob` results                 | 1000 paths                                                                                                 |
-| Delegation depth               | 4 — a `task` chain (including harness invocations) deeper than this fails with `delegation_depth_exceeded` |
-| Compaction reserve             | model-aware, capped at 20,000 tokens                                                                       |
-| Kept verbatim after compaction | 8,000 tokens by default                                                                                    |
-
-Tool-set size has no framework cap, but every mounted tool spends context —
-see [Conditional tools](/docs/guide/tools/#conditional-tools) for keeping the
-set lean.
+| Limit                        | Value                                     |
+| ---------------------------- | ----------------------------------------- |
+| `read` output                | 2000 lines / 50 KB, head-truncated        |
+| `bash` output                | 2000 lines / 50 KB, tail-truncated        |
+| `read_skill_resource` output | 2000 lines / 50 KB, head-truncated        |
+| Delegation depth             | 4                                         |
+| `harness.prompt()` reminders | 2, for a `result` prompt without `finish` |
+| Image attachment data        | 4,718,592 base64 characters               |
+| `requestId` length           | 256 characters                            |

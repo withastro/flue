@@ -19,15 +19,15 @@ then `<root>/`. Inspect existing agents, `app.ts` (the application's route
 map), environment types, secret conventions, Intercom installation storage,
 region selection, and the webhook topics the application needs.
 
-Install `@flue/intercom` and the official `intercom-client@^7.0.3` with the
-project's package manager. Keep the SDK in project code; `@flue/intercom`
-verifies ingress directly with Web Crypto and does not depend on the provider
-client.
+Install the official `intercom-client@^7.0.3` with the project's package
+manager. Install `hono` and `valibot` as direct dependencies if the project
+does not already have them.
 
-Flue owns endpoint validation, exact-body HMAC verification, body limits, and
-the provider-native notification payload. The project owns app installation,
-OAuth, permissions, workspace token lookup, webhook subscriptions,
-deduplication, persistence, inbox policy, and every outbound tool.
+The channel is a plain Hono sub-app in the project's source. It answers
+Intercom's endpoint check, verifies the exact request body with Web Crypto,
+and calls `dispatch()`. The project also owns app installation, OAuth,
+permissions, workspace token lookup, webhook subscriptions, persistence, inbox
+policy, and every outbound tool.
 
 ## Create the client
 
@@ -83,16 +83,14 @@ Choose the US, EU, or AU environment in trusted application configuration.
 ## Create the channel
 
 Create `<source-dir>/channels/intercom.ts`. Adapt the imported agent,
-conversation parser, dispatched message, and tool to the application:
+conversation parser, dispatched message, and tool to the application, but keep
+the verification code intact:
 
 ```ts
 // flue-blueprint: channel/intercom@1
-import {
-  createIntercomChannel,
-  type IntercomConversationRef,
-  type JsonValue,
-} from '@flue/intercom';
 import { defineTool, dispatch } from '@flue/runtime';
+import { Hono } from 'hono';
+import { bodyLimit } from 'hono/body-limit';
 import { Assistant } from '../agents/assistant.ts';
 import { createIntercomClient, type IntercomRegion } from '../intercom-client.ts';
 
@@ -103,50 +101,61 @@ export const client = createIntercomClient(
   { region: intercomRegion() },
 );
 
-export const channel = createIntercomChannel({
-  clientSecret: requiredEnv('INTERCOM_CLIENT_SECRET'),
+export const intercom = new Hono();
 
-  // Path: /channels/intercom/webhook (HEAD, POST)
-  async webhook({ notification }) {
-    switch (notification.topic) {
-      case 'conversation.user.created':
-      case 'conversation.user.replied': {
-        const conversationId = conversationIdFromItem(notification.data.item);
-        if (!conversationId) return;
+const MAX_BODY_BYTES = 1024 * 1024;
+const encoder = new TextEncoder();
 
-        const conversation: IntercomConversationRef = {
-          workspaceId: notification.app_id,
-          conversationId,
-        };
-        await dispatch(Assistant, {
-          id: channel.instanceId(conversation),
-          // Recorded once when this event creates the instance; ignored after.
-          initialData: {
-            workspaceId: conversation.workspaceId,
-            conversationId: conversation.conversationId,
+// Path: /channels/intercom/webhook
+// Intercom checks the endpoint with an unsigned HEAD and expects 200. Hono
+// answers HEAD requests with the matching GET handler.
+intercom.get('/webhook', (c) => c.body(null, 200));
+
+// Path: /channels/intercom/webhook
+intercom.post('/webhook', bodyLimit({ maxSize: MAX_BODY_BYTES }), async (c) => {
+  if (mediaType(c.req.header('content-type')) !== 'application/json') return c.body(null, 415);
+  const body = new Uint8Array(await c.req.arrayBuffer());
+  if (!(await verifyIntercomSignature(c.req.header('x-hub-signature'), body))) {
+    return c.body(null, 401);
+  }
+
+  const notification = parseJson(body);
+  if (!isNotification(notification)) return c.body(null, 400);
+
+  switch (notification.topic) {
+    case 'conversation.user.created':
+    case 'conversation.user.replied': {
+      const item = notification.data.item;
+      const conversationId = isRecord(item) && typeof item.id === 'string' ? item.id : '';
+      if (!conversationId) return c.body(null, 200);
+      const conversation = { workspaceId: notification.app_id, conversationId };
+      await dispatch(Assistant, {
+        id: `intercom:v1:workspace:${encodeURIComponent(conversation.workspaceId)}:conversation:${encodeURIComponent(conversation.conversationId)}`,
+        // Retried notifications keep their id; pings may carry a null id.
+        ...(notification.id === null ? {} : { requestId: notification.id }),
+        // Recorded once when this event creates the instance; ignored after.
+        initialData: conversation,
+        message: {
+          kind: 'signal',
+          type: `intercom.${notification.topic}`,
+          // The conversation item is Intercom's own message payload; it has no
+          // single flat text field, so it travels as the body verbatim.
+          body: JSON.stringify(item),
+          attributes: {
+            ...(notification.id === null ? {} : { notificationId: notification.id }),
+            createdAt: String(notification.created_at),
+            deliveryAttempts: String(notification.delivery_attempts),
           },
-          message: {
-            kind: 'signal',
-            type: `intercom.${notification.topic}`,
-            // The conversation item is Intercom's own message payload; it has no
-            // single flat text field, so it travels as the body verbatim.
-            body: JSON.stringify(notification.data.item),
-            attributes: {
-              ...(notification.id === null ? {} : { notificationId: notification.id }),
-              createdAt: String(notification.created_at),
-              deliveryAttempts: String(notification.delivery_attempts),
-            },
-          },
-        });
-        return;
-      }
-      default:
-        return;
+        },
+      });
+      return c.body(null, 200);
     }
-  },
+    default:
+      return c.body(null, 200);
+  }
 });
 
-export function retrieveConversation(ref: IntercomConversationRef) {
+export function retrieveConversation(ref: { workspaceId: string; conversationId: string }) {
   if (ref.workspaceId !== workspaceId) {
     throw new TypeError('Expected the configured Intercom workspace.');
   }
@@ -154,20 +163,98 @@ export function retrieveConversation(ref: IntercomConversationRef) {
     name: 'retrieve_intercom_conversation',
     description: 'Retrieve the current Intercom conversation bound to this agent.',
     async run() {
-      return {
-        output: await client.conversations.find({
-          conversation_id: ref.conversationId,
-          display_as: 'plaintext',
-        }),
-      };
+      const conversation = await client.conversations.find({
+        conversation_id: ref.conversationId,
+        display_as: 'plaintext',
+      });
+      return JSON.stringify(conversation);
     },
   });
 }
 
-function conversationIdFromItem(item: JsonValue): string | undefined {
-  if (!item || typeof item !== 'object' || Array.isArray(item)) return undefined;
-  const id = item.id;
-  return typeof id === 'string' && id.length > 0 ? id : undefined;
+interface IntercomNotification {
+  type: 'notification_event';
+  /** Provider topic string, e.g. `conversation.user.replied`. Not a closed union. */
+  topic: string;
+  /** Workspace identity. */
+  app_id: string;
+  /** Notification id. Pings may use null. */
+  id: string | null;
+  created_at: number;
+  delivery_attempts: number;
+  first_sent_at: number;
+  /** The affected resource; its shape varies by topic and API version. */
+  data: { item: unknown; [key: string]: unknown };
+  [key: string]: unknown;
+}
+
+// Checks only the common envelope; the topic's item stays provider-native.
+function isNotification(value: unknown): value is IntercomNotification {
+  if (!isRecord(value) || value.type !== 'notification_event') return false;
+  const isCount = (field: unknown, min: number) =>
+    Number.isSafeInteger(field) && (field as number) >= min;
+  return (
+    isNonEmptyString(value.topic) &&
+    isNonEmptyString(value.app_id) &&
+    (value.id === null || isNonEmptyString(value.id)) &&
+    isCount(value.created_at, 0) &&
+    isCount(value.delivery_attempts, 1) &&
+    isCount(value.first_sent_at, 0) &&
+    isRecord(value.data) &&
+    Object.hasOwn(value.data, 'item') &&
+    (value.self === undefined || value.self === null || isNonEmptyString(value.self))
+  );
+}
+
+// Intercom signs the raw body with HMAC-SHA1 using the developer app's client
+// secret and sends `sha1=<hex digest>` in X-Hub-Signature.
+async function verifyIntercomSignature(
+  header: string | undefined,
+  body: Uint8Array<ArrayBuffer>,
+): Promise<boolean> {
+  const signature = /^sha1=([a-fA-F0-9]{40})$/.exec(header ?? '')?.[1];
+  if (!signature) return false;
+  const key = await crypto.subtle.importKey(
+    'raw',
+    encoder.encode(requiredEnv('INTERCOM_CLIENT_SECRET')),
+    { name: 'HMAC', hash: 'SHA-1' },
+    false,
+    ['verify'],
+  );
+  // HMAC verify compares the digests in constant time.
+  try {
+    return await crypto.subtle.verify('HMAC', key, hexToBytes(signature), body);
+  } catch {
+    return false;
+  }
+}
+
+function hexToBytes(hex: string) {
+  const bytes = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < bytes.length; i += 1) {
+    bytes[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return bytes;
+}
+
+function mediaType(header: string | undefined): string | undefined {
+  return header?.split(';', 1)[0]?.trim().toLowerCase();
+}
+
+function parseJson(body: Uint8Array): unknown {
+  try {
+    return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(body));
+  } catch {
+    return undefined;
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, any> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0;
 }
 
 function intercomRegion(): IntercomRegion {
@@ -183,52 +270,51 @@ function requiredEnv(name: string): string {
 }
 ```
 
-`initialData` is the instance's creation data: recorded once when the event creates
-the instance and ignored afterward, so the channel passes it on every
+The route verifies the exact request bytes before UTF-8 decoding or JSON
+parsing. Keep the order: read the raw body, verify, then parse. Intercom
+supplies no signed timestamp, so there is no replay window to enforce.
+`bodyLimit` answers `413` for bodies over 1 MiB, and other content types get
+`415`.
+
+`initialData` is the instance's creation data: recorded once when the event
+creates the instance and ignored afterward, so the route passes it on every
 dispatch. It carries the workspace and conversation identifiers the tool
-needs — the agent reads them with `useInitialData()` instead of parsing the
-instance id. Per-message facts stay on the signal's `attributes`.
+needs, which the agent reads with `useInitialData()` instead of parsing the
+instance id. Per-message facts stay on the signal's `attributes`. The instance
+id identifies the conversation; it is not an authorization capability.
 
 ## Mount the channel
 
-A channel serves HTTP routes only where `app.ts` mounts it. Mount the
-channel's router explicitly:
+The channel serves HTTP only where `app.ts` mounts it:
 
 ```ts
 // app.ts
 import { Hono } from 'hono';
-import { channel } from './channels/intercom.ts';
+import { intercom } from './channels/intercom.ts';
 
 const app = new Hono();
-app.route('/channels/intercom', channel.route());
+app.route('/channels/intercom', intercom);
 
 export default app;
 ```
 
-`channel.route()` is a pure router factory serving the channel's routes
-relative to the mount path. The `// Path:` comments in this guide assume the
-conventional `/channels/intercom` mount; a different mount path shifts every
-provider URL accordingly.
-
-The channel always publishes unsigned `HEAD /webhook` for Intercom's endpoint
-check and signed `POST /webhook` for notifications. The callback runs only for
-`POST`.
+The `// Path:` comments assume the conventional `/channels/intercom` mount; a
+different mount path shifts the provider URL accordingly.
 
 `INTERCOM_CLIENT_SECRET` verifies the exact inbound body.
 `INTERCOM_ACCESS_TOKEN` authenticates project-owned REST API calls. They are
 separate credentials. The HMAC-verified body already carries `app_id`, so the
-channel does not re-check workspace identity; an app that serves multiple
+route does not re-check workspace identity; an app that serves multiple
 workspaces filters on `notification.app_id` itself or routes on
 application-owned installation state.
 
-The callback receives Intercom's own notification object unchanged, with its
-native field names and nesting: `notification.topic`, `notification.app_id`,
-`notification.id`, `notification.created_at`, `notification.delivery_attempts`,
-`notification.first_sent_at`, and the affected resource under
-`notification.data.item`. Topic item schemas are broad and API-versioned, so
-validate the fields used by each selected topic. Verified `ping`, currently
-known topics, and future topics all reach the callback as open strings instead
-of being rejected by a closed union.
+The route reads Intercom's own notification object, with its native field
+names and nesting: `topic`, `app_id`, `id`, `created_at`, `delivery_attempts`,
+`first_sent_at`, and the affected resource under `data.item`. Topic item
+schemas are broad and API-versioned, so validate the fields used by each
+selected topic. Verified `ping`, currently known topics, and future topics all
+pass the envelope check as open strings and fall through to the `default`
+acknowledgement.
 
 ## Wire the agent
 
@@ -260,9 +346,9 @@ The `initialData` static validates the dispatched `initialData` when the
 instance is created; `useInitialData()` returns the parsed value on every
 render.
 
-The `'use agent'` directive (the module's first statement) is what registers
-the agent with the application — `dispatch(...)` from the channel callback
-needs no `app.ts` mounting. Add
+The `'use agent'` directive (the module's first statement) registers the agent
+with the application, so `dispatch(...)` from the channel route needs no
+`app.ts` mounting. Add
 `app.route('/agents/<name>', createAgentRouter(Assistant))` (from
 `@flue/runtime/routing`) in `app.ts` only when the agent
 should also be reachable over HTTP directly.
@@ -270,14 +356,13 @@ should also be reachable over HTTP directly.
 The tool accepts no workspace, token, host, or conversation id from the model.
 The instance id is an identifier, not an authorization capability; apply the
 project's normal access policy to direct agent routes. The channel-agent import
-cycle is supported because imported bindings are read only inside deferred
-callbacks and agent function bodies.
+cycle is supported because imported bindings are read only inside route
+handlers and agent function bodies.
 
 ## Configure the endpoint
 
-Configure this complete HTTPS URL in Intercom's Developer Hub — the channel's
-mount path in `app.ts` plus the route suffix, with the conventional
-`app.route('/channels/intercom', ...)` mount:
+Configure this complete HTTPS URL in Intercom's Developer Hub: the channel's
+mount path in `app.ts` plus the route suffix, with the conventional mount:
 
 ```txt
 https://example.com/channels/intercom/webhook
@@ -292,27 +377,23 @@ X-Hub-Signature: sha1=<40 hexadecimal characters>
 ```
 
 Intercom computes HMAC-SHA1 over the exact request body with the developer app
-client secret. The channel verifies those bytes before UTF-8 decoding or JSON
-parsing. Intercom supplies no signed timestamp or replay window.
+client secret.
 
-The notification carries `notification.id`, `notification.created_at`,
-`notification.delivery_attempts`, and `notification.first_sent_at`. Pings may
-have a null `id`. Use a non-null `id` in application-owned durable storage when
-duplicate admission is unacceptable. Deliveries can be duplicated or arrive
-out of order.
+The notification carries `id`, `created_at`, `delivery_attempts`, and
+`first_sent_at`. Pings may have a null `id`. Deliveries can be duplicated or
+arrive out of order. A non-null `id` is the `requestId`, so a duplicate
+or retried notification converges on the original submission instead of
+starting a second turn.
 
-Returning nothing produces an empty `200`; any other non-`Response` value is
-serialized with `Response.json()`. A normal Hono or Fetch `Response` passes
-through. Intercom acknowledges on any `2xx`, but `410` disables the
-subscription and `429` throttles it, so prefer `200` unless redelivery,
-throttling, or subscription disablement is intentional. A thrown callback
-surfaces to the framework error handler as `500`.
+Intercom acknowledges on any `2xx`, but `410` disables the subscription and
+`429` throttles it, so answer `200` unless redelivery, throttling, or
+subscription disablement is intentional. A thrown error surfaces to the Hono
+error handler as `500`.
 
 Intercom expects a `2xx` within about five seconds and otherwise retries the
-notification once after one minute. The channel does not enforce this with a
-timer (a timer cannot cancel running JavaScript). Instead, admit durable work
-quickly — dispatch and return — and rely on `notification.id` for idempotency
-rather than blocking the callback on slow operations.
+notification once after one minute. `dispatch()` returns once the message is
+durably admitted, before the agent runs, so the route answers well inside
+that window. Do not block the route on slow operations.
 
 ## Test without Intercom
 
@@ -352,8 +433,9 @@ Cover:
 - missing, malformed, and invalid signatures;
 - `ping`, selected conversation topics, and an original future topic;
 - malformed JSON, media type, declared and streamed body limits;
-- no-value, JSON, and normal `Response` results;
-- a thrown callback surfacing as `500`, and canonical instance-id round trip.
+- the empty `200` acknowledgement and a duplicate notification id that does
+  not start a second turn;
+- a thrown route error surfacing as `500`.
 
 Test the real exported client with an injected fail-closed Fetch transport in
 both Node and workerd:
@@ -398,6 +480,6 @@ When updating an existing integration, inspect and compare it against this compl
 
 ## Upgrade Guide
 
-### Version 1 — 2026-06-14
+### Version 1 — 2026-10-16
 
 Initial version.

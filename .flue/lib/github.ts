@@ -7,7 +7,7 @@
  * write-only: the agent does all reads through the `gh` CLI inside its
  * sandbox, which carries only the read-only `GITHUB_TOKEN`.
  *
- * Keeping this module unreachable from inside `session.shell` is what
+ * Keeping this module unreachable from inside the sandbox is what
  * makes the agent's prompt injection blast radius bounded. See the
  * security note in `.flue/agents/pr-redirect.ts`.
  */

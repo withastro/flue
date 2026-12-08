@@ -4,20 +4,21 @@ description: Reference for the providers config, setProvider(), model resolution
 lastReviewedAt: 2026-07-21
 ---
 
-Flue's model layer is [Pi](https://pi.dev/docs/latest/providers)'s provider protocol, unwrapped: a provider is a Pi `Provider` object, and the runtime holds one Pi `Models` registry that every model call resolves against. Flue adds three things — a build-time [`providers` config](#the-providers-config) that selects which built-ins ship, [`setProvider()`](#setprovider) to register providers at runtime, and [`cloudflareBindingProvider()`](#cloudflarebindingprovider) for Workers AI dispatch through `env.AI`. Everything else — provider objects, auth resolution, custom endpoints — is Pi's own API, used directly. For a walkthrough, see [Models — Custom providers](/docs/guide/models/#custom-providers); this page is the complete contract.
+Flue's model layer is [Pi](https://pi.dev/docs/latest/providers)'s provider protocol. A provider is a Pi `Provider` object, and the runtime holds one Pi `Models` registry that every model request resolves against. Flue adds a build-time [`providers` config](#the-providers-config) that selects which built-ins ship, [`setProvider()`](#setprovider) to register providers at runtime, and [`cloudflareBindingProvider()`](#cloudflarebindingprovider) for models served through `env.AI` and AI Gateway. Provider objects, auth resolution, and custom endpoints are Pi's own API. For a walkthrough, see [Models](/docs/guide/models/).
 
 Exports:
 
 ```ts
 import { setProvider } from '@flue/runtime';
 import {
+  type AiBinding,
   cloudflareBindingProvider,
-  type CloudflareAIBinding,
   type CloudflareBindingProviderOptions,
-} from '@flue/runtime/cloudflare/workers-ai';
-import { type CloudflareGatewayOptions } from '@flue/runtime/cloudflare';
+  type CloudflareCacheRetention,
+  type CloudflareGatewayOptions,
+} from '@flue/runtime/cloudflare';
 
-// Provider construction is Pi's API, used directly:
+// Provider construction is Pi's API:
 import { createProvider, envApiKeyAuth } from '@earendil-works/pi-ai';
 import { anthropicProvider } from '@earendil-works/pi-ai/providers/anthropic';
 ```
@@ -29,13 +30,13 @@ import { anthropicProvider } from '@earendil-works/pi-ai/providers/anthropic';
 flue({ providers: ['anthropic', 'openai'] });
 ```
 
-Selects which providers the generated server entry registers, by provider ID. Each entry maps to a `@earendil-works/pi-ai/providers/<id>` factory import in the generated entry — except `'cloudflare'`, which selects Flue's own [Workers AI binding provider](#cloudflarebindingprovider) — so only the listed providers (their catalogs and lazily-loaded protocol implementations) ship in the build.
+Selects which providers the generated server entry registers, by provider ID. Each entry maps to a `@earendil-works/pi-ai/providers/<id>` factory import in the generated entry, except `'cloudflare'`, which selects Flue's [Workers AI binding provider](#cloudflarebindingprovider). Only the listed providers ship in the build.
 
-- **Omitted: every built-in registers**, the Workers AI binding provider included on the Cloudflare target. The default preserves zero-config resolution — any `'provider/model-id'` specifier from Pi's catalog works, with credentials from the provider's environment variables (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, ...).
-- **Set: the list is exhaustive.** A specifier naming an unlisted provider fails at [model resolution](#model-resolution), and on the Cloudflare target the binding provider is registered only when the list names `'cloudflare'`. Naming `'cloudflare'` on the Node target is a config error (the binding only exists on Workers). Custom providers are unaffected — register those with [`setProvider()`](#setprovider).
-- **An unknown ID fails the build.** The generated import `@earendil-works/pi-ai/providers/<id>` does not resolve, and the build error names it.
-- **User registrations win.** The generated registrations skip any provider ID already registered, so a `setProvider()` in `app.ts` overrides a listed built-in regardless of module evaluation order.
-- **[`flue run`](/docs/cli/run/) ignores the list.** It loads only the agent module — no `app.ts`, no generated entry — and always registers the full built-in set. The narrowing is a server-build concern.
+- Omitted, every Pi built-in registers, plus the Workers AI binding provider on the Cloudflare target. Any `'provider/model-id'` specifier from Pi's catalog resolves, with credentials from the provider's environment variables (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, ...).
+- Set, the list is exhaustive. A specifier naming an unlisted provider fails at [model resolution](#model-resolution). On the Cloudflare target the binding provider is registered only when the list names `'cloudflare'`. Naming `'cloudflare'` on the Node target is a config error. Custom providers registered with [`setProvider()`](#setprovider) are unaffected.
+- An ID Pi does not ship fails the build: the generated import does not resolve. A module that does not export exactly one `*Provider` factory, or whose factory returns another ID, throws at server start.
+- The generated registrations skip any provider ID already registered, so a `setProvider()` in `app.ts` wins over a listed built-in regardless of module evaluation order.
+- [`flue run`](/docs/cli/run/) ignores the list and registers every built-in. [`start()`](/docs/reference/agent-api/#start) takes its own `providers` option.
 
 The same field is accepted in `flue.config.ts`; inline plugin options win per field. See [Configuration](/docs/reference/configuration/#providers).
 
@@ -45,10 +46,10 @@ The same field is accepted in `flue.config.ts`; inline plugin options win per fi
 function setProvider(provider: Provider): void;
 ```
 
-Registers a Pi `Provider` with the runtime, keyed by `provider.id`: after `setProvider(p)` with `p.id === 'acme'`, the specifier `'acme/some-model'` resolves through it. Accepts any `Provider` — a built-in factory (`anthropicProvider()`), [`createProvider(...)`](https://pi.dev/docs/latest/providers#custom-providers) for custom endpoints, [`cloudflareBindingProvider(...)`](#cloudflarebindingprovider), or a faux provider's `.provider` in tests.
+Registers a Pi `Provider` with the runtime, keyed by `provider.id`. After `setProvider(p)` with `p.id === 'acme'`, the specifier `'acme/some-model'` resolves through it. Accepts any `Provider`: a built-in factory (`anthropicProvider()`), [`createProvider(...)`](https://pi.dev/docs/latest/providers#custom-providers) for custom endpoints, [`cloudflareBindingProvider(...)`](#cloudflarebindingprovider), or a faux provider's `.provider` in tests.
 
 ```ts
-import { createProvider, envApiKeyAuth } from '@earendil-works/pi-ai';
+import { createProvider } from '@earendil-works/pi-ai';
 import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completions.lazy';
 import { setProvider } from '@flue/runtime';
 
@@ -62,24 +63,22 @@ setProvider(
 );
 ```
 
-Behavior:
-
-- **Each call replaces the ID's previous provider.** Calls do not accumulate or merge; the latest `setProvider()` for an ID wins, including over the generated entry's built-in registrations (which skip already-registered IDs).
-- **The registry is module-scoped and in-memory.** Call `setProvider()` at module top level, before any agent runs. On the Node.js target one process hosts all agents, so a registration in `app.ts` covers everything. On the Cloudflare target each agent conversation runs in its own Durable Object isolate; `app.ts` is evaluated in every isolate, so top-level registrations apply everywhere. [`flue run`](/docs/cli/run/) loads only the agent module, never `app.ts` — put the registration in the agent module when it must also apply there.
-- **Registration is declarative and deferred.** The call performs no network I/O and no credential validation; a wrong endpoint or key surfaces as a provider error on the first model request. There is no public unregister function.
-- **Credentials resolve through the provider's own `auth`.** Built-in factories carry Pi's environment-variable resolution (`envApiKeyAuth`); custom providers declare their own resolver — a fixed key, an env read, or a dynamic exchange. Flue adds no credential layer on top. See [Pi — Authentication](https://pi.dev/docs/latest/providers#authentication).
+- Each call replaces the ID's previous provider. The latest `setProvider()` for an ID wins, including over the generated entry's built-in registrations.
+- The registry is module-scoped and in memory. Call `setProvider()` at module top level, before any agent runs. On Node one process hosts every agent, so a registration in `app.ts` covers all of them. On Cloudflare each agent instance runs in its own Durable Object, and `app.ts` is evaluated in every isolate. [`flue run`](/docs/cli/run/) loads only the agent module, never `app.ts`; a registration that must apply there belongs in the agent module.
+- The call performs no network I/O and no credential validation. A wrong endpoint or key surfaces as a model error on the first request. There is no unregister function.
+- Credentials resolve through the provider's own `auth`. Built-in factories read environment variables (`envApiKeyAuth`); custom providers declare their own resolver. See [Pi Authentication](https://pi.dev/docs/latest/providers#authentication).
 
 ## Model resolution
 
-A model specifier is `'provider-id/model-id'`, split at the first `/`. Resolution happens per model call, against the live registry:
+A model specifier is `'provider-id/model-id'`, split at the first `/`. Admission resolves the [`useModel()`](/docs/reference/agent-hooks-api/#usemodel) specifier on every delivery, and `harness.prompt()` and subagents resolve theirs per call, against the live registry:
 
-1. The provider ID must be registered — via the [`providers` config](#the-providers-config) defaults or [`setProvider()`](#setprovider). Unknown provider IDs throw, naming the registered IDs and both registration paths.
-2. The model ID must be one the provider declares (`provider.getModels()`). Unknown model IDs throw, listing the declared IDs.
-3. Exception: a provider carrying a dynamic-model template — [`cloudflareBindingProvider()`](#cloudflarebindingprovider) is the only one Flue ships — resolves undeclared model IDs with zero metadata: `reasoning: false` (a forwarded `thinkingLevel` is dropped), `input: ['text']` (image blocks are replaced with an `"(image omitted)"` placeholder), `contextWindow: 0` (unknown — threshold [compaction](/docs/guide/models/#compaction) cannot engage), `maxTokens: 0`, and all-zero cost. A gateway-vendor ID (`anthropic/…`, `openai/…`) hitting this fallback logs a one-time-per-ID warning naming the model and the degradation — the usual fix is a newer pi-ai whose gateway catalog knows the model; `@cf/…` IDs resolve this way silently, since their wire format needs no catalog entry.
+1. A specifier without `/`, or with an empty model ID (`'acme/'`), throws.
+2. The provider ID must be registered. An unknown ID throws, listing the registered IDs.
+3. A model ID the provider declares resolves to its `Model`.
+4. A provider carrying a dynamic-model template resolves any other ID with zero metadata. [`cloudflareBindingProvider()`](#cloudflarebindingprovider) is the only such provider Flue ships. The synthesized model has `reasoning: false`, `input: ['text']`, `contextWindow: 0`, `maxTokens: 0`, and zero cost, which mean unknown, not free or unbounded. The first synthesis in a process logs a warning.
+5. Any other model ID throws, listing up to 8 declared IDs. Model IDs match exactly: `claude-sonnet-4-6` does not resolve to a declared `claude-sonnet-4.6`.
 
-Resolution failures throw plain `Error`s (not `FlueError` categories), raised when the model call resolves the specifier. A specifier with no `/`, or with an empty model ID (`'acme/'`), is invalid.
-
-Model metadata — context window, cost, reasoning capability, input modalities, per-model headers — lives on the `Model` objects the provider declares. To override metadata for a built-in provider, register a replacement provider whose models carry the values you need (see [Models — Custom providers](/docs/guide/models/#custom-providers)); there is no separate override surface.
+Resolution failures are plain `Error`s. Model metadata (context window, cost, reasoning capability, input modalities, headers) lives on the `Model` objects the provider declares. To change metadata for a built-in, register a replacement provider whose models carry the values.
 
 ## `cloudflareBindingProvider()`
 
@@ -87,25 +86,43 @@ Model metadata — context window, cost, reasoning capability, input modalities,
 function cloudflareBindingProvider(options: CloudflareBindingProviderOptions): Provider;
 
 interface CloudflareBindingProviderOptions {
-  binding: CloudflareAIBinding; // env.AI
-  gateway?: CloudflareGatewayOptions | false;
-  streamIdleTimeoutMs?: number;
+  binding: AiBinding;
+  gateway?: CloudflareGatewayOptions;
+  cacheRetention?: CloudflareCacheRetention;
 }
+
+type CloudflareCacheRetention = 'none' | 'short' | 'long';
 ```
 
-Builds the `cloudflare` provider: Pi models dispatched through a [Workers AI binding](https://developers.cloudflare.com/workers-ai/)'s `run(modelId, payload, options)` in-process — no `baseUrl`, no `apiKey`, no HTTP endpoint. The binding and resolved gateway options are captured in the provider's closure. Exported from its own subpath, `@flue/runtime/cloudflare/workers-ai`: importing the factory is what puts the binding dispatch code in a build, so it deliberately does not ride along with the `@flue/runtime/cloudflare` barrel.
+Builds the provider with ID `cloudflare`: Pi models served through a [Workers AI binding](https://developers.cloudflare.com/workers-ai/) and [AI Gateway](https://developers.cloudflare.com/ai-gateway/), with no API key. Exported from `@flue/runtime/cloudflare`.
 
-- `binding` — the captured `env.AI` reference.
-- `gateway` — [AI Gateway](https://developers.cloudflare.com/ai-gateway/) routing for every `run` call through this provider. Tri-state: omitted routes through Cloudflare's default AI Gateway (the options object `{ id: 'default' }`, which the binding provisions on demand for the account); a [`CloudflareGatewayOptions`](#cloudflaregatewayoptions) object replaces the default; `false` opts out — no gateway option is passed to `run`.
-- `streamIdleTimeoutMs` — cap on how long a model stream may go without delivering a byte before the request fails as a retryable interruption, which the turn retries under the transient-error budget. Defaults to five minutes — generous, because a long-thinking model can be legitimately silent when neither keepalives nor reasoning deltas stream. `0` disables the guard.
+- `binding` — the `env.AI` binding.
+- `gateway` — the AI Gateway every request routes through. Omitted, requests use the account's default gateway, `{ id: 'default' }`, which the binding creates on demand. A [`CloudflareGatewayOptions`](#cloudflaregatewayoptions) object names another gateway and sets its options.
+- `cacheRetention` — Anthropic prompt caching for `anthropic/…` models. `'none'` (default) sends no `cache_control` markers. `'short'` caches with the 5-minute TTL. `'long'` requests the 1-hour TTL where the model supports it.
 
-Behavior:
+Registration on the Cloudflare target: when the [`providers` config](#the-providers-config) is omitted or names `'cloudflare'`, the generated Worker entry runs `setProvider(cloudflareBindingProvider({ binding: env.AI }))` unless a `cloudflare` provider is already registered. `app.ts` evaluates before that registration, so a user registration with other options wins. A `providers` list without `'cloudflare'` emits neither the registration nor the import.
 
-- **Registration on the Cloudflare target.** When the [`providers` config](#the-providers-config) is omitted or names `'cloudflare'`, the generated Worker entry runs `setProvider(cloudflareBindingProvider({ binding: env.AI }))` — unless a provider with the `cloudflare` ID is already registered. `app.ts` imports are hoisted above the generated entry's body, so a user registration always wins; this is how a project targets a named gateway, tunes caching, or opts out. A `providers` list without `'cloudflare'` emits neither the registration nor the import. See [Models — Cloudflare Workers AI](/docs/guide/models/#cloudflare-workers-ai-cloudflare-only) and the [Cloudflare target guide](/docs/guide/cloudflare-target/#workers-ai-and-ai-gateway).
-- **Metadata hydration.** The provider declares Pi's `cloudflare-workers-ai` catalog, re-tagged onto the `cloudflare` ID, and joins in Pi's `cloudflare-ai-gateway` catalog: a gateway entry's bare model ID is prefixed with the vendor from its gateway URL path segment (`gpt-5.6-terra` → `openai/gpt-5.6-terra`, matching how the binding addresses it), so gateway models carry their real context window, cost, reasoning capability (`thinkingLevelMap`), input modalities, and wire-format `api`. Gateway `/compat` entries are skipped — they alias `@cf/…` IDs the Workers AI catalog already declares. Any other ID still resolves — the binding accepts arbitrary model IDs — with the zero-metadata defaults from [Model resolution](#model-resolution).
-- **Wire format.** Dispatch picks a serialization per model: the hydrated catalog's `api` first; for IDs no catalog knows, the vendor prefix (`anthropic/…` → Anthropic Messages, `openai/…` → OpenAI Responses); and the OpenAI-compatible chat-completions shape for `@cf/…` IDs and unknown vendors. The Responses branch delegates protocol handling to pi-ai's exported primitives, maps reasoning effort through the model's catalog `thinkingLevelMap`, and requests encrypted reasoning content for stateless replay. A model whose catalog `api` has no binding branch produces an explicit stream error rather than a silently wrong payload. Every shape goes through `binding.run` with `returnRawResponse: true` and the resolved `gateway` option; the request body carries no `model` field — the `run()` argument names the target.
-- **Failures.** Non-OK binding responses throw `CloudflareAIBindingError` (`type: 'cloudflare_ai_binding_error'`), exported from `@flue/runtime/cloudflare`; a 413 additionally carries `meta.reason: 'request_too_large'` and triggers compaction recovery. See [Errors — `CloudflareAIBindingError`](/docs/reference/errors/#cloudflareaibindingerror).
-- **Node import safety.** The factory and its types are importable on Node.js (the binding shape is structural); only calling a model through it requires a real binding.
+Model catalog:
+
+- The provider declares Pi's `cloudflare-workers-ai` catalog (`@cf/…` IDs) under the `cloudflare` ID.
+- It also declares Pi's `cloudflare-ai-gateway` catalog, with each bare model ID prefixed by the vendor from its gateway URL (`gpt-5.6-terra` becomes `openai/gpt-5.6-terra`). Gateway `/compat` entries are skipped.
+- Catalog models carry their catalog context window, cost, reasoning levels, input modalities, and wire format. Usage reports cost from the catalog price, Workers AI models included.
+- Any other ID resolves with zero metadata through the dynamic-model template ([Model resolution](#model-resolution), step 4).
+
+Transport:
+
+- Each model's `baseUrl` is the gateway route the binding serves, `https://workers-binding.ai/ai-gateway/gateways/{id}/{vendor}`: `workers-ai/v1` for `@cf/…` models, the vendor (`anthropic`, `openai`) for gateway models. An uncatalogued ID with a vendor prefix goes to the gateway's `compat` endpoint.
+- Requests stream through Pi's own API implementations (OpenAI chat completions, OpenAI Responses, Anthropic Messages) with Pi's `createAiBindingFetch(env.AI)` as the request `fetch`. The request body's `model` is the vendor's own ID (`claude-haiku-4-5` for `anthropic/claude-haiku-4-5`).
+- Gateway options travel as `cf-aig-*` headers. A request header from the stream options wins over the provider's; an `x-api-key` or `Authorization` header passes a provider key to AI Gateway for that request.
+- The message's diagnostics carry the response's `cf-aig-log-id` under the `flue:provider_response` type, for looking the request up in the gateway logs.
+
+Failures:
+
+- Pi formats a failed response as the assistant message's `errorMessage`. A Workers AI 413 ("exceeded this model context window limit") classifies as a context overflow, which compacts and retries once.
+- A stream that goes without delivering a byte for longer than the stream options' `timeoutMs` (set with `useModel(model, { stream: { timeoutMs } })`, default 300000, 5 minutes) fails with `Model stream timed out: no data received for <n>s`, which Pi's generation retry retries.
+- Pi's retry policy decides retries from the error message; see [Model requests](/docs/reference/agent-behavior/#model-requests).
+
+The factory and its types import on Node.js; only a model request through it needs a real binding.
 
 ## `CloudflareGatewayOptions`
 
@@ -122,49 +139,24 @@ interface CloudflareGatewayOptions {
 }
 ```
 
-AI Gateway options applied to every `binding.run(...)` call routed through a [`cloudflareBindingProvider()`](#cloudflarebindingprovider). The shape mirrors [Cloudflare's Worker binding methods documentation](https://developers.cloudflare.com/ai-gateway/integrations/worker-binding-methods/), which defines each field's provider-side semantics; every field except `requestTimeoutMs` is forwarded verbatim in the `gateway` option. Exported from `@flue/runtime/cloudflare`.
+AI Gateway options for every request of a [`cloudflareBindingProvider()`](#cloudflarebindingprovider). Exported from `@flue/runtime/cloudflare`. `id` names the gateway in the request path; every other field is sent as the [AI Gateway header](https://developers.cloudflare.com/ai-gateway/glossary/) that defines its semantics.
 
-- `id` — the AI Gateway ID (slug) to route through. Required whenever gateway options are specified.
-- `skipCache` — bypass the gateway cache for the request.
-- `cacheTtl` — cache TTL override, in seconds.
-- `cacheKey` — cache key override.
-- `metadata` — arbitrary metadata surfaced on the gateway log entry.
-- `collectLog` — force collecting (or not collecting) request logs.
-- `eventId` — custom event ID for log correlation.
-- `requestTimeoutMs` — gateway-enforced bound, in milliseconds, on the time to the first part of the response (not total duration — pair with [`streamIdleTimeoutMs`](#cloudflarebindingprovider) for mid-stream stalls). The binding has no equivalent field, so this is emitted as the `cf-aig-request-timeout` header on the request rather than forwarded in the `gateway` option.
+- `id` — the AI Gateway ID. Required.
+- `skipCache` — bypass the gateway cache (`cf-aig-skip-cache`).
+- `cacheTtl` — cache TTL, in seconds (`cf-aig-cache-ttl`).
+- `cacheKey` — cache key override (`cf-aig-cache-key`).
+- `metadata` — metadata recorded on the gateway log entry, at most five entries (`cf-aig-metadata`).
+- `collectLog` — whether the gateway collects the request log (`cf-aig-collect-log`).
+- `eventId` — custom event ID for log correlation (`cf-aig-event-id`).
+- `requestTimeoutMs` — gateway-enforced bound on the time to the first part of the response, in milliseconds (`cf-aig-request-timeout`). The stream options' `timeoutMs` bounds mid-stream stalls.
 
-## `CloudflareAIBinding`
+## `AiBinding`
 
 ```ts
-interface CloudflareAIBinding {
-  run(
-    modelId: string,
-    inputs: Record<string, unknown>,
-    options?: Record<string, unknown>,
-  ): Promise<Response | Record<string, unknown>>;
+interface AiBinding {
+  aiGatewayLogId: string | null;
+  fetch?(input: Request | string | URL, init?: RequestInit): Promise<Response>;
 }
 ```
 
-The minimal structural shape of a Workers AI binding, exported from `@flue/runtime/cloudflare`. It is deliberately structural — not Cloudflare's `Ai` type — so the factory stays importable on Node.js. Pass the real `env.AI` binding as [`CloudflareBindingProviderOptions`](#cloudflarebindingprovider)' `binding`.
-
-## Provider telemetry
-
-[Model-turn observability events](/docs/reference/events/#turn_start-turn_request-turn-turn_messages) (`turn_request.request` and `turn.request`) identify the provider with a fixed normalization of the provider ID to observability conventions (`ModelRequestInfo.providerName`); IDs outside the table pass through unchanged. The reported server host and port are parsed from the resolved model's `baseUrl`.
-
-| Provider ID                   | `providerName`    |
-| ----------------------------- | ----------------- |
-| `amazon-bedrock`              | `aws.bedrock`     |
-| `azure`                       | `azure.ai.openai` |
-| `google`                      | `gcp.gemini`      |
-| `google-vertex`               | `gcp.vertex_ai`   |
-| `mistral`                     | `mistral_ai`      |
-| `moonshotai`, `moonshotai-cn` | `moonshot_ai`     |
-| `xai`                         | `x_ai`            |
-
-The same events always report the provider ID unmodified as `ModelRequestInfo.providerId`.
-
-## What registration does not change
-
-- **Pi's catalog itself.** A registration shadows one provider ID at resolution time; it never adds, removes, or edits catalog entries.
-- **Anything durable.** Registrations live in process memory for the current module scope. They are not persisted, not shared across processes or isolates, and rebuilt from module top-level code on every boot.
-- **Earlier registrations of other provider IDs.** Each call affects exactly one provider ID.
+Pi's structural shape of a Workers AI binding, re-exported from `@flue/runtime/cloudflare`. It is structural, not Cloudflare's `Ai` type, so the factory imports on Node.js. Pass `env.AI`; a binding without `fetch` fails each model request.

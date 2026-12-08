@@ -12,7 +12,7 @@ Flue has few required conventions for file and folder layout. The examples below
 my-project/
 ├─ src/                  # Source directory
 │  ├─ app.ts             # Server and router entrypoint (required)
-│  ├─ db.ts              # Database configuration (optional)
+│  ├─ db.ts              # Instance storage for Node.js (optional)
 │  ├─ cloudflare.ts      # Cloudflare-specific entrypoint (optional)
 │  ├─ agent.ts
 │  ├─ skills/...
@@ -30,7 +30,7 @@ my-project/
 my-project/
 ├─ src/                  # Source directory
 │  ├─ app.ts             # Server and router entrypoint (required)
-│  ├─ db.ts              # Database configuration (optional)
+│  ├─ db.ts              # Instance storage for Node.js (optional)
 │  ├─ cloudflare.ts      # Cloudflare-specific entrypoint (optional)
 │  └─ agents/
 │     ├─ support-agent/
@@ -48,23 +48,23 @@ my-project/
 
 ## Top-level files
 
-| Path                                                                                    | Purpose                                                |
-| --------------------------------------------------------------------------------------- | ------------------------------------------------------ |
-| [`flue.config.ts`](/docs/reference/configuration/)                                      | Flue project configuration. Optional.                  |
-| [`vite.config.ts`](/docs/guide/deploy/)                                                 | Vite build & dev server configuration. Optional.       |
-| [`src/app.ts`](/docs/guide/routing/)                                                    | Application route map and server entrypoint. Required. |
-| [`src/db.ts`](/docs/guide/database/)                                                    | Database configuration. Optional.                      |
-| [`src/cloudflare.ts`](/docs/guide/cloudflare-target/#extending-cloudflarets-entrypoint) | Cloudflare entrypoint configuration. Optional.         |
+| Path                                                                              | Purpose                                                |
+| --------------------------------------------------------------------------------- | ------------------------------------------------------ |
+| [`flue.config.ts`](/docs/reference/configuration/)                                | Flue project configuration. Optional.                  |
+| [`vite.config.ts`](/docs/guide/deploy/)                                           | Vite build & dev server configuration. Optional.       |
+| [`src/app.ts`](/docs/guide/routing/)                                              | Application route map and server entrypoint. Required. |
+| [`src/db.ts`](/docs/guide/database/)                                              | Agent instance storage on Node.js. Optional.           |
+| [`src/cloudflare.ts`](/docs/guide/cloudflare-target/#the-cloudflarets-entrypoint) | Cloudflare entrypoint configuration. Optional.         |
 
 ## Source directory
 
 `src/` is the canonical source directory for new Flue projects. When integrating Flue into another application or maintaining an existing layout, authored modules may instead live in `.flue/` or at the project root. Flue selects one source directory in this order:
 
-1. `.flue/` — A self-contained Flue source area inside a larger application.
-2. `src/` **(Recommended)** — The recommended layout for new projects.
-3. The project root — A compact layout for small dedicated projects.
+1. `.flue/`: a self-contained Flue source area inside a larger application.
+2. `src/` **(Recommended)**: the recommended layout for new projects.
+3. The project root: a compact layout for small dedicated projects.
 
-The first matching directory wins. Flue does not merge layouts: when `.flue/` exists, `app.ts`, `db.ts`, `cloudflare.ts`, and the `'use agent'` scan are resolved from it, not from `src/` or the project root. Authored modules may still import ordinary supporting code from elsewhere in the project.
+The first matching directory wins. Flue does not merge layouts: when `.flue/` exists, `app.ts`, `db.ts`, `cloudflare.ts`, and the `'use agent'` scan are resolved from it, and `src/` and the project root are ignored. Authored modules may still import ordinary supporting code from elsewhere in the project.
 
 Entry module paths (`app.ts`, `db.ts`, `cloudflare.ts`) can be configured explicitly in your `flue.config.ts` file. See [Configuration](/docs/reference/configuration/) for more details.
 

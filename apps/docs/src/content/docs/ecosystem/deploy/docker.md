@@ -6,7 +6,7 @@ lastReviewedAt: 2026-07-21
 
 Package the Flue Node.js build as a container image that runs on any platform that takes one. For the underlying build and runtime behavior, see [Deploy Agents on Node.js](/docs/ecosystem/deploy/node/).
 
-Flue's Node target is a long-running HTTP server, not a function. The container must stay up to hold agent sessions and serve streamed responses; deploy it as a service, not a scale-to-zero invocation.
+Flue's Node target is a long-running HTTP server, not a function. The container must stay up to serve agent instances and streamed responses; deploy it as a service, not a scale-to-zero invocation.
 
 ## Dockerfile
 
@@ -60,30 +60,25 @@ docker run --init -p 8080:8080 \
 
 ## Persistence
 
-Without a `db.ts` adapter the server keeps canonical agent conversations, attachments, and accepted submissions in process-local memory, so a restart or redeploy loses them. Add a Postgres-backed [`PersistenceAdapter`](/docs/guide/database/) for replacement recovery. Multiple replicas must still route each agent instance to one live owner; shared storage does not enable active-active same-instance execution:
+Without a `db.ts`, the server keeps agent instances in process memory, so a restart or redeploy loses them. To keep instances across restarts, export a file-backed storage from `db.ts` and mount a volume at its directory:
 
-```typescript title="src/db.ts (abridged)"
-import { postgres } from '@flue/postgres';
-import { Pool } from 'pg';
+```typescript title="src/db.ts"
+import { sqlite } from '@flue/runtime/node';
 
-const pool = new Pool({ connectionString: process.env.DATABASE_URL });
-
-export default postgres({
-  query: async (text, params) => (await pool.query(text, params)).rows,
-  transaction: async (fn) => {
-    /* one checked-out client per transaction; see the Postgres guide */
-  },
-  close: () => pool.end(),
-});
+export default sqlite('/data/flue');
 ```
 
-Flue discovers `db.ts` at build time and wires it into the generated server. Provide `DATABASE_URL` as an environment variable like any other secret. See [Postgres](/docs/ecosystem/databases/postgres/) for the full bring-your-own-driver runner.
+```bash
+docker run --init -p 8080:8080 -v flue-data:/data -e ANTHROPIC_API_KEY=sk-... flue-agents
+```
+
+`sqlite(directory)` writes one SQLite file per agent instance, so the `node` user needs write access to the mounted directory. For a hosted database, `flue add database <url>` builds a custom storage for that backend. Each agent instance has one live owner process at a time: run one container per volume, or route every request for an instance to the same container. See [Database](/docs/guide/database/).
 
 ## Health and streaming
 
 Flue does not generate a health endpoint. If your platform health-checks the container, define the route it expects (commonly `/health`) in your `app.ts`.
 
-Agent conversations use long-lived `GET` reads on the conversation URL (long-poll/SSE). Ensure the platform's request and idle-connection timeouts allow them. Message admission returns `streamUrl`, `offset`, and `submissionId`; clients can reconnect and resume the conversation stream from an offset. See [Streaming Protocol](/docs/reference/streaming-protocol/).
+Clients observe a conversation with a long-lived `GET` on the instance URL that streams Server-Sent Events, and wait for replies with `GET` requests on the submission URL that hold open for up to 30 seconds. Ensure the platform's request and idle-connection timeouts allow them. A client that reconnects receives a fresh snapshot of the conversation before new events. See [HTTP Protocol](/docs/reference/http-protocol/).
 
 ## References
 

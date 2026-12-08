@@ -15,7 +15,7 @@ import { openIssue, searchCode } from '../tools/github.ts';
 // real work, complete with virtual, local, or remote container sandbox.
 export function Triage() {
   useModel('anthropic/claude-sonnet-4-6');
-  useSandbox(local());
+  useSandbox(() => local(), []);
   useSkill(triage);
   useSkill(verify);
   useTool(openIssue);
@@ -50,7 +50,7 @@ Build agents that can safely take action, maintain continuity, and connect to th
 - **[Tools](https://flueframework.com/docs/guide/tools/)** — Give agents typed actions for calling APIs, querying data, and making controlled changes through your application.
 - **[Skills](https://flueframework.com/docs/guide/skills/)** — Package reusable expertise and workflows that agents can load whenever a task needs specialized guidance.
 - **[MCP Servers](https://flueframework.com/docs/guide/tools/#connect-mcp-tools)** — Connect agents to authenticated tools and services through the open Model Context Protocol ecosystem.
-- **[Observability](https://flueframework.com/docs/guide/observability/)** — Monitor your agents and export telemetry with [OpenTelemetry](https://flueframework.com/docs/ecosystem/tooling/opentelemetry/), [Braintrust](https://flueframework.com/docs/ecosystem/tooling/braintrust/), [Sentry](https://flueframework.com/docs/ecosystem/tooling/sentry/), or your own observer.
+- **[Observability](https://flueframework.com/docs/guide/observability/)** — Report background failures to your error tracker, read agent logs, and track token usage and cost per conversation.
 - **[Channels](https://flueframework.com/docs/guide/channels/)** — Receive verified events from Slack, Teams, Discord, GitHub, and more.
 
 ## Deploy Anywhere

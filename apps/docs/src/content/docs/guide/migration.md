@@ -1,346 +1,497 @@
 ---
 title: Migration Guide
-description: Upgrade an application from Flue 1.0.0-beta.x to v2.0.0 — build, routing, agents, tools, workflows, SDK, and deployment.
+description: Upgrade a Flue 2 application to Flue 3, covering storage, tools, sandboxes, channels, the SDK and wire protocol, and Cloudflare deployments.
 lastReviewedAt: 2026-07-23
 ---
 
-This guide migrates a Flue codebase from `1.0.0-beta.9` to Flue 2. It is written for working beta applications: every section pairs the beta API with its replacement, and the [checklist](#migration-checklist) at the end orders the work.
+Flue 3 runs every agent instance on [Pi Durable](https://github.com/earendil-works/pi/tree/main/packages/durable), the durable runtime of the Pi agent harness. Agent functions, hooks, routing, and `dispatch(...)` keep their shape, while storage, sandboxes, the client protocol, and the Cloudflare build change to match Pi.
 
-The release is a breaking version upgrade and major redesign of core internal architecture. Five conceptual changes drive the upgrade:
+This guide covers each change from Flue 2, with the Flue 2 code next to its Flue 3 replacement, and ends with a [checklist](#migration-checklist). Read [Durability](/docs/guide/durability/) and [Database](/docs/guide/database/) first for the model the changes follow.
 
-- `flue build` / `flue dev` CLI commands — replaced by [Vite](/docs/guide/deploy/) with the `flue()` plugin; `vite dev` and `vite build` are the only commands.
-- The auto-mounted `flue()` router and discovery by directory — replaced by [explicit routing](/docs/guide/routing/) in `app.ts`; the [`'use agent'` scan](/docs/guide/building-agents/#use-agent-directive) registers agents.
-- `defineAgent(async initializer => config)` with a config bag — the agent **is** the function now: an exported capitalized agent function composing behavior with [Agent Hooks](/docs/reference/agent-hooks-api/); `defineAgent` is gone entirely.
-- Workflows (`defineWorkflow`, `invoke()`, runs, run events) — removed. Use awaited [`init()` handles](/docs/guide/building-agents/#standalone-scripts), [durable tools](/docs/guide/tools/#durable-tools), or your own orchestrator. See [Workflows](/docs/guide/workflows/).
-- The deployment-wide SDK client (`client.agents.*`, `client.workflows.*`) — replaced by the [Flue Agent SDK's conversation-scoped client](/docs/sdk/create-flue-client/): one client per conversation URL.
+## Flue 2 data is not carried over
 
-This guide maps old code onto new APIs; it does not teach the new APIs. Read [Agents](/docs/guide/building-agents/), [Agent Hooks](/docs/guide/agent-hooks/), [Routing](/docs/guide/routing/), and [Workflows](/docs/guide/workflows/) first — the sections below assume you know what the replacements are and only cover what to change.
+Flue 3 stores instances in Pi Durable's storage format and reads nothing written by Flue 2. Conversations, pending submissions, persistent state, and initial data from a Flue 2 deployment are not visible after the upgrade, and there is no import path.
 
-## Before you start: persisted state resets
+- If Flue 2 conversations are disposable, deploy Flue 3 with fresh storage. Instances start empty on first contact.
+- If you need data from them, export it through your Flue 2 application before upgrading, for example by reading each conversation with the Flue 2 SDK's `history()`, and re-seed it in Flue 3 through `initialData` or your own database.
 
-The current release stores Flue schema **version 8**; the beta stored version 5. Pre-1.0 persisted schemas are **reset-only** — the runtime rejects an older database before any application code runs, and there is no in-place migration.
+On Node.js, point `db.ts` at a new location. On Cloudflare, see [Cloudflare deployments](#cloudflare-deployments) for retiring the Flue 2 Durable Objects.
 
-- If beta conversation state is disposable, plan a drained deployment: retire the old agents (on Cloudflare, with `deleted_classes` migrations) and create fresh ones. Application data that shares an agent's storage (a `base`/`wrap` DO extension, values written beside Flue's tables) is deleted with it — export anything you need first.
-- If beta state must survive, export it through the beta application _before_ upgrading, and re-seed after.
+## Storage and `db.ts`
 
-Everything else in this guide can be staged; this one is a hard boundary.
+`db.ts` now default-exports a storage that opens one Pi storage per agent instance. The Flue 2 database packages, `@flue/postgres`, `@flue/libsql`, `@flue/mysql`, `@flue/mongodb`, and `@flue/redis`, are removed, along with their blueprints.
 
-## Build and dev commands
+The built-in `sqlite()` storage takes a **directory** and keeps one SQLite file per instance:
 
-`flue build` and `flue dev` are removed. A Flue application is now a Vite project: add `vite`, `@flue/vite`, and `hono` as dependencies (and on Cloudflare, `@cloudflare/vite-plugin`) and author `vite.config.ts` — `flue()` must come **before** `cloudflare()`:
+```ts title="src/db.ts"
+// Flue 2
+import { sqlite } from '@flue/runtime/node';
+export default sqlite('./data/flue.db');
 
-```ts title="vite.config.ts"
-import { cloudflare } from '@cloudflare/vite-plugin'; // Cloudflare target only
-import { flue } from '@flue/vite';
-import { defineConfig } from 'vite';
-
-export default defineConfig({
-  plugins: [flue(), cloudflare()],
-});
+// Flue 3
+import { sqlite } from '@flue/runtime/node';
+export default sqlite('./data/agents');
 ```
 
-- `flue dev` — now `vite dev` (the dev server moves from port 3583 to Vite's 5173).
-- `flue build` — now `vite build`; on Node, then `node dist/server.mjs` as before.
-- Target selection via `--target` — now auto-detected from the plugin array, or set `target` in `flue.config.ts`.
+`@flue/runtime/node` also exports `jsonl(directory)` and `memory()`. Without a `db.ts`, a built server keeps instances in memory, as before. `vite dev` now uses `node_modules/.cache/flue/dev-storage` and `flue run` uses `node_modules/.cache/flue/run`, so the Flue 2 `dev.db` and `run.db` cache files can be deleted.
 
-Update `package.json` scripts and every CI pipeline that builds the project. On Cloudflare the plugin generates two inputs the Cloudflare plugin consumes — `.flue-vite/` (the Worker entry) and `.flue-vite.wrangler.jsonc` (your authored `wrangler.jsonc` merged with generated bindings). Add both to `.gitignore`.
+For Postgres, libSQL, MySQL, MongoDB, Redis, or any other backend, generate a storage with the database blueprint and a link to the backend's documentation:
 
-If you have a `flue.config.ts`, two changes:
-
-- `defineConfig` now comes from `@flue/runtime/config`; the `@flue/cli/config` subpath is gone.
-- The `root` and `output` fields are retired — Vite owns both. Strict validation rejects them everywhere except `flue run`, which silently drops unknown keys — delete them.
-
-`.env` loading also changed: `vite dev` loads Vite's standard `.env` files, and `flue run` loads `.env` (pass `--env` for an alternate). Built servers never load `.env`.
-
-## Routing: the auto-router is gone
-
-The beta's `flue()` router (`app.route('/', flue())` from `@flue/runtime/routing`, or the generated default app) no longer exists. `app.ts` is now **required**, and it mounts every route explicitly:
-
-```ts title="src/app.ts (beta)"
-import { flue } from '@flue/runtime/routing';
-const app = new Hono();
-app.use('/agents/*', requireUser);
-app.route('/', flue()); // agents, workflows, channels — discovered and mounted
-export default app;
+```sh
+flue add database https://www.postgresql.org/docs/current/
 ```
 
-```ts title="src/app.ts (now)"
-import { createAgentRouter } from '@flue/runtime/routing';
-import { Hono } from 'hono';
-import { Triage } from './agents/triage.ts';
-import { channel } from './channels/slack.ts';
+The result default-exports a `FlueStorage`, an object with `open(address)` and `exists(address)`. See [Database](/docs/guide/database/#other-backends). Flue 2 adapters' `migrate()` and `connect()` boot steps have no equivalent, since storages open per instance on first contact.
 
-const app = new Hono();
-app.use('/agents/*', requireUser);
-app.route('/agents/triage', createAgentRouter(Triage)); // explicit, per agent
-app.route('/channels/slack', channel.route()); // explicit, per channel
-export default app;
+Standalone scripts pass the storage to `start({ db })` as before.
+
+## The `durability` static is removed
+
+Flue 2 agents could set per-agent attempt and timeout limits. Flue 3 has no `durability` static. Pi Durable retries transient provider errors with backoff and resumes interrupted work under one set of rules, described in [Durability](/docs/guide/durability/#what-resumes-after-an-interruption). Delete the assignment:
+
+```ts
+// Flue 2
+IssueTriage.durability = { maxAttempts: 5, timeoutMs: 7_200_000 };
+
+// Flue 3: remove the line.
 ```
 
-- `createAgentRouter(fn)` is a pure router factory serving `POST /:id`, `GET|HEAD /:id`, `POST /:id/abort`, and `GET /:id/attachments/:attachmentId` relative to the mount. URL shapes are yours — keep the old `/agents/<name>` paths if deployed clients address them.
-- **Registration comes from the [`'use agent'` scan](/docs/guide/building-agents/#use-agent-directive), not the mount.** A dispatch-only agent stays unmounted and still works; mounting registers nothing.
-- The agent-module `export const route` and `export const attachments` conventions are deleted. Per-agent middleware becomes ordinary Hono middleware registered before the mount; attachment download exists on every mounted agent.
-- The `POST /:id` body changed: `{ "message": "...", "images": [...] }` becomes a bare message object — `{ "message": { "kind": "user", "body": "..." } }` — with optional top-level `initialData` and `uid`. The `?wait` query is gone; clients follow the returned `streamUrl` or use the SDK's `wait()`.
-- Workflow routes (`POST /workflows/<name>`, `/runs/<runId>`) are gone with workflows, as are the `runs` module export and `WorkflowRouteHandler`/`WorkflowRunsHandler` types.
+Flue 3 ignores the property, so leaving it in place has no effect.
 
-## Defining an agent
+## Instance `uid` is removed
 
-The beta's async initializer returning a config bag becomes a **synchronous agent function** composing behavior with hooks, in a module marked by the `'use agent'` directive:
+One storage holds one instance, and instances are never deleted, so Flue 3 instances have no `uid`. Receipts and replies no longer carry it. The `uid` option is removed from `dispatch()`, `init()`, `@flue/sdk`, and `@flue/react`, along with `AgentInstanceExistsError` and the `--uid` and `--new` flags of `flue run`. A send to an id always creates or continues the instance. To keep a retried job from sending its message twice, give the send a `requestId`, or pass `flue run --request-id` in place of `--new`: the retry returns the original submission.
 
-```ts title="src/agents/support.ts (beta)"
-import { defineAgent } from '@flue/runtime';
+`flue run --json` prints the settled `AgentReply` plus `id` and `agent`: `{ id, agent, submissionId, requestId?, status, reason?, detail?, text, data, metadata? }`, where `status` is `done` or `unanswered`. It replaces `outcome` (`completed`, `failed`, `aborted`), `message`, and the nested `error`; scripts that read `.message` read `.text`. A setup failure prints `{ error }` with no `status`.
 
-export default defineAgent(async ({ id, env }) => ({
-  model: 'anthropic/claude-sonnet-4-6',
-  instructions: `Help with ticket ${id}.`,
-  tools: [lookupOrder],
-  skills: [refundsSkill],
-  subagents: [reviewerProfile],
-  sandbox: bash(myFactory),
-  cwd: '/workspace',
-  durability: { maxAttempts: 5 },
-}));
-```
+`flue run --data` is renamed `--initial-data`, matching `initialData` everywhere else.
 
-```ts title="src/agents/support.ts (now)"
-'use agent';
-import {
-  type AgentProps,
-  useModel,
-  useSandbox,
-  useSkill,
-  useSubagent,
-  useTool,
-} from '@flue/runtime';
+## Built-in tools
 
-export function Support({ id }: AgentProps) {
-  useModel('anthropic/claude-sonnet-4-6');
-  useSandbox(myFactory, { cwd: '/workspace' });
-  useTool(lookupOrder);
-  useSkill(refundsSkill);
-  useSubagent({ name: 'reviewer', description: '…', agent: Reviewer });
-  return `Help with ticket ${id}.`;
+The built-in sandbox tools are Pi's coding tools: `read`, `write`, `edit`, and `bash`. The Flue 2 `grep` and `glob` tools are removed, and agents search files through `bash`. Instructions or skills that name `grep` or `glob` as tools should name shell commands instead.
+
+`task`, `activate_skill`, and `read_skill_resource` appear as before when the agent has subagents or skills.
+
+## Sandbox adapters
+
+A sandbox is now Pi's `ExecutionEnv`, the environment interface Pi's coding tools run against. `SandboxFactory.createSandbox` receives `{ id }` and returns the `ExecutionEnv`.
+
+`sandboxFromDriver(driver, cwd)` and `bash(factory)` now return a **factory**, so a driver-based adapter wraps its driver inside `createSandbox`:
+
+```ts
+// Flue 2
+export function workspaces(client: ProviderClient): SandboxFactory {
+  return {
+    async createSandbox({ id }) {
+      const box = await client.findOrCreate(id);
+      return sandboxFromDriver(driverFor(box), '/workspace');
+    },
+  };
 }
-Support.durability = { maxAttempts: 5 };
+
+// Flue 3
+export function workspaces(client: ProviderClient): SandboxFactory {
+  return {
+    async createSandbox(options) {
+      const box = await client.findOrCreate(options.id);
+      return sandboxFromDriver(driverFor(box), '/workspace').createSandbox(options);
+    },
+  };
+}
 ```
 
-The agent **is** the exported function — there is no wrapper, no config bag, and no default export. Discovery no longer cares about the `src/agents/` directory: the build scans the source root for the `'use agent'` directive, and every exported capitalized function in a marked module is an agent. A converted module without the directive is silently not an agent.
+`SandboxDriver` requires `readFile`, `writeFile`, and `exec`; `stat`, `readdir`, `mkdir`, and `rm` are optional and run through `exec` when omitted. `readFile` returns the file's bytes and replaces `readFileBuffer`, and `exists` is removed: the environment answers existence checks from `stat`, so `stat` rejects a missing path with an `ENOENT` code or a `No such file or directory` message.
 
-Field-by-field:
+Copied sandbox blueprints need regenerating. Run `flue add sandbox <provider>` again and let your coding agent apply the updated guide. The [Sandboxes](/docs/ecosystem/#sandboxes) catalog lists the current blueprints. The Cloudflare Computer blueprint is removed.
 
-- `model` — now [`useModel(model, options?)`](/docs/reference/agent-hooks-api/#usemodel): **required**, exactly once per render, root render only.
-- `instructions` — now the agent function's return string; [`useInstruction()`](/docs/reference/agent-hooks-api/#useinstruction) appends more.
-- `tools` — now [`useTool()`](/docs/reference/agent-hooks-api/#usetool) per tool.
-- `skills` — now [`useSkill()`](/docs/reference/agent-hooks-api/#useskill) per skill.
-- `subagents` (profiles) — now [`useSubagent({ name, description, agent, model?, thinkingLevel? })`](/docs/reference/agent-hooks-api/#usesubagent); the delegate is an agent function, not a profile. `defineAgentProfile` is removed; `defineSubagent()` defines delegates shared across agents.
-- `thinkingLevel`, `compaction` — now `useModel(model, { thinkingLevel, compaction })`.
-- `sandbox`, `cwd` — now [`useSandbox(factory, { cwd })`](/docs/reference/agent-hooks-api/#usesandbox): at most once per render; presence may be conditional.
-- `durability` — now the `durability` static: `Support.durability = { maxAttempts: 5 }`. A static, not a hook, because the platform applies it when the function is not running; an environment-dependent policy goes in the assigned expression (`flag ? x : y`).
-- `profile` — removed; compose with custom hooks (plain functions calling hooks) instead.
-- `actions` — removed with Actions. Express reusable operations as tools ([`harness: true`](/docs/guide/tools/) for app-driven model work).
-- `description` (config) — deleted, no replacement.
-- initializer `ctx.id` — now `AgentProps`: the root agent function receives `{ id }`.
-- initializer `ctx.env` — now platform imports (`import { env } from 'cloudflare:workers'`) or `process.env`; the initializer context is gone.
-- `async` initializer — the agent function **must be synchronous**; async work moves into tools, lifecycle hooks (`useAgentStart`/`useAgentFinish`), or resource factories such as the sandbox factory's `createSandbox()`.
+In Flue 2, a factory built inline in the agent body, like `useSandbox(bash(() => new Bash()))`, was a new value at every render and replaced the sandbox each time the agent re-rendered. In Flue 3, `useSandbox(sandbox)` is static: a static sandbox can never change, and a render that passes a different factory throws. Move the factory to module scope, or use the function form, `useSandbox(() => factory, deps)`, which creates the factory again only when a dep changes, as with React's `useMemo`:
 
-Rules that have no beta equivalent, because renders repeat:
+```ts
+// Flue 2
+export function Coder({ id }: AgentProps) {
+  useSandbox(bash(() => new Bash()));
+  useSandbox(local({ cwd: `/srv/checkouts/${id}` }));
+  return 'Work in the repository.';
+}
 
-- The agent function re-renders before every model turn. **Resources** (`useTool`, `useSkill`, `useSubagent`) may be conditional — changes are announced to the model as `resources` signals — and so may `useSandbox` (a presence flip swaps the environment at the next turn boundary, announced as an `environment` signal), `usePersistentState` (its storage is keyed by name), and the **event hooks** (`useAgentStart`, `useAgentFinish`, `useResponseStart`, `useResponseFinish` — each seam runs whatever the current render declares, at-least-once). The one invariant: `useDataWriter` names must be declared identically on every render.
-- Identity is the exported function's name, or an `fn.agentName = '...'` **string-literal** static override; PascalCase and lower-kebab-case are both valid, and identities are unique per application. Renaming an agent function without an `agentName` pin is a storage-identity change; renaming the file changes nothing. The beta's filename-derived identities do not need to be preserved — beta storage cannot carry forward through the [schema reset](#before-you-start-persisted-state-resets) anyway — so pick good function names now and keep them stable.
-- If the beta agent parsed setup facts out of its conversation `id` (order numbers, channel refs), move them to creation data: declare a schema with the `initialData` static, pass `initialData` at dispatch, and read it with [`useInitialData()`](/docs/reference/agent-hooks-api/#useinitialdata).
+// Flue 3
+const scratch = bash(() => new Bash());
 
-New capabilities you will likely reach for while migrating — durable per-instance state ([`usePersistentState`](/docs/reference/agent-hooks-api/#usepersistentstate)), creation data ([`useInitialData`](/docs/reference/agent-hooks-api/#useinitialdata) + the `initialData` schema static), the delivered-message cursor ([`useDelivery`](/docs/reference/agent-hooks-api/#usedelivery)), self-dispatch ([`useDispatchMessage`](/docs/reference/agent-hooks-api/#usedispatchmessage)), client-facing data parts ([`useDataWriter`](/docs/reference/agent-hooks-api/#usedatawriter)), lifecycle seams ([`useAgentStart`](/docs/reference/agent-hooks-api/#useagentstart)/[`useAgentFinish`](/docs/reference/agent-hooks-api/#useagentfinish)), and response metadata ([`useResponseStart`/`useResponseFinish`](/docs/reference/agent-hooks-api/#useresponsestart)).
+export function Coder({ id }: AgentProps) {
+  useSandbox(scratch);
+  // or, when the factory reads render values:
+  useSandbox(() => local({ cwd: `/srv/checkouts/${id}` }), []);
+  return 'Work in the repository.';
+}
+```
 
-## Tools
+A module-scope `useSandbox(sandbox)` call needs no change. A conditional swap between module-scope factories becomes `useSandbox(() => (debugging ? repro : scratch), [debugging])`.
 
-The tool contract keeps `defineTool({ name, description, input, output, run })`, with a new return shape, one rename, and two new flags:
+The `useSandbox()` options argument and `UseSandboxOptions` are removed. Set the working directory on the factory instead: `local({ cwd })`, `cloudflareSandbox({ cwd, ... })`, or `sandboxFromDriver(driver, cwd)`.
 
-- **`run()` returns a result envelope: `{ output?, terminate? }`.** Where a tool returned a bare value, return `{ output: <value> }`. Returning a bare `string` still works — it is sugar for `{ output: <string> }` — and returning nothing is still allowed for tools without an `output` schema, but any other bare value (object, number, boolean, array, `null`) now throws at runtime with instructions to wrap it. The optional `terminate: true` sibling ends the agent's turn once the current tool batch settles — the same loop-ending contract the built-in `finish` tool uses.
-- **`run({ input })` → `run({ data })`.** The parsed-arguments field on `ToolContext` is now `data`; `signal` is unchanged, and `log` (a `FlueLogger`) and `toolCallId` are always present. The pre-beta `parameters`/`execute` markers still throw.
-- **`harness: true`** replaces session plumbing: the tool receives `harness` (`harness.prompt()` for model calls in the tool's own scratch conversation, `harness.sandbox` for the environment). `harness.session()` and `FlueSession`/`FlueSessions` are gone — `prompt()` lives directly on the harness, and `session.task()` delegation is now the model-driven `task` tool over `useSubagent` declarations. The `task` tool's `agent` parameter is required, and an unnamed task no longer clones the parent's configuration — declare `useSubagent(GeneralSubagent)` for a blank fresh-context delegate (see [Subagents](/docs/guide/subagents/#the-general-purpose-delegate)).
-- **`durable: true`** opts a tool into checkpointed execution: `run` receives `step`, side effects go through `step.do(name, fn)`, and recovery replays recorded step values instead of re-running them. This is the in-agent replacement for small workflow orchestration.
+A `tools(sandbox, options)` function on a factory is removed: an agent with a sandbox always gets Pi's `read`, `write`, `edit`, and `bash`. A same-name tool from a [`useExtension()`](/docs/reference/agent-hooks-api/#useextension) extension replaces one of them.
 
-[MCP servers](/docs/guide/mcp/) are new in this release — `useMcpConnection(...)` mounts a remote server's tools; nothing migrates.
+### `harness.sandbox` becomes `sandbox`
 
-`harness.fs` is also gone: the harness exposes [`harness.sandbox`](/docs/reference/agent-api/#harnesssandbox), a `Sandbox` carrying `exec`, the file verbs, `cwd`, and `resolvePath`. Adapters may not support every verb and may expose native accessors (for example Cloudflare Computer's `computerWorkspace(harness.sandbox)`).
+A tool reaches the sandbox by declaring `sandbox: true`, which adds a `sandbox` parameter to `run`; `harness.sandbox` is removed. `useAgentStart` and `useAgentFinish` contexts carry `sandbox` too. `sandbox` is the `ExecutionEnv` itself, and the `Sandbox` type is removed: import `ExecutionEnv` from `@flue/runtime` instead. Its methods take a Pi `Context` as their last argument and return a `Result` instead of throwing. Every tool's `run` receives that context as `context`:
 
-## Skills and markdown imports
+```ts
+// Flue 2
+harness: true,
+async run({ harness }) {
+  const config = await harness.sandbox.readFile('config.json');
+  return { output: JSON.parse(config) };
+}
 
-Import-attribute syntax (`with { type: 'skill' }` and friends) is **removed**; the specifier decides:
+// Flue 3
+sandbox: true,
+async run({ sandbox, context }) {
+  const config = await sandbox.readTextFile('config.json', context);
+  if (!config.ok) throw config.error;
+  return config.value;
+}
+```
 
-- An import that resolves to a **`SKILL.md`** packages the whole skill directory and returns a `SkillReference` for `useSkill()`.
-- Any **other `.md`** import is plain markdown text (a string), inlined at build time. To make one a skill, pass it through `defineSkill({ name, description, instructions })` — `defineSkill` writes frontmatter itself, so the file stays plain markdown. (A `?skill` import query was never released; do not use one.)
-- Vite-native queries (`?raw`, `?url`) keep their usual meanings.
+The method names follow `ExecutionEnv`:
 
-Manual invocation (`session.skill(...)`) is gone with the session surface; steer activation by naming the skill in instructions or in `harness.prompt()` text.
+- `readFile` becomes `readTextFile`.
+- `readFileBuffer` becomes `readBinaryFile`.
+- `readdir` becomes `listDir`, which returns file info.
+- `stat` becomes `fileInfo`.
+- `mkdir` becomes `createDir`.
+- `rm` becomes `remove`.
+- `exec` keeps its name and takes `(command, options, context)`.
 
-## Sandboxes
+## Harness prompts are bare
 
-- **There is no implicit environment.** The beta gave every agent an in-memory virtual sandbox by default; now an agent without `useSandbox()` has no filesystem and no `read`/`write`/`edit`/`bash`/`grep`/`glob` tools, and `harness.sandbox` throws. Agents that relied on the implicit workspace attach one explicitly — add `just-bash` to your dependencies and declare `useSandbox(bash(() => new Bash({ fs: new InMemoryFs() })))`. Agents that never touched files need nothing.
-- `sandbox:` and `cwd:` config become `useSandbox(factory, { cwd })`, as above.
-- Create remote providers lazily inside the factory's `createSandbox(options)`, not at module top level — `options.id` carries the conversation id there, which is also how durable per-conversation workspaces work. The beta's eager `await Sandbox.create()` at module scope must move inside.
-- The standard tool set is composable: a `SandboxFactory` may pass `tools: [createReadTool(), createBashTool(), ...]` to swap or drop the sandbox-backed set, and `bash(factory)` wraps a just-bash instance into the virtual sandbox.
+In Flue 2, `harness.prompt()` inherited the agent's instructions, tools, skills, and subagents. In Flue 3 it runs in a bare scratch conversation: the model gets the prompt text and no agent configuration. A tool that declares both `harness: true` and `sandbox: true` gives its prompts the sandbox tools (`read`, `write`, `edit`, `bash`).
 
-See [Sandboxes](/docs/guide/sandboxes/).
+- Put the instructions a prompt needs into its text, or move the work to a [subagent](/docs/guide/subagents/), which has instructions, tools, and skills of its own.
+- Add `sandbox: true` to harness tools whose prompts rely on the file and shell tools.
+- `useAgentStart` and `useAgentFinish` contexts no longer carry `harness`. A lifecycle callback calls a model with pi-ai directly; see [Event hooks](/docs/guide/agent-hooks/#event-hooks).
+- `PromptOptions.tools` is removed. Mount the tool on the agent or a subagent instead.
+- `harness.compact()` is removed. Compaction runs automatically; see [Compaction](/docs/guide/models/#compaction).
+- A prompt response's `model` is Pi's `ModelRef`, `{ provider, modelId }` (`id` becomes `modelId`), and its `usage` is pi-ai's `Usage`. The `PromptModel` and `PromptUsage` types are removed; use `ModelRef` and `Usage`, exported as types from `@flue/runtime`.
 
-## Workflows are removed
+## Tool results
 
-`defineWorkflow`, `invoke()`, `listRuns()`, `getRun()`, workflow HTTP routes, `client.workflows.*`, `useFlueWorkflow()`, the `src/workflows/` discovery directory, the Workflow API, and workflow run events are all gone. There is no framework job abstraction to migrate _to_ — pick the smallest replacement that preserves your semantics:
+A tool's `run` returns Pi's tool result. A string is still text for the model. The other return shapes change:
 
-1. **A single model operation with a returned value** (the common beta workflow): an awaited handle. `init(agent, { id })` addresses an instance; `handle.dispatch(message)` delivers through the normal queue and resolves with a receipt at admission, and `handle.read(receipt)` waits for settlement and resolves with the reply (`text`, `data`, `metadata`, `submissionId`). A failed or aborted run rejects `read()` with `AgentRunError`.
+- The `output` schema is now `structuredOutput`. Return `{ structuredOutput }`, which programs calling the tool receive typed and the model reads as JSON text.
+- A schema-less `{ output: value }` becomes `JSON.stringify(value)`.
+- `output` now holds Pi content blocks, text and images.
+- `terminate: true` becomes `control: { terminate: true }`.
+- `isError: true` returns an error result without throwing.
+- Returning nothing gives the model an empty result.
+- A pipe ending in `v.transform` needs a schema after it in a `structuredOutput` schema.
+- `ToolInputValidationError`, `ToolOutputValidationError`, and `ToolOutputSerializationError` are removed. The model still receives each failure as an error result. `ToolOutput` becomes `ToolStructuredOutput`.
 
-   ```ts
-   import { init } from '@flue/runtime';
-   import { Summarizer } from './agents/summarizer.ts';
+```ts
+// Flue 2
+output: v.object({ inStock: v.number() }),
+async run({ data }) {
+  return { output: await inventory.lookup(data.sku), terminate: true };
+}
 
-   const summarizer = init(Summarizer, { id: `summary-${caseId}` });
-   const receipt = await summarizer.dispatch(text);
-   const reply = await summarizer.read(receipt);
-   return reply.data.summary;
-   ```
+// Flue 3
+structuredOutput: v.object({ inStock: v.number() }),
+async run({ data }) {
+  return { structuredOutput: await inventory.lookup(data.sku), control: { terminate: true } };
+}
+```
 
-   A `signal` on the beta workflow call aborted the run itself; on the handle, `read(receipt, { signal })` cancels only the local wait — the submission keeps running and spending. Carrying the option over mechanically converts a durable abort into a local cancel. When cancelling the read should also stop the run, call [`abort()`](/docs/reference/agent-api/#agenthandle).
+Copied channel blueprints return `{ output }` from their outbound tools; apply each blueprint's Upgrade Guide diff.
 
-2. **Checkpointed side-effect sequences inside an agent**: a `durable: true` tool with `step.do(...)`.
+## Finish hooks and response metadata
 
-3. **Multi-step orchestration with its own durability, retries, and inspection** (what workflow runs gave you): an application-owned orchestrator. On Cloudflare, use a [Cloudflare Workflow](https://developers.cloudflare.com/workflows/) whose steps call the `init()` handle: one step calls `dispatch(...)`, with the recorded receipt standing in for that step's result, and a following step calls `read(receipt)`, with the recorded reply standing in for its own result on re-execution. Run inspection (`getRun()`) has no framework replacement: reconcile from your orchestrator's own state and from `submission_settled` observability events.
+`useAgentFinish` and `useResponseFinish` receive the response as Pi messages. `response.toolCalls` and `response.usage` are removed; `response.messages` holds every message from the delivered input through the final answer, including tool calls and tool results:
 
-The retry policy that lived on the workflow moves to the agent's `durability` static. Scheduled workflows follow the same move: a cron trigger now dispatches a signal message to an agent (`dispatch(Agent, { id, message: { kind: 'signal', ... } })`) instead of calling `invoke()` — see [Schedules](/docs/guide/schedules/).
+```ts
+// Flue 2
+const posted = response.toolCalls.some((call) => call.tool === 'post_message' && !call.isError);
 
-In standalone Node scripts (cron jobs, CI, tests), boot the runtime first with `start()` from `@flue/runtime/node`, passing agent functions (or `{ agent, name? }` entries); then `init()`/`dispatch()` work as they do in a server. See [Standalone scripts](/docs/guide/building-agents/#standalone-scripts). All of these replacement patterns are covered in depth in the [Workflows](/docs/guide/workflows/) guide.
+// Flue 3
+const posted = response.messages.some(
+  (message) =>
+    message.role === 'toolResult' && message.toolName === 'post_message' && !message.isError,
+);
+```
 
-## Dispatch and conditional sends
+For token usage, sum `usage` over the assistant messages in `response.messages`. `useResponseFinish`'s `metadata` now includes the `useResponseStart` metadata of the response.
 
-`dispatch(agent, request)` keeps its shape with three changes:
+Clients read metadata from both hooks on the response's final answer: `AssistantConversationMessage.metadata` from `conversationMessages()`. `UserConversationMessage.responseMetadata` is removed. On the wire, the response's merged metadata is on a `flue.response` entry written directly before the final answer, instead of a `responseMetadata` field on the `flue.message` entry. See [`AssistantConversationMessage`](/docs/sdk/conversation-messages/#assistantconversationmessage).
 
-- The named-string form (`dispatch({ agent: 'name', ... })`) is removed — pass the agent function itself.
-- The creation seed field is **`initialData`** (validated by the agent's `initialData` schema static at creation, read with `useInitialData()`; ignored on sends that continue an existing instance). If your beta app abused the first message body to carry setup facts, move them here.
-- **`uid` send conditions**: omit to continue-or-create; pass a previous receipt's `uid` to continue only that incarnation (`AgentInstanceNotFoundError`/404 otherwise); pass `null` to create only (`AgentInstanceExistsError`/409 otherwise, carrying the existing uid). Conditions are checked at admission and create nothing on failure. `getAgentInstance(agent, id)` looks up `{ id, uid }` without sending.
+## Telemetry and PDF attachments
 
-A bare string is user-message shorthand everywhere a message is accepted. `dispatch()` remains fire-and-forget at durable admission — the top-level function and the `init()` handle's `dispatch()` share the same contract; `read(receipt)` is what awaits settlement, as shown above.
+Flue 3 has no telemetry API. `observe()`, `instrument()`, the `@flue/opentelemetry` package, `createCloudflareTracing()`, the Sentry and Braintrust blueprints, and the `tracing` config option are removed. Delete the imports and calls, and remove `tracing` from `flue.config.ts` and `flue()` options, where it now fails config validation.
 
-**The `dispatchId` → `submissionId` rename.** Pre-release builds used `dispatchId` for dispatch receipts and event correlation; the final vocabulary is one name. `DispatchReceipt.dispatchId` is now `submissionId`, `FlueEvent` carries no `dispatchId` field — `submissionId` alone identifies a submission's activity, dispatched or direct (see the [Events Reference](/docs/reference/events/#flueevent)) — and the telemetry adapters emit `flue.submission.id` instead of `flue.dispatch.id`. New submission ids are `sub_`-prefixed; ids are opaque — do not parse the prefix.
+Delivered messages carry text and images. PDF and other document attachments are removed, along with the attachments route and the SDK's `attachmentUrl()`. Convert documents to text before sending them:
 
-## Channels
+```ts
+// Flue 2
+await conversation.send({
+  message: {
+    kind: 'user',
+    body: 'Summarize this quote.',
+    attachments: [{ type: 'document', data, mimeType: 'application/pdf' }],
+  },
+});
 
-Every channel connector package changed the same way:
+// Flue 3
+const text = await pdfToText(data); // your own conversion
+await conversation.dispatch({ kind: 'user', body: `Summarize this quote.\n\n${text}` });
+```
 
-- **Mount explicitly.** Channels are no longer auto-served from `src/channels/`. Each connector now exposes `channel.route()`; mount it in `app.ts` at the old auto-mount path (`app.route('/channels/slack', channel.route())`) so registered webhooks keep working.
-- **`conversationKey` → `instanceId`.** `channel.conversationKey(ref)` is now `channel.instanceId(ref)` and `parseConversationKey()` is `parseInstanceId()`, across all connectors, with no aliases; error classes renamed to match (`Invalid<Channel>InstanceIdError`). Zendesk's `ticketKey`/`parseTicketKey` keep their names.
-- Most connectors now pass structured facts as `initialData` at dispatch instead of encoding them in the id — prefer `useInitialData()` over id parsing in channel agents; `parseInstanceId()` remains as an escape hatch.
+## The wire protocol
 
-Hand-written channels build on the new `createChannelRouter(routes)` from `@flue/runtime` — see [Channels](/docs/guide/channels/).
+The instance HTTP surface is rebuilt around Pi submissions and Pi's conversation view. Durable Streams offsets, `view=history` and `view=updates`, history paging, `HEAD /:id`, and the attachments route are removed. The routes `createAgentRouter` mounts are:
 
-## Database
+- `POST /:id` delivers a message and answers `202` with `{ submissionId }`. The body is the SDK's `DispatchRequest`, `{ message, initialData?, requestId?, whenBusy? }`, so the message's fields move under `message`; a bare string `message` is a user message. `submissionId` is Pi's submission id, a number rather than a string, and `read()` takes the receipt or the number. The receipt no longer carries `acceptedAt`.
+- `GET /:id` returns Pi's `ConversationView` of the conversation as JSON, or with `Accept: text/event-stream`, the view followed by the Chord operations of each commit (Pi's `Conversation.watch()`).
+- `GET /:id/submissions/:submissionId` returns the submission's reply, or `202` while it is pending. `?wait=<seconds>` holds the request up to 30 seconds.
+- `POST /:id/submissions/:submissionId/abort` withdraws one queued message (Pi's `abortSubmission`).
+- `POST /:id/abort` aborts the running work and queued messages.
 
-- Ecosystem adapters now take your driver instead of a connection string: `postgres(process.env.DATABASE_URL!)` becomes `postgres({ query, transaction, close })` wrapping your own `pg` pool. The same runner pattern applies to libsql, mysql, mongodb, and redis; each [ecosystem database page](/docs/guide/database/) shows the wrapper.
-- `db.ts` moved from `.flue/db.ts` to the source root (`src/db.ts`), matching the general source-root rule. Standalone `start()` scripts take `db:` directly and do not read `db.ts`.
-- Custom adapters: `RunStore` and `EventStreamStore` are deleted, `AgentSubmissionStore` grew settlement and lease methods, and `@flue/runtime/test-utils` now ships contract test suites to verify an adapter against the new obligations.
+`getAgentInstance()`, `AgentInstanceInfo`, and `GET /:id/info` are removed. `view()` rejects with `agent_instance_not_found` (404) for an instance that does not exist.
 
-## Providers
+`idempotencyKey` is renamed `requestId`, Pi's name for the same deduplication key. A repeated key returns the original receipt as is; receipts no longer carry `deduplicated`. The `409` idempotency conflict is removed. See [Routing](/docs/guide/routing/#the-instance-url) and the [HTTP Protocol](/docs/reference/http-protocol/).
 
-Flue's provider registration schema is gone; providers are now [Pi](https://pi.dev/docs/latest/providers)'s own objects, registered with `setProvider()`. `registerProvider()`, `registerApiProvider()`, `ProviderRegistrationError`, and the registration option bag are removed.
-
-- `registerProvider('ollama', { api, baseUrl, ... })` — now `setProvider(createProvider({ id: 'ollama', auth, models, api }))` with Pi's `createProvider`. Models are declared as full `Model` objects (each carries its own `baseUrl` and metadata); there is no catalog hydration or zero-fill for custom providers. The [Ollama recipe](/docs/guide/models/#custom-providers) is the template.
-- `registerProvider('anthropic', { baseUrl, apiKey })` (patch a built-in) — now register your own provider under the built-in's ID, reusing its catalog models: `models: anthropicProvider().getModels().map((m) => ({ ...m, baseUrl }))`. The [gateway recipe](/docs/guide/models/#custom-providers) shows the full shape.
-- `apiKey` on a registration — now the provider's own `auth.apiKey.resolve()` (a fixed value, an env read via Pi's `envApiKeyAuth`, or a dynamic exchange). Environment-variable resolution for built-ins is unchanged.
-- `contextWindow`/`maxTokens`/`reasoning`/`input` and the per-model `models` map — now fields on the `Model` objects your provider declares.
-- `headers` — now `headers` on the `Model` objects, or returned from `auth.apiKey.resolve()`.
-- `storeResponses` — removed; no replacement. Open an issue if you relied on OpenAI-hosted item persistence.
-- `telemetry` overrides — removed; observability events report the fixed provider-ID normalization only.
-- `registerApiProvider({ api, stream, streamSimple })` — now pass the `{ stream, streamSimple }` pair as `createProvider()`'s `api` field; the global wire-protocol registry is gone.
-- `registerProvider('cloudflare', { api: 'cloudflare-ai-binding', binding, gateway })` — now `setProvider(cloudflareBindingProvider({ binding, gateway }))` from `@flue/runtime/cloudflare/workers-ai`. The generated Worker entry registers it when the `providers` config is omitted or lists `'cloudflare'`, and an `app.ts` registration still wins.
-- In tests, Pi's compat `registerFauxProvider(...)` — now `fauxProvider(...)` from `@earendil-works/pi-ai` plus `setProvider(faux.provider)`; there is no `.unregister()`.
-
-New in the same release: the [`providers` config](/docs/reference/provider-api/#the-providers-config) on the `flue()` plugin selects which providers ship in the build (`flue({ providers: ['anthropic'] })`); omitted means all, as before. The list is exhaustive — on the Cloudflare target it includes the Workers AI binding provider, so name `'cloudflare'` when you use `cloudflare/...` models.
-
-## Observability
-
-Run-scoped events are gone with workflows; agent activity is observed directly. Register `observe(...)` as before, and migrate event handling:
-
-- `run_start` / `run_end` — now `agent_start` / `agent_end`.
-- `runId` correlation — now `instanceId` (the agent instance) and `submissionId` (one submission, dispatched or direct).
-- Polling `getRun()` for the outcome — now `submission_settled` events (the terminal outcome of every submission) plus your own orchestrator's state.
-- Failed run inspection — now `operation` events with `isError`, carrying the failing operation kind.
-- `createOpenTelemetryObserver()` from `@flue/opentelemetry` — now [`createOpenTelemetryInstrumentation()`](/docs/ecosystem/tooling/opentelemetry/), registered with `instrument(...)` instead of `observe(...)`; the `exportContent` option became the instrumentation-wide `content` policy, and the old custom model/tool content attributes are no longer emitted alongside the standard fields.
-
-See the [Events Reference](/docs/reference/events/) for the full envelope (`v: 3`) and payload contract.
+Every response carries a `flue-protocol` version header, and `@flue/sdk` throws a `FlueProtocolError` when a server speaks a different version, so upgrade the SDK and the server together.
 
 ## Agent SDK
 
-The beta's deployment-wide client is now **conversation-scoped**: construct one client per conversation URL — the agent's mount URL plus the conversation id. There is no `baseUrl`, no agent-name addressing, and no `client.agents`/`client.workflows`/`client.runs` namespaces.
+`@flue/sdk` follows the new protocol. The client methods are `dispatch()`, `read()`, `abortSubmission()`, `abort()`, `view()`, `watch()`, and `entries()`:
 
 ```ts
-// Beta
-const client = createFlueClient({ baseUrl: '/api' });
-await client.agents.send('support-assistant', ticketId, { message });
-await client.agents.abort('support-assistant', ticketId);
+// Flue 2
+const admission = await conversation.send({ message: { kind: 'user', body: 'Hello' } });
+const reply = await conversation.read(admission);
 
-// Now
-const conversation = createFlueClient({ url: `/api/agents/support-assistant/${ticketId}` });
-await conversation.send({ message, initialData });
-await conversation.abort();
+// Flue 3
+const receipt = await conversation.dispatch('Hello');
+const reply = await conversation.read(receipt);
+if (reply.status !== 'done') throw new Error(reply.reason);
 ```
 
-- The conversation client exposes `send` (202 admission; returns `uid` and `submissionId`), `wait(admission)`, `observe()`, `history()`, `abort()`, and `attachmentUrl()`.
-- `wait()` now rejects with `FlueExecutionError` on failure or abort; error envelope codes changed (`agent_not_found` → `agent_instance_not_found`, plus `agent_instance_exists` for conditional sends).
-- `abort()` aborts the **conversation's** in-flight and queued work — there is no per-submission abort — so shared conversations (an operator chat that also receives dispatched internal work) should account for that scope.
-- Live updates default to SSE with long-poll fallback.
+The changes in detail:
+
+- `send()` is `dispatch()`. It takes the message, a string, or `{ message, initialData, requestId, whenBusy }`, with `{ signal }` as a second argument; `idempotencyKey` is renamed `requestId`.
+- `read(receipt)` waits for the submission to settle and resolves with the reply, with Pi's settled `status`: `done`, or `unanswered` with Pi's `reason` (`aborted`, `faulted`, ...) and `detail` at the top level. It does not throw for an unanswered submission. `FlueExecutionError` is removed.
+- `abort()` resolves with `{ aborted }`.
+- `abortSubmission(receipt)` is new: Pi's `abortSubmission`, which withdraws one still-queued message and resolves `'aborted'`, `'already_placed'`, or `'settled'`. It does not stop a running response; `abort()` does.
+- `history()`, `historyBefore()`, `observe()`, `readSubmissionReply()`, and `attachmentUrl()` are removed. Use `view()` for a point-in-time read of the conversation's newest entries and `watch()` to follow it live, and project a view into display messages with `conversationMessages()`. A view holds a window of the newest entries; older history is not paged.
+
+Conversation messages use Pi's message shape. `FlueConversationMessage` and its `parts` are replaced by `ConversationMessage`, whose `type` is `user`, `assistant`, `data`, or one of Pi's own entries (`pi.user`, `pi.compaction`, `pi.reset`). `observe()`'s `FlueConversationState` is replaced by `createConversation()`'s snapshot, which carries Pi's `ConversationView` as `view`; a failed or stopped response shows as its assistant message's Pi `stopReason`. See the [Agent SDK](/docs/sdk/overview/).
+
+## `init()` returns the SDK client
+
+`init(agent, { id })` from `@flue/runtime` returns the same `FlueClient` as `createFlueClient()`, running its requests in process. `AgentInstanceHandle` is removed. App code and remote code make the same calls, and `watch()` and `createConversation()` work on an `init()` client too. The client's requests skip `app.ts` middleware, as `init()` calls always have. See [Calling Agents](/docs/guide/calling-agents/).
+
+`read()` resolves with the reply whatever its `status`, and does not throw for an unanswered one. `AgentRunError` is removed:
+
+```ts
+// Flue 2
+try {
+  const reply = await agent.read(receipt);
+} catch (error) {
+  if (error instanceof AgentRunError) console.error(error.outcome);
+}
+
+// Flue 3
+const reply = await agent.read(receipt);
+if (reply.status !== 'done') console.error(reply.reason, reply.detail);
+```
+
+Other failures reject with `FlueApiError` (re-exported from `@flue/runtime`), the same error a remote caller sees. `AgentInstanceNotFoundError` and `SubmissionNotFoundError` are no longer exported; branch on `error.status` and `error.type` (`agent_instance_not_found`, `submission_not_found`, `invalid_request`) instead. The top-level `dispatch(agent, { id, message })` is shorthand for `init(agent, { id }).dispatch(...)` and rejects the same way.
 
 ## React
 
-`@flue/react` now exports only `useFlueAgent`. `FlueProvider` and `useFlueWorkflow` are removed.
+`useFlueAgent()` returns the projected conversation plus `send()` and `abort()`:
 
 ```tsx
-// Beta
-<FlueProvider client={deploymentClient}>…</FlueProvider>;
-const agent = useFlueAgent({ name: 'support-assistant', id });
+// Flue 2
+await agent.sendMessage(input);
+agent.messages.map((message) =>
+  message.parts.map((part) => (part.type === 'text' ? <p>{part.text}</p> : null)),
+);
 
-// Now — pass the conversation URL, or a memoized conversation client
-const agent = useFlueAgent({ url: `/api/agents/support-assistant/${id}` });
-const agent = useFlueAgent({ client }); // useMemo the client — a new instance replaces the session
+// Flue 3
+await agent.send(input);
+agent.messages.map((message) => {
+  if (message.type === 'user' || message.type === 'local') return <p>{message.message.body}</p>;
+  if (message.type !== 'assistant') return null;
+  return message.message.content.map((block) =>
+    block.type === 'text' ? <p>{block.text}</p> : null,
+  );
+});
 ```
 
-Messages remain Flue-owned parts-based values; new part kinds (`data-*` from `useDataWriter`, message `metadata` from the response hooks) should be narrowed, not assumed. `refresh()` and the dormant-when-`url`-omitted behavior carry over.
+Assistant messages hold Pi content blocks in `message.message.content`, with tool-call state in `message.tools`. `useDataWriter` writes arrive as `data` messages. `status` is `connecting`, `idle`, `sending`, `running`, or `error`. `failedSends` is removed: a rejected send stays in `messages` with `status: 'failed'`. `send()` takes what the SDK's `dispatch()` takes. `AgentStatus` and `FailedSend` are removed; use the re-exported SDK types such as `ConversationSnapshot`, `ConversationSnapshotMessage`, and `ConversationStatus`. See [React](/docs/guide/react/).
 
 ## Cloudflare deployments
 
-- **`FlueRegistry` is gone.** The beta's deployment-wide registry DO indexed workflow runs; nothing replaces it. Append a `deleted_classes` migration for it, and for every `Flue<Name>Workflow` class.
-- Generated classes are per-agent only: `export function Triage()` → class `FlueTriageAgent`, binding `FLUE_TRIAGE_AGENT` (one class per agent function; a file can carry several). Migration history stays user-authored — adding an agent is always the triple: the exported agent function in a `'use agent'` module, the mount (unless dispatch-only), and a `new_sqlite_classes` entry. Renames use `renamed_classes` — but remember the [schema reset](#before-you-start-persisted-state-resets): a beta-era database is rejected even under a renamed class, so beta agents are usually retired (`deleted_classes`) in favor of fresh identities.
-- Your authored `wrangler.jsonc` is never modified; the build merges it into the generated, gitignored `.flue-vite.wrangler.jsonc`, and `vite build` writes the finalized config into `dist/` with a deploy redirect — deploy with plain `wrangler deploy` from the project root, no `--config` flag.
-- `cloudflare.ts` moved from `.flue/cloudflare.ts` to `src/cloudflare.ts`. The generated entry exports every agent class plus your `app.ts` fetch handler; application-owned exports (your own DOs, Workflows, the `scheduled` handler) come from `cloudflare.ts`, and scheduled work starts with `dispatch()`, not `invoke()`.
-- Update `run_worker_first` from the beta's `["/api/*", "/_flue/*"]` to cover your actual mounts, for example `["/api/*", "/agents/*", "/channels/*"]`.
-- The minimum `compatibility_date` is `2026-04-01`, validated at build.
+### Worker config
 
-## CLI
+Flue no longer writes a merged `.flue-vite.wrangler.jsonc` or a `.flue-vite/` directory. Pass `flueWorkerConfig()` to the Cloudflare plugin instead:
 
-`flue init`, `flue add`, `flue update`, and `flue docs` remain (`flue init` is now a full interactive project scaffold rather than a config-file writer). `flue dev` and `flue build` are removed (Vite owns both). `flue run` no longer talks to a built server; it executes one agent module in-process:
+```ts title="vite.config.ts"
+// Flue 2
+plugins: [flue(), cloudflare()],
 
-```bash
-# Beta
-flue run support --target node --input '{"ticket": 42}'
-# Now
-flue run src/agents/support.ts --message "Handle ticket 42." --id ticket-42
+// Flue 3
+import { flue, flueWorkerConfig } from '@flue/vite';
+plugins: [flue(), cloudflare({ config: flueWorkerConfig() })],
 ```
 
-- Required: the module path and `-m/--message`. `--name` selects among multiple agents in one module.
-- `--input` → `--data '<json>'` (creation data, validated by the `initialData` static).
-- Gone with the HTTP form: `--server`, `--header`, `--target`, `--root`, `--output`, `--config`, and workflow names. To call a deployed server, use the SDK's conversation client instead.
-- New: `--uid`/`--new` send conditions and `--json` (result envelope). Stdout is the reply only; logs go to stderr.
-- `flue run` never loads `app.ts` — register providers in the agent module if you rely on `setProvider()` at app startup.
+Remove `.flue-vite/` and `.flue-vite.wrangler.jsonc` from `.gitignore`. `flueWorkerConfig()` adds the Worker entry, one Durable Object binding per agent, and the `nodejs_compat` flag, so `nodejs_compat` can be removed from `wrangler.jsonc`. Set `compatibility_date` to `2026-04-01` or later. Migrations stay yours to author, and generated class and binding names are unchanged.
+
+### Agent classes
+
+The generated class is built on the Cloudflare Agents SDK's Pi Durable integration. The per-module `cloudflare` export and `extend()` from `@flue/runtime/cloudflare` are removed, and generated agent classes can't be extended or wrapped. Move Durable Object code that lived in `extend({ base })` into your own class exported from `cloudflare.ts`, and call it from tools through its binding:
+
+```ts
+// Flue 2: src/agents/support.ts
+export const cloudflare = extend({
+  base: (Base) =>
+    class extends Base {
+      async refreshToken() {
+        /* ... */
+      }
+    },
+});
+
+// Flue 3: src/cloudflare.ts
+import { DurableObject } from 'cloudflare:workers';
+
+export class TokenCache extends DurableObject {
+  async refreshToken() {
+    /* ... */
+  }
+}
+```
+
+Declare the new class's binding and migration in `wrangler.jsonc`. A leftover `cloudflare` export in an agent module is ignored. See [The `cloudflare.ts` entrypoint](/docs/guide/cloudflare-target/#the-cloudflarets-entrypoint).
+
+### `getCloudflareContext()` is removed
+
+`getCloudflareContext()` and the `CloudflareContext` type are removed from `@flue/runtime/cloudflare`. Read bindings from `cloudflare:workers`, the Durable Object's SQLite database with `getDurableObjectSql()`, and the identity with `getDurableObjectIdentity()`:
+
+```ts
+// Flue 2
+const { env, storage } = getCloudflareContext();
+storage.sql.exec('SELECT 1');
+
+// Flue 3
+import { env } from 'cloudflare:workers';
+import { getDurableObjectSql } from '@flue/runtime/cloudflare';
+getDurableObjectSql().exec('SELECT 1');
+```
+
+Table names starting with `pi_`, `cf_`, or `_cf_` are reserved. See [The instance's SQLite database](/docs/guide/cloudflare-target/#the-instances-sqlite-database).
+
+### Retiring Flue 2 instances
+
+Flue 3 doesn't read the Flue 2 tables in existing Durable Objects. To start every agent clean, give each agent a new identity with an [`agentName` static](/docs/guide/building-agents/#use-agent-directive), add its new class with `new_sqlite_classes`, and remove the old class with `deleted_classes`, which deletes its stored data:
+
+```jsonc title="wrangler.jsonc"
+{
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["FlueSupportAgent"] },
+    {
+      "tag": "v2",
+      "new_sqlite_classes": ["FlueSupportV3Agent"],
+      "deleted_classes": ["FlueSupportAgent"],
+    },
+  ],
+}
+```
+
+## MCP connections
+
+MCP connections use Pi's MCP client, which speaks Streamable HTTP only. The connection definition changes to match:
+
+- `transport` is removed. A server that only speaks the legacy HTTP+SSE transport can't be connected.
+- `requestInit` is removed. Put headers in `headers`, a plain object of strings, and anything else in a custom `fetch`.
+- `timeoutMs` becomes `requestTimeoutMs`, Pi's name for it.
+- `resetTimeoutOnProgress` is removed. `requestTimeoutMs` is renewed whenever the server reports progress, and defaults to 30 seconds.
+- An `auth` function becomes an auth provider object:
+
+```ts
+// Flue 2
+auth: () => tokenStore.get(userId, 'linear'),
+
+// Flue 3
+auth: { token: () => tokenStore.get(userId, 'linear') },
+```
+
+MCP tool names follow the naming rules of Pi's MCP client. Every character outside `[A-Za-z0-9_]` becomes `_`, so a hyphen no longer survives: `create-issue` on a server named `issue-tracker` mounts as `mcp__issue_tracker__create_issue`, not `mcp__issue-tracker__create-issue`. A name over 64 characters, or two tools whose names sanitize to the same name, get a hash suffix instead of rejecting the connection. Update prompts, instructions, evals, and hooks that match on MCP tool names. See [MCP tool names](/docs/guide/mcp/#connect-to-an-mcp-server).
+
+MCP tool result text over 20 KB is cut in the middle, keeping its first and last 10 KB, as in pi's coding agent. See [MCP tools](/docs/reference/agent-api/#mcp-tools).
+
+`createMcpConnection()` and tool `annotations` are removed. Mount servers with `useMcpConnection()`, and gate their tools with a Pi extension's `beforeTool` hook mounted with `useExtension()`, which sees each call's tool name. See [Gate MCP tool calls](/docs/guide/mcp/#gate-mcp-tool-calls).
+
+## Channel packages are removed
+
+The `@flue/<provider>` channel packages (`@flue/slack`, `@flue/github`, `@flue/stripe`, and the rest) and `createChannelRouter` are removed. A channel is now a plain Hono route in your project that verifies the provider's request and calls `dispatch(...)`. Regenerate each channel from its blueprint, and mount the exported router directly:
+
+```sh
+flue add channel slack
+```
+
+```ts title="src/app.ts"
+// Flue 2
+app.route('/channels/slack', channel.route());
+
+// Flue 3
+app.route('/channels/slack', slack);
+```
+
+Move your dispatch logic from the package's handler callbacks into the generated route. See [Channels](/docs/guide/channels/).
+
+## Other changes
+
+- **System prompt.** The composed system prompt no longer adds `Date:`, `Working directory:`, or `Directory structure:` lines. It holds the agent's instructions, plus project instructions, skills, and the subagent roster when those apply. An agent that needs the date or the sandbox layout adds it with `useInstruction()`.
+- **Compaction model.** `useModel(..., { compaction: { model } })` is removed. Compaction summarizes with the agent's model, and `reserveTokens` and `keepRecentTokens` remain. See [Compaction](/docs/guide/models/#compaction).
+- **Model settings per message.** The model and thinking level from `useModel` apply when each message is admitted, and stay fixed for that message's work.
+- **Messages to a busy agent.** In Flue 2, a message that arrived while the agent was working joined the live response. Flue 3 follows Pi: the message waits for the running response to finish and gets its own response. Pass `whenBusy: 'steer'` on the dispatch (or the `POST /:id` body) to join the running response after its current round of tool calls instead.
+- **Abort signals.** Tool and `useAgentFinish` contexts no longer carry `signal`. Use `context.abortSignal`, the same signal on the call's Pi context: `fetch(url, { signal: context.abortSignal })`.
+- **Interrupted tool calls.** An ordinary tool call interrupted by a crash settles as an `interrupted` error result the model sees. Declare Pi's `replay: 'safe'` for tools that must run to completion; it replaces Flue 2's `durable: true`. `run` receives Pi's `memo` in place of `step`; for the same `step.do(name, fn)`, add [`pi-durable-steps`](https://www.npmjs.com/package/pi-durable-steps) and create `const step = createSteps(ctx, ctx.context)` in `run`.
+- **Tool timeouts.** `timeoutMs` is removed from tool definitions. A tool that needs a deadline composes `AbortSignal.timeout(ms)` with `context.abortSignal` in its own `run`; see [Bounded tools](/docs/guide/tools/#bounded-tools).
+- **Schemas.** Tool `input` and `structuredOutput`, `harness.prompt()`'s `result`, `useDataWriter()`'s `schema`, and the `initialData` static accept any [Standard Schema](/docs/reference/agent-api/#schemas): Valibot schemas work unchanged, and Zod and ArkType schemas work too.
+- **Tool import path.** `@flue/runtime/tool` becomes `@flue/runtime`, which exports `defineTool` and the tool types.
+- **Workers AI binding provider import path.** `@flue/runtime/cloudflare/workers-ai` becomes `@flue/runtime/cloudflare`, which exports `cloudflareBindingProvider()` and its option types.
+- **Skill definition errors.** `SkillDefinitionValidationError` is removed. An invalid `defineSkill()` or inline `useSkill()` definition throws a plain `Error` naming every invalid field.
+- **Inline skill fields.** `SkillDefinition` drops `license`, `compatibility`, `metadata`, and `allowedTools`. `SKILL.md` frontmatter still accepts and validates them.
+- **Packaged skills.** `SkillReference.id` is removed, and resource paths key on the skill name (`/.flue/packaged-skills/<name>/<file>`). `PackagedSkillDirectory` carries the `SKILL.md` body as `instructions`, and each file is its text. Skill files are text only: a binary file in a skill directory fails the build. `defineSkill()` returns a `SkillReference`, like a `SKILL.md` import.
+- **Harness prompts return a Promise.** `harness.prompt()` returns `Promise<PromptResponse>`, and `CallHandle` is removed. Cancel a prompt with `options.signal`; a tool can pass `context.abortSignal`.
+- **`ResultUnavailableError`.** It extends `FlueError`, with `type: 'result_unavailable'` and `meta: { reason }`, and its constructor takes an options object. Its message says whether the model called `give_up` or never called `finish`.
+- **`useDispatchMessage()`.** The hook is renamed `useDispatch()`. Its dispatcher takes the same arguments.
+- **`start()` name overrides.** An `agents` entry overrides the agent's name with `agentName`, matching the static: `start({ agents: [{ agent, agentName: 'triage' }] })`.
+- **Subagent model.** `model` and `thinkingLevel` are removed from subagent definitions. Call `useModel()` in the delegate's agent function; without one, the delegate runs on the model of the conversation that delegates to it. See [The delegate's model](/docs/guide/subagents/#the-delegates-model).
+- **`GeneralSubagent`.** The general-purpose delegate is exported as `generalSubagent`: `useSubagent(generalSubagent)`.
+- **`isDynamicModel()` and `ResponseMetadataCallback`.** Both exports are removed. Type a `useResponseStart()` or `useResponseFinish()` callback inline, as `(ctx) => Record<string, unknown> | void`.
+- **`ThinkingLevel`.** The type is removed; import Pi's `ModelThinkingLevel` from `@flue/runtime` instead. The `thinkingLevel` option fields keep their name.
+- **Model ID spelling.** A model ID must match the catalog exactly. `claude-sonnet-4-6` no longer resolves to a declared `claude-sonnet-4.6`; the error lists the declared IDs.
+- **Workspace skills.** A workspace skill with the same name as a declared skill is skipped with a warning, and the declared skill is used.
+- **Workers AI binding provider transport.** `cloudflareBindingProvider()` streams through Pi's own API implementations over the binding's AI Gateway route. The `gateway: false` option is removed, because every binding request goes through AI Gateway; omit `gateway` for the default gateway. The `binding` option takes Pi's `AiBinding` type, re-exported from `@flue/runtime/cloudflare` in place of `CloudflareAIBinding`; `env.AI` satisfies it unchanged.
+- **`CloudflareAIBindingError`.** The class and `WORKERS_AI_OVERFLOW_MARKER` are removed from `@flue/runtime/cloudflare`. Pi formats a failed binding response as the assistant message's `errorMessage`, and a Workers AI 413 still classifies as a context overflow.
+- **Workers AI cost.** Usage from `cloudflare/@cf/…` models reports cost from Pi's catalog price instead of zero.
+- **Workers AI stream stalls.** A Workers AI binding stream that goes silent past the stream options' `timeoutMs` (`useModel(model, { stream: { timeoutMs } })`, default 5 minutes) fails with `Model stream timed out: no data received for <n>s`, which Pi's generation retry retries. The `streamIdleTimeoutMs` option of `cloudflareBindingProvider()` is removed. `RETRYABLE_INTERRUPTION_MARKER` is removed from `@flue/runtime/cloudflare`, and provider error messages no longer carry `(retryable_interruption)`.
 
 ## Migration checklist
 
-1. **Pins.** Replace `@flue/*@1.0.0-beta.x` with the current versions; add `vite`, `@flue/vite`, `hono`, and (Cloudflare) `@cloudflare/vite-plugin`. Drop beta-era patches and vendored builds — re-verify each patched behavior against the new runtime before porting anything.
-2. **Build.** Author `vite.config.ts` (`flue()` before `cloudflare()`); move package scripts to `vite dev`/`vite build`; fix `flue.config.ts` (`@flue/runtime/config`, no `root`/`output`); gitignore the generated files.
-3. **Routing.** Author explicit mounts in `app.ts`; delete `flue()` router usage; mount each channel's `route()`; decide which agents are dispatch-only.
-4. **Agents.** Convert each initializer to an exported capitalized agent function in a `'use agent'` module: hooks for behavior, statics (`agentName`, `initialData`, `durability`) for the contract, `AgentProps` for the id, platform env instead of `ctx.env`. Convert profiles to `useSubagent` agent functions. Agents that used the implicit virtual sandbox declare one: `useSandbox(bash(() => new Bash({ fs: new InMemoryFs() })))`.
-5. **Tools.** Rename `run({ input })` to `run({ data })`; adopt `harness: true` where tools prompted sessions; consider `durable: true` for side-effect sequences.
-6. **Skills.** Delete import attributes; let `SKILL.md` imports package themselves; wrap other markdown with `defineSkill` where needed.
-7. **Workflows.** Replace each with the smallest fit: awaited `init()` handle, durable tool, or an application-owned orchestrator.
-8. **Channels and database.** Rename `conversationKey`/`parseConversationKey` to `instanceId`/`parseInstanceId`; rewrite database adapters around your own driver; move `db.ts` to the source root.
-9. **Providers.** Replace `registerProvider()`/`registerApiProvider()` calls with Pi's `createProvider()` + `setProvider()` (add `@earendil-works/pi-ai` to your dependencies); replace the Cloudflare binding registration with `cloudflareBindingProvider()` from `@flue/runtime/cloudflare/workers-ai`; optionally narrow the shipped providers with `flue({ providers: [...] })` (name `'cloudflare'` to keep Workers AI).
-10. **Observability.** Migrate `run_*` handling to `agent_start`/`agent_end`/`submission_settled` and the `instanceId`/`submissionId` correlation fields.
-11. **Clients.** Move SDK and React usage to conversation-scoped clients and `useFlueAgent({ url | client })`.
-12. **Deployment.** Append `deleted_classes` for `FlueRegistry` and workflow classes; add `new_sqlite_classes` for new agents; plan the drained deployment for the schema reset.
-13. **Verify.** Typecheck, tests, a production `vite build`, and a check of the built artifact (exports, merged wrangler config) before deploying.
+1. Export any Flue 2 conversation data you need, using the Flue 2 SDK.
+2. Upgrade every `@flue/*` package to the same Flue 3 version, and remove `@flue/postgres`, `@flue/libsql`, `@flue/mysql`, `@flue/mongodb`, `@flue/redis`, and `@flue/opentelemetry`.
+3. Update `db.ts`: point `sqlite()` at a new directory, or generate a storage with `flue add database`.
+4. Delete `durability` statics, telemetry calls, the `tracing` option, and `uid` send options.
+5. Replace references to the `grep` and `glob` tools in instructions and skills.
+6. Move sandbox factories to module scope or the `useSandbox(() => factory, deps)` function form, regenerate copied sandbox blueprints, and replace `harness.sandbox` with a `sandbox: true` tool's `sandbox`, passing `context` and checking `Result`s.
+7. Review `harness.prompt()` calls: put needed instructions in the prompt text or move the work to a subagent, add `sandbox: true` where prompts use file or shell tools, and remove `tools` options and `harness.compact()` calls.
+8. Update tool `run` returns: `output` schemas to `structuredOutput`, schema-less `{ output: value }` to `JSON.stringify(value)`, and `terminate: true` to `control: { terminate: true }`.
+9. Convert document attachments to text before sending.
+10. Replace `response.toolCalls` and `response.usage` in finish hooks with `response.messages`, and read response metadata from the final assistant message instead of `responseMetadata`.
+11. Regenerate each channel with `flue add channel <provider>`, remove its `@flue/<provider>` package, and mount the exported router in place of `channel.route()`.
+12. Check `status` on `read()` replies instead of catching `AgentRunError`, replace `instanceof` checks on `AgentInstanceNotFoundError` and `SubmissionNotFoundError` with `FlueApiError` `status` and `type`, and update SDK code to `dispatch()`, `read(receipt)`, `view()`, `watch()`, and the new message shape, and React code to `send()` and `messages` without `failedSends`.
+13. Remove `transport`, `requestInit`, and `resetTimeoutOnProgress` from MCP connection definitions, rename `timeoutMs` to `requestTimeoutMs`, wrap `auth` functions as `{ token }`, replace `createMcpConnection()` wrappers with `useMcpConnection()` and a `beforeTool` hook, and update code and prompts that match on MCP tool names.
+14. On Cloudflare, pass `flueWorkerConfig()` to `cloudflare()`, clean up `.gitignore` and `wrangler.jsonc`, move `extend()` code into `cloudflare.ts`, and retire the Flue 2 classes.
+15. Move `model` and `thinkingLevel` from subagent definitions into `useModel()` calls in the delegates' agent functions.

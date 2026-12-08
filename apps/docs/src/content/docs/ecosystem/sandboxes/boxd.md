@@ -4,7 +4,7 @@ description: Connect a Flue agent to an application-owned boxd Linux VM.
 lastReviewedAt: 2026-07-21
 ---
 
-The boxd adapter adapts an already-initialized boxd `Box` from `@boxd-sh/sdk` into Flue's sandbox interface. Use it when an agent needs a provider-backed Linux virtual machine with filesystem and shell behavior rather than the lightweight default workspace.
+The boxd adapter adapts an already-initialized boxd `Box` from `@boxd-sh/sdk` into Flue's sandbox interface. Use it when an agent needs a provider-backed Linux virtual machine with filesystem and shell behavior.
 
 ## Quickstart
 
@@ -19,14 +19,15 @@ flue add sandbox boxd
 The boxd blueprint installs `@boxd-sh/sdk` when needed and creates `sandboxes/boxd.ts` in your source-root. The generated adapter accepts an application-created boxd `Box`; it does not create, retain, or delete the VM.
 
 ```ts title="<source-root>/sandboxes/boxd.ts (abridged)"
-// flue-blueprint: sandbox/boxd@1
+// flue-blueprint: sandbox/boxd@2
 import { sandboxFromDriver } from '@flue/runtime';
-import type { SandboxDriver, SandboxFactory, Sandbox, FileStat } from '@flue/runtime';
-import type { Box as BoxdBox } from '@boxd-sh/sdk';
+import type { SandboxDriver, SandboxFactory, ExecutionEnv, FileStat } from '@flue/runtime';
+import type { Box as BoxdBox, Compute } from '@boxd-sh/sdk';
 
 export interface BoxdAdapterOptions {
   cwd?: string;
   readyTimeoutMs?: number;
+  client?: Compute;
 }
 
 async function waitForReady(box: BoxdBox, timeoutMs: number): Promise<void> {
@@ -38,30 +39,35 @@ function shellQuote(value: string): string {
 }
 
 class BoxdSandboxDriver implements SandboxDriver {
-  constructor(private box: BoxdBox) {}
+  constructor(
+    private box: BoxdBox,
+    private client?: Compute,
+  ) {}
 
   /* Adapts direct boxd file reads and writes. */
 
-  /* Implements stat, readdir, exists, mkdir, and rm with quoted shell utilities. */
+  /* Omits stat, readdir, mkdir, and rm; Flue runs them through exec(). */
 
-  /* Runs commands through bash -lc and forwards env and timeoutMs unchanged. */
+  /* Runs commands through bash -lc and forwards env and timeoutMs unchanged.
+     With a client, polls VM status during each call and rejects with
+     SandboxDiedError once the VM reports a terminal status. */
 }
 
 export function boxd(box: BoxdBox, options?: BoxdAdapterOptions): SandboxFactory {
   let readyPromise: Promise<void> | undefined;
   return {
-    async createSandbox(): Promise<Sandbox> {
+    async createSandbox(request): Promise<ExecutionEnv> {
       const sandboxCwd = options?.cwd ?? '/home/boxd';
       readyPromise ??= waitForReady(box, options?.readyTimeoutMs ?? 30_000);
       await readyPromise;
-      const driver = new BoxdSandboxDriver(box);
-      return sandboxFromDriver(driver, sandboxCwd);
+      const driver = new BoxdSandboxDriver(box, options?.client);
+      return sandboxFromDriver(driver, sandboxCwd).createSandbox(request);
     },
   };
 }
 ```
 
-Passing `boxd(box)` as an agent's `sandbox` waits for that VM's exec endpoint once, then exposes its files and Linux shell through Flue. Relative paths resolve from `/home/boxd` unless you set `cwd`; command timeouts remain in milliseconds, `stat` validates GNU metadata output, and `rm` receives the requested recursive and force flags, while VM identity, credentials, networking, persistence, and cleanup remain application-owned.
+Returning `boxd(box, { client })` from the agent's `useSandbox(() => ..., [])` function waits for that VM's exec endpoint once, then exposes its files and Linux shell through Flue. With the boxd `Compute` client, a call in flight when the VM dies fails with `SandboxDiedError`. Relative paths resolve from `/home/boxd` unless you set `cwd`; command timeouts remain in milliseconds, and Flue runs `stat`, directory listing, `mkdir`, and `rm` through the VM's shell with GNU coreutils. VM identity, credentials, networking, persistence, and cleanup remain application-owned.
 
 ## Configure
 
@@ -82,6 +88,6 @@ The generated adapter expects your application to create and own the boxd VM. It
 
 Choose boxd when a task requires real Linux command behavior in an isolated provider VM, particularly where a separate VM per workspace or agent instance is part of your application design.
 
-Before reusing a VM across sessions or tenants, define identity, authorization, egress, secrets, and cleanup policies. Conversation persistence remains controlled separately by Flue session storage.
+Before reusing a VM across sessions or tenants, define identity, authorization, egress, secrets, and cleanup policies. Conversation persistence remains controlled separately by Flue storage.
 
 See [Sandboxes](/docs/guide/sandboxes/) for execution-boundary design and [Sandbox Adapter API](/docs/reference/sandbox-api/) for the adapter contract.

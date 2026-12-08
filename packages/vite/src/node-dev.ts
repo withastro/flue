@@ -3,16 +3,13 @@
  * the outer Vite dev server's SSR module loader and serves the application
  * behind a Fetch-compatible connect middleware.
  *
- * The admission/lease semantics were originally ported from the CLI's stable
- * listener: the app is only reachable in the `ready` state, observation
- * requests bypass activity leasing, and streamed response bodies retain
- * their lease until fully consumed.
- *
  * Reload semantics: on relevant module invalidation the controller loads the
- * NEW application first and stops the old one after the swap
- * (load-new-then-stop-old). A failed load keeps the previous application
- * serving (or renders the canonical 503 envelope when there is none) and
- * recovers on the next successful edit.
+ * NEW application first, then stops the old one before the new one serves:
+ * an instance's storage has one owner, so requests wait for the old
+ * application's instances to close (their interrupted work resumes in the
+ * new one). A failed load keeps the previous application serving (or renders
+ * the canonical 503 envelope when there is none) and recovers on the next
+ * successful edit.
  */
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -60,11 +57,11 @@ export function createNodeDevController(options: {
 	const { server, root } = options;
 	const logger = server.config.logger;
 
-	// Back the dev conversation store with an on-disk SQLite file so history
-	// survives reloads within a session. Reset it on each cold start so a
-	// fresh dev server begins empty (WAL mode adds the -wal/-shm sidecars).
-	const devDbPath = path.join(root, 'node_modules', '.cache', 'flue', 'dev.db');
-	for (const suffix of ['', '-wal', '-shm']) fs.rmSync(devDbPath + suffix, { force: true });
+	// Back dev instances with on-disk storage so conversations survive
+	// reloads within a session. Reset it on each cold start so a fresh dev
+	// server begins empty.
+	const devStorageDir = path.join(root, 'node_modules', '.cache', 'flue', 'dev-storage');
+	fs.rmSync(devStorageDir, { recursive: true, force: true });
 
 	let status: NodeRuntimeStatus = 'loading';
 	let application: LoadedFlueNodeApplication | undefined;
@@ -73,6 +70,8 @@ export function createNodeDevController(options: {
 	let debounceTimer: ReturnType<typeof setTimeout> | undefined;
 	let queued = false;
 	let lastLoadError: string | undefined;
+	/** Settles once a replaced application's instances have closed. */
+	let switching: Promise<void> | undefined;
 
 	// This controller only exists under `vite dev`, so error envelopes may
 	// carry their dev-audience prose even before the application (which
@@ -99,7 +98,7 @@ export function createNodeDevController(options: {
 			};
 			const loaded = await bootstrap.loadFlueNodeApplication({
 				local: true,
-				env: { ...process.env, FLUE_DEV_SQLITE_PATH: devDbPath },
+				env: { ...process.env, FLUE_DEV_STORAGE_DIR: devStorageDir },
 			});
 			if (closed) {
 				await loaded.stop();
@@ -113,15 +112,13 @@ export function createNodeDevController(options: {
 				logger.info('[flue] Application load recovered.');
 			}
 			if (previous) {
-				// Load-new-then-stop-old: the swap happened above, so in-flight
-				// requests on the previous application drain on their own clock.
-				try {
-					await previous.stop(30_000);
-				} catch (error) {
+				switching = previous.stop().catch((error) => {
 					logger.error(`[flue] Previous application shutdown failed: ${formatError(error)}`, {
 						error: asError(error),
 					});
-				}
+				});
+				await switching;
+				switching = undefined;
 			}
 		} catch (error) {
 			// A failed load keeps the previous application serving (when there is
@@ -141,6 +138,7 @@ export function createNodeDevController(options: {
 	}
 
 	async function handle(request: Request): Promise<Response> {
+		if (switching) await switching;
 		if (status !== 'ready' || !application) {
 			const state = status === 'closed' || status === 'failed' ? 'failed' : 'loading';
 			// Dev-only server: surface the load failure to the requester instead
@@ -152,15 +150,7 @@ export function createNodeDevController(options: {
 					: undefined;
 			return toHttpResponse(new RuntimeUnavailableError({ state, ...(dev ? { dev } : {}) }));
 		}
-		if (isObservationRequest(request)) return application.fetch(request);
-		const lease = application.enterActivity();
-		try {
-			const response = await application.fetch(request);
-			return retainLeaseForResponse(response, lease);
-		} catch (error) {
-			lease.release();
-			throw error;
-		}
+		return application.fetch(request);
 	}
 
 	const requestListener = getRequestListener((request) => handle(request));
@@ -191,9 +181,8 @@ export function createNodeDevController(options: {
 				const current = application;
 				application = undefined;
 				if (!current) return;
-				current.pauseAdmissions();
 				try {
-					await current.stop(30_000);
+					await current.stop();
 				} catch (error) {
 					logger.error(`[flue] Application shutdown failed: ${formatError(error)}`, {
 						error: asError(error),
@@ -202,57 +191,6 @@ export function createNodeDevController(options: {
 			});
 		},
 	};
-}
-
-/**
- * GET/HEAD reads of health endpoints and agent conversation streams observe
- * the runtime rather than adding work; they bypass activity leasing so
- * long-lived observation streams never block a drain.
- */
-function isObservationRequest(request: Request): boolean {
-	if (request.method !== 'GET' && request.method !== 'HEAD') return false;
-	const pathname = new URL(request.url).pathname;
-	return (
-		/\/(?:healthz?|readyz?|livez?)$/.test(pathname) || /\/agents\/[^/]+\/[^/]+$/.test(pathname)
-	);
-}
-
-function retainLeaseForResponse(response: Response, lease: { release(): void }): Response {
-	if (!response.body) {
-		lease.release();
-		return response;
-	}
-	const reader = response.body.getReader();
-	return new Response(
-		new ReadableStream<Uint8Array>({
-			async pull(controller) {
-				try {
-					const result = await reader.read();
-					if (result.done) {
-						lease.release();
-						controller.close();
-						return;
-					}
-					controller.enqueue(result.value);
-				} catch (error) {
-					lease.release();
-					controller.error(error);
-				}
-			},
-			async cancel(reason) {
-				try {
-					await reader.cancel(reason);
-				} finally {
-					lease.release();
-				}
-			},
-		}),
-		{
-			status: response.status,
-			statusText: response.statusText,
-			headers: response.headers,
-		},
-	);
 }
 
 /**

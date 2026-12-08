@@ -19,9 +19,9 @@ flue add sandbox modal
 The Modal blueprint installs the `modal` JavaScript SDK when needed and creates `sandboxes/modal.ts` in your source-root. The generated adapter accepts an application-created Modal `Sandbox`; provisioning, image selection, credentials, and shutdown remain outside the adapter.
 
 ```ts title="<source-root>/sandboxes/modal.ts (abridged)"
-// flue-blueprint: sandbox/modal@1
+// flue-blueprint: sandbox/modal@2
 import { sandboxFromDriver } from '@flue/runtime';
-import type { SandboxDriver, SandboxFactory, Sandbox, FileStat } from '@flue/runtime';
+import type { SandboxDriver, SandboxFactory, ExecutionEnv, FileStat } from '@flue/runtime';
 import type { Sandbox as ModalSandbox } from 'modal';
 
 export interface ModalAdapterOptions {
@@ -37,23 +37,23 @@ class ModalSandboxDriver implements SandboxDriver {
 
   /* Adapts Modal open/read/write handles and closes every opened file. */
 
-  /* Implements stat, readdir, exists, mkdir, and rm with quoted shell utilities. */
+  /* Omits stat, readdir, mkdir, and rm; Flue runs them through exec(). */
 
   /* Runs commands through bash -lc, forwards timeoutMs, and drains both output streams. */
 }
 
 export function modal(sandbox: ModalSandbox, options?: ModalAdapterOptions): SandboxFactory {
   return {
-    async createSandbox(): Promise<Sandbox> {
+    async createSandbox(request): Promise<ExecutionEnv> {
       const sandboxCwd = options?.cwd ?? '/';
       const driver = new ModalSandboxDriver(sandbox);
-      return sandboxFromDriver(driver, sandboxCwd);
+      return sandboxFromDriver(driver, sandboxCwd).createSandbox(request);
     },
   };
 }
 ```
 
-Passing `modal(sandbox)` as an agent's `sandbox` exposes the created Modal Sandbox's files and command execution through Flue, with relative paths rooted at `/` unless you set `cwd`. The selected image must provide `bash` and compatible filesystem utilities for operations that Modal's SDK does not expose directly; the generated `stat` parser supports the output used by GNU and BusyBox `stat`, and `rm` receives the requested recursive and force flags.
+Returning `modal(sandbox)` from the agent's `useSandbox(() => ..., [])` function exposes the created Modal Sandbox's files and command execution through Flue, with relative paths rooted at `/` unless you set `cwd`. The selected image must provide `bash` and GNU coreutils: Flue runs `stat`, directory listing, `mkdir`, and `rm`, which Modal's SDK does not expose, through the sandbox's shell.
 
 ## Configure
 

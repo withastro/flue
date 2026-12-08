@@ -1,12 +1,12 @@
 ---
 title: Flue Agent SDK
-description: The Flue Agent SDK (@flue/sdk) — installation, a minimal round trip, the HTTP surface it wraps, and a map of the SDK reference pages.
-lastReviewedAt: 2026-07-21
+description: The Flue Agent SDK (@flue/sdk) connects to a mounted agent instance from browsers, Node.js services, and other Workers. Installation, a minimal round trip, the conversation store, and the reference pages.
+lastReviewedAt: 2026-10-17
 ---
 
-The **Flue Agent SDK** (`@flue/sdk`) is the TypeScript client for one agent conversation of a deployed Flue application. A client wraps a single **conversation URL** — the path where the agent's router (`createAgentRouter(...)`) is [mounted](/docs/guide/routing/#mounting-an-agent) plus a caller-chosen conversation id — and exposes typed methods over the HTTP routes that URL serves: admit a message, await its settlement, read or observe the materialized conversation, abort in-flight work, and resolve attachment bytes.
+The **Flue Agent SDK** (`@flue/sdk`) is the TypeScript client for a Flue agent instance. A client wraps a single **instance URL**, the path where your `app.ts` mounts the agent's router (`createAgentRouter(...)`) plus an instance id, and exposes typed methods to dispatch messages, read replies, and follow the conversation. Inside a Flue application, [`init()`](/docs/reference/agent-api/#init) returns the same client.
 
-The package is ESM-only, runs anywhere `fetch` is available (browsers, Node.js, edge runtimes), and has one dependency, `@durable-streams/client`, which provides the reconnecting stream transport under `wait()` and `observe()`.
+The package is ESM-only and runs anywhere `fetch` is available: browsers, Node.js services, Cloudflare Workers (including over a service binding), and other edge runtimes. Its dependencies are `@earendil-works/pi-durable` and `@earendil-works/pi-ai`, whose types describe the conversation view and the transcript's messages, and `@earendil-works/chord`, which applies the view's changes. `@flue/react` builds the [`useFlueAgent()`](/docs/sdk/use-flue-agent/) hook on its conversation store.
 
 ## Installation
 
@@ -19,54 +19,59 @@ npm install @flue/sdk
 ```ts
 import { createFlueClient } from '@flue/sdk';
 
-const conversation = createFlueClient({
+const instance = createFlueClient({
   url: 'https://example.com/agents/support/ticket-8472',
   token: process.env.FLUE_TOKEN,
 });
 
-// Admit one message. The server responds 202 before the agent runs.
-const admission = await conversation.send({
-  message: { kind: 'user', body: 'Summarize the open issues in my case.' },
-});
+const receipt = await instance.dispatch('Summarize the open issues in my case.');
+const reply = await instance.read(receipt);
 
-// Await the submission's settlement and read its reply.
-// Throws FlueExecutionError when the run fails or is aborted.
-const reply = await conversation.read(admission);
+if (reply.status === 'done') console.log(reply.text);
 ```
 
-Sends are fire-and-forget admissions — the agent's response lands in the conversation, and `read()` is the composed round trip that waits for the submission to settle and reads its reply back out. The primitives beneath it are also public: `wait()` resolves on settlement without fetching the reply (for callers that only need the outcome), `history()` reads one materialized snapshot, `observe()` maintains a live view across catch-up and live updates, and the pure `readSubmissionReply()` helper extracts a submission's reply from either — including the coalesced reply when the send joined a busy response. All of them are documented on the [`FlueClient`](/docs/sdk/flue-client/) page.
+`dispatch()` resolves when the instance admits the message, before the agent answers. `read()` waits for the submission to settle and resolves with its reply, whatever its status.
 
-## One conversation per client
+## Following a conversation
 
-There is no deployment-wide client and no agent-name addressing. The framework does not know where an application mounts its agents — the application's route map (`app.ts`) does — so a client addresses exactly one conversation by URL. Consequences:
+To keep a live conversation as state, for a user interface in any framework or a long-running backend process, wrap the client in a conversation store:
 
-- Starting a new conversation is constructing a client with a fresh id appended to the mount URL. The conversation itself is created on the first message it receives; `createFlueClient()` performs no I/O.
-- There is no API to enumerate conversations, look up agents by name, or delete a conversation. Those are application concerns behind application routes.
-- Auth is whatever the application's routes require: the client attaches a bearer `token` or arbitrary `headers` to every request, including stream reconnections. Construction options are documented under [`CreateFlueClientOptions`](/docs/sdk/create-flue-client/#createflueclientoptions).
+```ts
+import { createConversation } from '@flue/sdk';
+
+const conversation = createConversation(instance);
+const unsubscribe = conversation.subscribe(() => render(conversation.getSnapshot()));
+await conversation.send('What changed since yesterday?');
+```
+
+The store follows the conversation view while it has subscribers, projects it into messages and a status, and shows each `send()` at once until the transcript holds it. `send()` takes what `dispatch()` takes. See [createConversation(...)](/docs/sdk/create-conversation/).
+
+## One instance per client
+
+A client addresses exactly one agent instance by URL. The application's route map (`app.ts`) decides where agents are mounted, so there is no deployment-wide client and no agent-name addressing.
+
+- A new instance is a client with a fresh id appended to the mount URL. The instance is created by the first message it receives; `createFlueClient()` performs no I/O.
+- There is no API to enumerate instances or delete one.
+- Auth is whatever the application's routes require. The client attaches a bearer `token` or arbitrary `headers` to every request, including view-stream reconnections.
 
 ## The HTTP surface it wraps
 
-Every client method is a typed wrapper over one route of the conversation URL (see [Routing — The conversation URL](/docs/guide/routing/#the-conversation-url)):
+Each method wraps one route of the instance URL. The wire format is the [HTTP Protocol](/docs/reference/http-protocol/).
 
-- `send()` — `POST <url>`; the body is the same `DeliveredMessage` shape a server-side `dispatch(...)` admits, optionally with `initialData` and a `uid` send condition.
-- `read()` — `wait()`'s stream follow, then one `history()` read to return the submission's reply.
-- `wait()` — reads the `GET <url>?view=updates` stream from the admission's offset until the submission's `submission-settled` chunk arrives.
-- `history()` — `GET <url>?view=history`; one materialized snapshot, optionally bounded to the newest messages with `limit`.
-- `historyBefore()` — `GET <url>?view=history&before=<cursor>`; one page of older messages.
-- `observe()` — `history()` to hydrate, then the `updates` stream to stay live, with reconnection, rehydration, and duplicate-chunk suppression handled internally.
-- `abort()` — `POST <url>/abort`.
-- `attachmentUrl()` — resolves `<url>/attachments/<attachmentId>` for one `file` part's bytes.
+- [`dispatch()`](/docs/sdk/flue-client/#dispatch) : `POST <url>`.
+- [`read()`](/docs/sdk/flue-client/#read) : `GET <url>/submissions/<id>?wait=30`, repeated until the reply settles.
+- [`abortSubmission()`](/docs/sdk/flue-client/#abortsubmission) : `POST <url>/submissions/<id>/abort`.
+- [`abort()`](/docs/sdk/flue-client/#abort) : `POST <url>/abort`.
+- [`view()`](/docs/sdk/flue-client/#view) : `GET <url>` as JSON.
+- [`watch()`](/docs/sdk/flue-client/#watch) : `GET <url>` as `text/event-stream`, re-attached after network failures.
 
-Any HTTP client can call these routes directly — the wire protocol is documented in the [Streaming Protocol](/docs/reference/streaming-protocol/) reference. What the SDK adds is the typed contract plus the stream mechanics you would otherwise reimplement: offset-based resume, reconnection backoff, per-request header resolution, and at-least-once redelivery dedup.
-
-## Relationship to `@flue/react` and `@flue/runtime`
-
-- [`useFlueAgent()`](/docs/guide/react/) from `@flue/react` is built on this package: it constructs a `createFlueClient(...)` from its `url` option (or accepts a pre-configured client for custom headers, auth, or fetch behavior) and reduces the client's `observe()` output into React state.
-- Inside a Flue server process, HTTP is unnecessary: `init()` and `dispatch()` from `@flue/runtime` address agents directly (see [Building agents](/docs/guide/building-agents/)). The SDK is for code outside the process — browsers, scripts, CI, other services — reaching a deployed agent over its HTTP surface.
+Inside your Flue application, `init(agent, { id })` from `@flue/runtime` returns this same `FlueClient`, running each request in process against the instance's HTTP surface instead of over the network (see the [Agent API](/docs/reference/agent-api/#init)). App code and remote code make the same calls. See [Calling Agents](/docs/guide/calling-agents/) for both, including calls from another Node.js service or Cloudflare Worker.
 
 ## Pages in this section
 
-- [createFlueClient(...)](/docs/sdk/create-flue-client/) — constructing a client (`CreateFlueClientOptions`: `url`, `fetch`, `headers`, `token`), URL resolution, and custom transports.
-- [FlueClient](/docs/sdk/flue-client/) — the conversation methods — `send()`, `wait()`, `abort()`, `history()`, `observe()`, and `attachmentUrl()` — with their option, result, and materialized conversation state types.
-- [Events and records](/docs/sdk/events/) — the `updates` wire union (`ConversationStreamChunk`), the `FlueEventStream` iteration surface, and offset/redelivery semantics.
-- [Errors](/docs/sdk/errors/) — `FlueApiError` (failed HTTP requests), `FlueExecutionError` (failed or aborted settlements), the documented server error envelope, and the re-exported `@durable-streams/client` stream errors.
+- [createFlueClient(...)](/docs/sdk/create-flue-client/): constructing a client with `url`, `fetch`, `headers`, `token`.
+- [FlueClient](/docs/sdk/flue-client/): the instance methods and their request and result types.
+- [createConversation(...)](/docs/sdk/create-conversation/): a live conversation store with optimistic sends and a status.
+- [conversationMessages(...)](/docs/sdk/conversation-messages/): projecting Pi's conversation view into display messages.
+- [useFlueAgent()](/docs/sdk/use-flue-agent/): the `@flue/react` hook.
+- [Errors](/docs/sdk/errors/): `FlueApiError`, `FlueProtocolError`, and the construction error.

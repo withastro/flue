@@ -7,35 +7,41 @@
  * execution graph — this bootstrap's, the agent module's, and the db
  * module's — resolves to exactly ONE on-disk copy of the runtime (the
  * project's install). The runtime keeps module-scoped registries (providers,
- * agent registration, instrumentation), so a second copy silently splits
- * that state. The CLI ships this file as its own build entry
+ * agent registration, the configured runtime), so a second copy silently
+ * splits that state. The CLI ships this file as its own build entry
  * (`dist/run-bootstrap.mjs`) with `@flue/runtime/*` kept external for the
  * same reason.
  *
- * The bootstrap drives the REAL durable submission path — the shared
- * `assembleNodeAgentRuntime` assembly (registration, persistence
- * connect/migrate/validate, `createNodeAgentCoordinator`, runtime seed), a
- * durable direct admission, and settlement observed from the canonical
- * conversation stream via the runtime's observation seam. Nothing HTTP is
- * created: no Hono app, no listener, no channels.
+ * The bootstrap drives the real instance path: the shared
+ * `assembleNodeAgentRuntime` assembly (registration, storage, runtime seed),
+ * then the in-process `init()` client, whose `dispatch()`, `read()`,
+ * `abort()` and `watch()` reach the instance through its HTTP surface as
+ * any other client does. No listener is bound and no Hono app or channel is
+ * created: the client's requests run in process.
  */
 
-import type { Agent, DeliveredMessage } from '@flue/runtime';
+import type { Agent, AgentReply, DeliveredMessageInput, FlueStorage } from '@flue/runtime';
+import { FlueApiError, type FlueClient, init } from '@flue/runtime';
 import {
-	AGENT_IDENTITY_PATTERN,
+	AGENT_NAME_PATTERN,
 	type AssembledNodeAgentRuntime,
-	agentStreamPath,
 	assembleNodeAgentRuntime,
-	type ConversationStreamChunk,
-	connectPersistenceAdapter,
-	createInstrumentationOwner,
-	observeSubmissionSettlement,
-	type PersistenceAdapter,
-	readSubmissionReply,
+	generateInstanceId,
 	registerDefaultProviders,
-	runWithInstrumentationOwner,
 } from '@flue/runtime/internal';
 import { sqlite } from '@flue/runtime/node';
+import type { ConversationView } from '@flue/sdk';
+
+/** Follows one conversation while a send is answered. */
+export interface FlueRunObserver {
+	/**
+	 * The conversation as it stood before the send, absent when the send
+	 * creates the instance.
+	 */
+	baseline(view: ConversationView | undefined): void;
+	/** Each view `watch()` yields while the send is answered, then the view once its reply settled. */
+	update(view: ConversationView): void;
+}
 
 export interface FlueRunSessionOptions {
 	/** Absolute path of the agent module; imported via {@link loadModule}. */
@@ -57,13 +63,12 @@ export interface FlueRunSessionOptions {
 	/** Display name for the db entry in diagnostics (e.g. `src/db.ts`). */
 	dbSource?: string;
 	/**
-	 * SQLite file used when no db entry resolves. Unlike the dev server's
-	 * dev.db this file is NEVER wiped — `--id` continuation across `flue run`
-	 * invocations depends on it accumulating history.
+	 * Directory of the default sqlite storage (one file per instance) used
+	 * when no db entry resolves. Unlike the dev server's storage it is NEVER
+	 * wiped — `--id` continuation across `flue run` invocations depends on it
+	 * accumulating history.
 	 */
-	defaultSqlitePath: string;
-	/** Runtime environment; defaults to `process.env`. */
-	env?: Record<string, string | undefined>;
+	defaultStorageDir: string;
 	/**
 	 * Module loader used for the agent and db entries. Supplied by the CLI as
 	 * `viteServer.ssrLoadModule` so user modules get the full transform
@@ -73,48 +78,36 @@ export interface FlueRunSessionOptions {
 }
 
 export interface FlueRunSubmitOptions {
-	/** Receives every conversation stream chunk as it is durably recorded. */
-	onEvent?: (chunk: ConversationStreamChunk) => void;
+	/** Follows the conversation's views while the send is answered. */
+	observer?: FlueRunObserver;
 	/** Instance-creation data; the seed, consulted only when this send creates. */
 	initialData?: unknown;
+	/** Names the message: a repeated key converges on the original submission. */
+	requestId?: string;
 	/**
-	 * Send condition: a string continues only the incarnation with that uid
-	 * (else the run rejects); `null` creates only when no instance exists.
-	 * Omit to send unconditionally.
-	 */
-	uid?: string | null;
-	/**
-	 * Abort intent (SIGINT). Aborting requests a durable instance abort and
-	 * keeps draining the stream until the aborted settlement is observed.
+	 * Abort intent (SIGINT). Aborting asks the instance to abort its work and
+	 * keeps waiting until the aborted reply settles.
 	 */
 	signal?: AbortSignal;
 }
 
-export interface FlueRunOutcome {
-	submissionId: string;
-	outcome: 'completed' | 'failed' | 'aborted';
-	error?: unknown;
-	/** Final assistant message text produced by this submission ('' if none). */
-	message: string;
-	/** The contacted instance's uid (minted at creation, echoed on continues). */
-	uid?: string;
-}
-
 export interface FlueRunSession {
 	/** The agent's name: its `agentName` static, else its exported name. */
-	readonly identity: string;
-	/** Submit one message to a conversation and wait for settlement. */
+	readonly agentName: string;
+	/** A fresh instance id, `instance_<ULID>`, as `init()` mints one. */
+	generateInstanceId(): string;
+	/** Submit one message to a conversation and wait for its reply to settle. */
 	submit(
 		conversationId: string,
-		message: DeliveredMessage,
+		message: DeliveredMessageInput,
 		options?: FlueRunSubmitOptions,
-	): Promise<FlueRunOutcome>;
-	/** Coordinator shutdown, instrumentation dispose, adapter close. */
+	): Promise<AgentReply>;
+	/** Close every open instance and release the runtime. */
 	close(): Promise<void>;
 }
 
 interface RunAgentCandidate {
-	/** The agent's name — its durable identity, and what `--name` matches. */
+	/** The agent's name: its durable identity, and what `--name` matches. */
 	name: string;
 	agent: Agent;
 }
@@ -192,16 +185,16 @@ function selectRunAgent(
 }
 
 /**
- * Validate the selected agent's name as a durable identity — it keys
- * conversation storage. Function names are trustworthy here: `flue run`
- * never minifies user modules.
+ * Validate the selected agent's name: it keys conversation storage.
+ * Function names are trustworthy here: `flue run` never minifies user
+ * modules.
  */
-function assertRunIdentity(name: string, modulePath: string): string {
-	if (!AGENT_IDENTITY_PATTERN.test(name)) {
+function assertRunAgentName(name: string, modulePath: string): string {
+	if (!AGENT_NAME_PATTERN.test(name)) {
 		throw new Error(
-			`[flue] ${JSON.stringify(name)} is not a valid agent identity (${modulePath}). ` +
-				`Rename the exported function or assign \`MyAgent.agentName = '<identity>'\`; ` +
-				`identities must match ${AGENT_IDENTITY_PATTERN}.`,
+			`[flue] ${JSON.stringify(name)} is not a valid agent name (${modulePath}). ` +
+				`Rename the exported function or assign \`MyAgent.agentName = '<name>'\`; ` +
+				`agent names must match ${AGENT_NAME_PATTERN}.`,
 		);
 	}
 	return name;
@@ -210,181 +203,133 @@ function assertRunIdentity(name: string, modulePath: string): string {
 export async function createFlueRunSession(
 	options: FlueRunSessionOptions,
 ): Promise<FlueRunSession> {
-	const runtimeEnv = options.env ?? process.env;
-	const instrumentationOwner = createInstrumentationOwner();
-	let persistenceAdapter: PersistenceAdapter | undefined;
-	let assembled: AssembledNodeAgentRuntime | undefined;
+	const agentModule = await options.loadModule(options.agentModulePath);
+	const selected = selectRunAgent(
+		agentModule,
+		options.agentExports,
+		options.agentName,
+		options.agentModulePath,
+	);
+	const agentName = assertRunAgentName(selected.name, options.agentModulePath);
+	const agent = selected.agent;
 
-	try {
-		// User modules evaluate inside the instrumentation owner so that any
-		// `instrument(...)` calls made at module scope are disposed by close(),
-		// mirroring the generated Node entry's startup.
-		return await runWithInstrumentationOwner(instrumentationOwner, async () => {
-			const agentModule = await options.loadModule(options.agentModulePath);
-			const selected = selectRunAgent(
-				agentModule,
-				options.agentExports,
-				options.agentName,
-				options.agentModulePath,
-			);
-			const identity = assertRunIdentity(selected.name, options.agentModulePath);
-			const agent = selected.agent;
-
-			const dbSource = options.dbSource ?? 'db.ts';
-			let adapter: PersistenceAdapter;
-			let adapterSource: string;
-			if (options.dbModulePath !== undefined) {
-				const dbModule = await options.loadModule(options.dbModulePath);
-				adapter = dbModule.default as PersistenceAdapter;
-				adapterSource = dbSource;
-			} else {
-				// The default run.db is NEVER wiped — `--id` continuation across
-				// `flue run` invocations depends on it accumulating history.
-				adapter = sqlite(options.defaultSqlitePath);
-				adapterSource = 'the default sqlite adapter';
-			}
-			// connect() is awaited once at startup so an unreachable or
-			// misconfigured database fails at boot, not mid-conversation.
-			const stores = await connectPersistenceAdapter(adapter, adapterSource);
-			persistenceAdapter = adapter;
-
-			// `flue run` always carries the full built-in provider catalog: it
-			// loads only the agent module (never app.ts), and the `providers`
-			// config narrowing is a server-build concern. Agent-module
-			// setProvider() calls ran at import above and win by ID.
-			registerDefaultProviders();
-
-			// The shared runtime assembly the generated Node entry and `start()`
-			// use: registration, coordinator, dispatch queue, runtime seed, and
-			// startup reconciliation (the run.db persists across invocations).
-			const runtime = await assembleNodeAgentRuntime({
-				agents: [{ identity, agent }],
-				adapter,
-				stores,
-				env: runtimeEnv,
-			});
-			assembled = runtime;
-
-			let closing: Promise<void> | undefined;
-			return {
-				identity,
-				submit: (conversationId, message, submitOptions = {}) =>
-					submitAndSettle({
-						coordinator: runtime.coordinator,
-						conversationStreamStore: runtime.conversationStreamStore,
-						identity,
-						conversationId,
-						message,
-						...submitOptions,
-					}),
-				close() {
-					closing ??= (async () => {
-						const errors: unknown[] = [];
-						try {
-							await runtime.close();
-						} catch (error) {
-							errors.push(error);
-						}
-						try {
-							await instrumentationOwner.dispose();
-						} catch (error) {
-							errors.push(error);
-						}
-						if (errors.length === 1) throw errors[0];
-						if (errors.length > 1) {
-							throw new AggregateError(errors, '[flue] flue run shutdown failed.');
-						}
-					})();
-					return closing;
-				},
-			};
-		});
-	} catch (error) {
-		// Startup failed part-way: unwind whatever was created, then rethrow.
-		const cleanupErrors: unknown[] = [];
-		try {
-			if (assembled) await assembled.close();
-			else if (persistenceAdapter?.close) await persistenceAdapter.close();
-		} catch (cleanupError) {
-			cleanupErrors.push(cleanupError);
-		}
-		try {
-			await instrumentationOwner.dispose();
-		} catch (cleanupError) {
-			cleanupErrors.push(cleanupError);
-		}
-		if (cleanupErrors.length) {
-			throw new AggregateError([error, ...cleanupErrors], '[flue] flue run startup failed.');
-		}
-		throw error;
+	let storage: FlueStorage;
+	if (options.dbModulePath !== undefined) {
+		const dbModule = await options.loadModule(options.dbModulePath);
+		storage = dbModule.default as FlueStorage;
+	} else {
+		storage = sqlite(options.defaultStorageDir);
 	}
+
+	// `flue run` always carries the full built-in provider catalog: it
+	// loads only the agent module (never app.ts), and the `providers`
+	// config narrowing is a server-build concern. Agent-module
+	// setProvider() calls ran at import above and win by ID.
+	registerDefaultProviders();
+
+	// The shared runtime assembly the generated Node entry and `start()`
+	// use: registration, instance storages, runtime seed. Instances open on
+	// first contact; nothing touches storage here.
+	// Error envelopes carry their `dev` prose: the CLI's audience is the local developer.
+	const runtime: AssembledNodeAgentRuntime = assembleNodeAgentRuntime({
+		agents: [{ agentName, agent }],
+		storage,
+		devMode: true,
+	});
+
+	return {
+		agentName,
+		generateInstanceId,
+		submit: (conversationId, message, submitOptions = {}) =>
+			submitAndSettle(init(agent, { id: conversationId }), message, submitOptions),
+		close: () => runtime.close(),
+	};
 }
 
-// ─── Submission + settlement observation ────────────────────────────────────
-
-interface SubmitAndSettleOptions extends FlueRunSubmitOptions {
-	coordinator: AssembledNodeAgentRuntime['coordinator'];
-	conversationStreamStore: NonNullable<
-		Awaited<ReturnType<PersistenceAdapter['connect']>>['conversationStreamStore']
-	>;
-	identity: string;
-	conversationId: string;
-	message: DeliveredMessage;
-}
+// ─── Submission + settlement ────────────────────────────────────────────────
 
 /**
- * Admit one durable direct submission (the same admission
- * `POST /agents/.../:id` uses) and observe its settlement from the canonical
- * conversation stream via the runtime's observation seam — no transport.
- * This is `invokeDirectAttached` semantics without HTTP.
+ * Dispatch one message, relay the conversation's views while it is
+ * answered, and read the settled reply back: `dispatch()` + `read()`, with
+ * `watch()` in between.
  */
-async function submitAndSettle(options: SubmitAndSettleOptions): Promise<FlueRunOutcome> {
-	const { coordinator, conversationStreamStore, identity, conversationId, message } = options;
+async function submitAndSettle(
+	client: FlueClient,
+	message: DeliveredMessageInput,
+	options: FlueRunSubmitOptions,
+): Promise<AgentReply> {
 	throwIfAborted(options.signal);
+	const observer = options.observer;
 
-	const admit = coordinator.createAdmission(identity, conversationId);
-	const receipt = await admit(message, {
-		...(options.initialData !== undefined ? { initialData: options.initialData } : {}),
-		...(options.uid !== undefined ? { uid: options.uid } : {}),
-	});
-	const streamPath = agentStreamPath(identity, conversationId);
+	// What the conversation holds before this send is not presented: only what happens from here on is.
+	observer?.baseline(await currentView(client));
 
 	let abortRequested = false;
 	const requestAbort = () => {
 		if (abortRequested) return;
 		abortRequested = true;
-		// Durable abort intent; settlement (outcome 'aborted') arrives
-		// asynchronously on the conversation stream, which we keep observing.
-		void coordinator.abortInstance(identity, conversationId).catch((error) => {
+		// The aborted reply settles asynchronously; `read` below observes it.
+		void client.abort().catch((error) => {
 			console.error('[flue] Abort request failed:', error);
 		});
 	};
-	if (options.signal?.aborted) requestAbort();
-	options.signal?.addEventListener('abort', requestAbort, { once: true });
 
+	const watching = new AbortController();
+	let watched: Promise<void> | undefined;
 	try {
-		const settlement = await observeSubmissionSettlement({
-			store: conversationStreamStore,
-			path: streamPath,
-			submissionId: receipt.submissionId,
-			offset: receipt.offset,
-			...(options.onEvent !== undefined ? { onEvent: options.onEvent } : {}),
+		const receipt = await client.dispatch({
+			message,
+			...(options.initialData !== undefined ? { initialData: options.initialData } : {}),
+			...(options.requestId !== undefined ? { requestId: options.requestId } : {}),
 		});
-		const reply = await readSubmissionReply({
-			store: conversationStreamStore,
-			path: streamPath,
-			submissionId: receipt.submissionId,
-		});
+		if (options.signal?.aborted) requestAbort();
+		options.signal?.addEventListener('abort', requestAbort, { once: true });
 
-		return {
-			submissionId: receipt.submissionId,
-			outcome: settlement.outcome,
-			...(settlement.error === undefined ? {} : { error: settlement.error }),
-			message: reply.text,
-			...(receipt.uid !== undefined ? { uid: receipt.uid } : {}),
-		};
+		// Attached once the send is admitted, so the instance exists. Each view is
+		// the whole conversation, so nothing committed before attachment is lost.
+		if (observer) watched = follow(client, observer, watching.signal);
+
+		const reply = await client.read(receipt);
+
+		if (observer) {
+			// The settled view, so the output ends where the reply does.
+			const settled = await currentView(client);
+			watching.abort();
+			if (settled) observer.update(settled);
+		}
+		return reply;
 	} finally {
 		options.signal?.removeEventListener('abort', requestAbort);
+		watching.abort();
+		await watched;
+	}
+}
+
+/** Relay each view `watch()` yields until `signal` aborts. */
+async function follow(
+	client: FlueClient,
+	observer: FlueRunObserver,
+	signal: AbortSignal,
+): Promise<void> {
+	try {
+		for await (const view of client.watch({ signal })) {
+			if (signal.aborted) return;
+			observer.update(view);
+		}
+	} catch (error) {
+		// The live output is a convenience: the reply is read either way.
+		if (!signal.aborted) console.error('[flue] Watching the conversation failed:', error);
+	}
+}
+
+/** The conversation's view, or `undefined` while no instance exists at the address. */
+async function currentView(client: FlueClient): Promise<ConversationView | undefined> {
+	try {
+		return await client.view();
+	} catch (error) {
+		if (error instanceof FlueApiError && error.type === 'agent_instance_not_found')
+			return undefined;
+		throw error;
 	}
 }
 

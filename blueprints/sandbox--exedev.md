@@ -1,7 +1,7 @@
 ---
 {
   "kind": "sandbox",
-  "version": 1,
+  "version": 2,
   "website": "https://exe.dev",
   "aliases": ["exe"]
 }
@@ -44,12 +44,14 @@ Write this file verbatim. Do not "improve" it — it conforms to the published
 `SandboxDriver` contract.
 
 ```ts
-// flue-blueprint: sandbox/exedev@1
+// flue-blueprint: sandbox/exedev@2
 /**
  * exe.dev adapter for Flue.
  *
  * Wraps an already-available exe.dev VM into Flue's SandboxFactory interface
- * using SSH for shell commands and SFTP for file operations.
+ * using SSH for shell commands and SFTP for file reads, writes, `stat`, and
+ * listings. The driver omits `mkdir` and `rm`, so the Flue environment runs
+ * them over SSH with the VM's coreutils.
  *
  * This adapter depends on Node.js APIs and the `ssh2` package, so use it
  * with Flue's Node target. It is not suitable for Cloudflare Worker-target
@@ -72,7 +74,7 @@ Write this file verbatim. Do not "improve" it — it conforms to the published
  *
  * export function Assistant() {
  *   useModel('anthropic/claude-sonnet-4-6');
- *   useSandbox(exedev({ host: 'maple-dune.exe.xyz' }));
+ *   useSandbox(() => exedev({ host: 'maple-dune.exe.xyz' }), []);
  *   return 'You are a helpful assistant with a full sandbox.';
  * }
  * ```
@@ -85,29 +87,24 @@ Write this file verbatim. Do not "improve" it — it conforms to the published
  *
  * export function Assistant() {
  *   useModel('anthropic/claude-sonnet-4-6');
- *   useSandbox({
- *     // Lazy, per the SandboxFactory contract: constructing this object is
- *     // cheap; the expensive VM creation happens once, inside
- *     // createSandbox(), at initialization — never on a re-render.
+ *   useSandbox(() => ({
+ *     // With `[]` deps, the factory is created once per agent instance, so
+ *     // the VM is created on first use, not on every render.
  *     async createSandbox(options) {
  *       const vm = await createExeVm({ apiToken: process.env.EXE_API_TOKEN });
  *       return exedev(vm).createSandbox(options);
  *     },
- *   });
+ *   }), []);
  *   return 'You are a helpful assistant with a full sandbox.';
  * }
  * ```
  */
-import {
-  sandboxFromDriver,
-  SandboxDiedError,
-  SandboxOperationUnsupportedError,
-} from "@flue/runtime";
+import { sandboxFromDriver, SandboxDiedError } from "@flue/runtime";
 import type {
   FileStat,
   SandboxDriver,
   SandboxFactory,
-  Sandbox,
+  ExecutionEnv,
 } from "@flue/runtime";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -450,7 +447,7 @@ export interface SshLike {
 
 export interface SshExecStream {
   on(event: "data", listener: (data: Buffer) => void): unknown;
-  on(event: "close", listener: (code: number) => void): unknown;
+  on(event: "close", listener: (code: number | null, signal?: string) => void): unknown;
   on(event: "error", listener: (err: Error) => void): unknown;
   stderr: { on(event: "data", listener: (data: Buffer) => void): unknown };
   close(): void;
@@ -463,7 +460,10 @@ export class ExeDevSandboxDriver implements SandboxDriver {
   private deathReason: "stopped" | "probe_silent" | null = null;
   private deathWaiters = new Set<() => void>();
 
-  constructor(private ssh: SshLike) {
+  constructor(
+    private ssh: SshLike,
+    private disconnect: () => void,
+  ) {
     // ssh2 tears the socket down when SSH_KEEPALIVE_COUNT_MAX consecutive
     // keepalives go unanswered, emitting 'error' ("Keepalive timeout",
     // level 'client-timeout') and then 'close'. 'close' also follows a TCP
@@ -506,9 +506,10 @@ export class ExeDevSandboxDriver implements SandboxDriver {
    * command is never interrupted.
    *
    * Liveness only: this never races the caller's abort signal. Caller-facing
-   * cancellation is owned one layer up, by `sandboxFromDriver`'s `exec`
-   * abort race — it rejects promptly on abort and consumes this promise's
-   * eventual settlement once the caller has already been released.
+   * cancellation is owned one layer up, by the execution environment
+   * `sandboxFromDriver` builds on this driver — it rejects promptly on abort
+   * and consumes this promise's eventual settlement once the caller has
+   * already been released.
    *
    * Channel opens (getSftp) are not raced: ssh2 fails a pending channel
    * open natively when the connection closes.
@@ -563,21 +564,7 @@ export class ExeDevSandboxDriver implements SandboxDriver {
     return this.sftpPromise;
   }
 
-  async readFile(filePath: string): Promise<string> {
-    const sftp = await this.getSftp();
-    const op = new Promise<string>((resolve, reject) => {
-      const chunks: Buffer[] = [];
-      const stream = sftp.createReadStream(filePath, { encoding: "utf-8" });
-      stream.on("data", (chunk: Buffer | string) => {
-        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-      });
-      stream.on("end", () => resolve(Buffer.concat(chunks).toString("utf-8")));
-      stream.on("error", reject);
-    });
-    return this.guarded("readFile", op);
-  }
-
-  async readFileBuffer(filePath: string): Promise<Uint8Array> {
+  async readFile(filePath: string): Promise<Uint8Array> {
     const sftp = await this.getSftp();
     const op = new Promise<Uint8Array>((resolve, reject) => {
       const chunks: Buffer[] = [];
@@ -602,6 +589,8 @@ export class ExeDevSandboxDriver implements SandboxDriver {
   }
 
   async stat(filePath: string): Promise<FileStat> {
+    // SFTP's `No such file` error is how the environment tells a missing
+    // path, which answers its existence checks.
     const sftp = await this.getSftp();
     const op = new Promise<FileStat>((resolve, reject) => {
       sftp.stat(filePath, (err, stats) => {
@@ -629,49 +618,9 @@ export class ExeDevSandboxDriver implements SandboxDriver {
     return this.guarded("readdir", op);
   }
 
-  async exists(filePath: string): Promise<boolean> {
-    try {
-      await this.stat(filePath);
-      return true;
-    } catch (err) {
-      // Sandbox death must reject, not read as "file absent".
-      if (err instanceof SandboxDiedError) throw err;
-      return false;
-    }
-  }
-
-  async mkdir(dirPath: string, options?: { recursive?: boolean }): Promise<void> {
-    if (options?.recursive) {
-      await this.exec(`mkdir -p '${shellEscape(dirPath)}'`);
-      return;
-    }
-    const sftp = await this.getSftp();
-    const op = new Promise<void>((resolve, reject) => {
-      sftp.mkdir(dirPath, (err) => (err ? reject(err) : resolve()));
-    });
-    return this.guarded("mkdir", op);
-  }
-
-  async rm(filePath: string, options?: { recursive?: boolean; force?: boolean }): Promise<void> {
-    const unsupported = [
-      options?.recursive ? "recursive" : undefined,
-      options?.force ? "force" : undefined,
-    ].filter((option): option is string => option !== undefined);
-    if (unsupported.length > 0) {
-      throw new SandboxOperationUnsupportedError({
-        operation: "rm",
-        provider: "exe.dev",
-        options: unsupported,
-      });
-    }
-    const sftp = await this.getSftp();
-    const op = new Promise<void>((resolve, reject) => {
-      sftp.unlink(filePath, (unlinkErr) => {
-        if (!unlinkErr) return resolve();
-        sftp.rmdir(filePath, (rmdirErr) => (rmdirErr ? reject(rmdirErr) : resolve()));
-      });
-    });
-    return this.guarded("rm", op);
+  /** Close the SSH connection when the environment is cleaned up. */
+  dispose(): void {
+    this.disconnect();
   }
 
   async exec(
@@ -696,9 +645,9 @@ export class ExeDevSandboxDriver implements SandboxDriver {
     }
 
     // ssh2 cannot cancel a remote command mid-flight, so `options?.signal`
-    // is deliberately not forwarded here — sandboxFromDriver (which
-    // this adapter builds on) owns caller-facing abort and rejects promptly
-    // while the VM keeps running the command. The remote command becomes an
+    // is deliberately not forwarded here — the execution environment built
+    // on this driver owns caller-facing abort and rejects promptly while
+    // the VM keeps running the command. The remote command becomes an
     // orphan: it runs to completion, and its result is discarded.
     const op = new Promise<{ stdout: string; stderr: string; exitCode: number }>((resolve, reject) => {
       this.ssh.exec(cmd, {}, (err, stream) => {
@@ -733,8 +682,13 @@ export class ExeDevSandboxDriver implements SandboxDriver {
         stream.stderr.on("data", (data: Buffer) => {
           stderr += data.toString();
         });
-        stream.on("close", (code: number) => {
-          finish({ stdout, stderr, exitCode: code ?? 0 });
+        stream.on("close", (code: number | null, signal?: string) => {
+          // A command ended by a signal has no exit code; report 128 + the
+          // signal number, as a shell does.
+          const signalNumber = signal
+            ? os.constants.signals[`SIG${signal.replace(/^SIG/, "")}` as NodeJS.Signals]
+            : undefined;
+          finish({ stdout, stderr, exitCode: code ?? (signalNumber ? 128 + signalNumber : 1) });
         });
         stream.on("error", (streamErr: Error) => {
           if (settled) return;
@@ -751,9 +705,9 @@ export class ExeDevSandboxDriver implements SandboxDriver {
 export function exedev(vm: ExeDevVm | string, options?: ExeDevAdapterOptions): SandboxFactory {
   const resolvedVm = typeof vm === "string" ? { host: vm } : vm;
   return {
-    async createSandbox(): Promise<Sandbox> {
-      const { ssh } = await sshConnect(resolvedVm, options ?? {});
-      const driver = new ExeDevSandboxDriver(ssh);
+    async createSandbox(request): Promise<ExecutionEnv> {
+      const { ssh, disconnect } = await sshConnect(resolvedVm, options ?? {});
+      const driver = new ExeDevSandboxDriver(ssh, disconnect);
 
       let sandboxCwd = "/home/user";
       try {
@@ -764,7 +718,9 @@ export function exedev(vm: ExeDevVm | string, options?: ExeDevAdapterOptions): S
         // Fall back to /home/user.
       }
 
-      return sandboxFromDriver(driver, sandboxCwd);
+      // `sandboxFromDriver` builds the Pi execution environment over the
+      // driver, at `sandboxCwd`.
+      return sandboxFromDriver(driver, sandboxCwd).createSandbox(request);
     },
   };
 }
@@ -855,7 +811,7 @@ import { exedev } from "../sandboxes/exedev";
 
 export function Assistant() {
 	useModel("anthropic/claude-sonnet-4-6");
-	useSandbox(exedev({ host: process.env.EXE_VM_HOST }));
+	useSandbox(() => exedev({ host: process.env.EXE_VM_HOST }), []);
 	return "You are a helpful assistant with a full sandbox.";
 }
 ```
@@ -878,12 +834,12 @@ import { createExeVm, exedev } from "../sandboxes/exedev";
 
 export function Assistant() {
 	useModel("anthropic/claude-sonnet-4-6");
-	useSandbox({
+	useSandbox(() => ({
 		async createSandbox(options) {
 			const vm = await createExeVm({ apiToken: process.env.EXE_API_TOKEN });
 			return exedev(vm).createSandbox(options);
 		},
-	});
+	}), []);
 	return "You are a helpful assistant with a full sandbox.";
 }
 ```
@@ -901,7 +857,7 @@ import { cloneExeVm, exedev } from "../sandboxes/exedev";
 
 export function Assistant() {
 	useModel("anthropic/claude-sonnet-4-6");
-	useSandbox({
+	useSandbox(() => ({
 		async createSandbox(options) {
 			const vm = await cloneExeVm({
 				apiToken: process.env.EXE_API_TOKEN,
@@ -909,7 +865,7 @@ export function Assistant() {
 			});
 			return exedev(vm).createSandbox(options);
 		},
-	});
+	}), []);
 	return "You are a helpful assistant with a full sandbox.";
 }
 ```
@@ -932,6 +888,100 @@ When updating an existing integration, inspect and compare it against this compl
 
 ## Upgrade Guide
 
-### Version 1 — 2026-06-14
+### Version 1 — 2026-10-16
 
 Initial version.
+
+### Version 2 — 2026-11-18
+
+Flue's sandbox contract changed. `SandboxFactory.createSandbox()` returns Pi's `ExecutionEnv` directly, and `SandboxEnvironments` is gone. `SandboxDriver` has seven methods: `readFile` returns the file's bytes, in place of the string `readFile` and `readFileBuffer`, and `exists` is gone. The environment answers existence checks from `stat`, so `stat` rejects a missing path with an error Flue reads as not found (`code: 'ENOENT'`, or, with no `code`, a message containing `No such file or directory`); any other `stat` failure propagates. Upgrade `@flue/runtime` to the version with this contract.
+
+```diff
+--- a/src/sandboxes/exedev.ts
++++ b/src/sandboxes/exedev.ts
+@@ -1,4 +1,4 @@
+-// flue-blueprint: sandbox/exedev@1
++// flue-blueprint: sandbox/exedev@2
+ /**
+  * exe.dev adapter for Flue.
+  *
+@@ -56,7 +56,7 @@
+   FileStat,
+   SandboxDriver,
+   SandboxFactory,
+-  SandboxEnvironments,
++  ExecutionEnv,
+ } from "@flue/runtime";
+ import * as fs from "node:fs";
+ import * as os from "node:os";
+@@ -513,21 +513,7 @@
+     return this.sftpPromise;
+   }
+ 
+-  async readFile(filePath: string): Promise<string> {
+-    const sftp = await this.getSftp();
+-    const op = new Promise<string>((resolve, reject) => {
+-      const chunks: Buffer[] = [];
+-      const stream = sftp.createReadStream(filePath, { encoding: "utf-8" });
+-      stream.on("data", (chunk: Buffer | string) => {
+-        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+-      });
+-      stream.on("end", () => resolve(Buffer.concat(chunks).toString("utf-8")));
+-      stream.on("error", reject);
+-    });
+-    return this.guarded("readFile", op);
+-  }
+-
+-  async readFileBuffer(filePath: string): Promise<Uint8Array> {
++  async readFile(filePath: string): Promise<Uint8Array> {
+     const sftp = await this.getSftp();
+     const op = new Promise<Uint8Array>((resolve, reject) => {
+       const chunks: Buffer[] = [];
+@@ -552,6 +538,8 @@
+   }
+ 
+   async stat(filePath: string): Promise<FileStat> {
++    // SFTP's `No such file` error is how the environment tells a missing
++    // path, which answers its existence checks.
+     const sftp = await this.getSftp();
+     const op = new Promise<FileStat>((resolve, reject) => {
+       sftp.stat(filePath, (err, stats) => {
+@@ -577,17 +565,6 @@
+       });
+     });
+     return this.guarded("readdir", op);
+-  }
+-
+-  async exists(filePath: string): Promise<boolean> {
+-    try {
+-      await this.stat(filePath);
+-      return true;
+-    } catch (err) {
+-      // Sandbox death must reject, not read as "file absent".
+-      if (err instanceof SandboxDiedError) throw err;
+-      return false;
+-    }
+   }
+ 
+   async mkdir(dirPath: string, options?: { recursive?: boolean }): Promise<void> {
+@@ -700,7 +677,7 @@
+ export function exedev(vm: ExeDevVm | string, options?: ExeDevAdapterOptions): SandboxFactory {
+   const resolvedVm = typeof vm === "string" ? { host: vm } : vm;
+   return {
+-    async createSandbox(request): Promise<SandboxEnvironments> {
++    async createSandbox(request): Promise<ExecutionEnv> {
+       const { ssh } = await sshConnect(resolvedVm, options ?? {});
+       const driver = new ExeDevSandboxDriver(ssh);
+ 
+@@ -713,8 +690,8 @@
+         // Fall back to /home/user.
+       }
+ 
+-      // `sandboxFromDriver` builds the Pi execution environments over the
+-      // driver, one per working directory, based at `sandboxCwd`.
++      // `sandboxFromDriver` builds the Pi execution environment over the
++      // driver, at `sandboxCwd`.
+       return sandboxFromDriver(driver, sandboxCwd).createSandbox(request);
+     },
+   };
+```

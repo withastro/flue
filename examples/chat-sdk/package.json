@@ -5,23 +5,24 @@
 	"scripts": {
 		"dev": "vite dev",
 		"build": "vite build",
-		"test:e2e": "node ./test/e2e.mjs"
+		"test:e2e": "node ./test/e2e.mjs",
+		"check:types": "tsc --noEmit"
 	},
 	"dependencies": {
 		"@chat-adapter/github": "*",
 		"@chat-adapter/state-memory": "*",
-		"@earendil-works/pi-ai": "^1.5.0",
+		"@earendil-works/pi-ai": "^1.8.0",
 		"@flue/runtime": "workspace:*",
 		"chat": "*",
-		"hono": "^4.12.32",
-		"just-bash": "^3.0.1",
-		"valibot": "^1.0.0"
+		"hono": "^4.13.13",
+		"just-bash": "^3.6.0",
+		"valibot": "^1.5.0"
 	},
 	"devDependencies": {
-		"@cloudflare/workers-types": "^5.20260721.1",
+		"@cloudflare/workers-types": "^5.20261019.1",
 		"@flue/cli": "workspace:*",
 		"@flue/vite": "workspace:*",
-		"vite": "^8.0.14",
-		"wrangler": "^4.113.0"
+		"vite": "^8.3.4",
+		"wrangler": "^4.151.2"
 	}
 }

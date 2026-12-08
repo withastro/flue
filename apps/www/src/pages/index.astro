@@ -1,4 +1,5 @@
 ---
+import BetaBanner from "../components/BetaBanner.astro";
 import "../styles/global.css";
 import { Code } from "astro:components";
 import { HERO, COPY_PROMPT } from "../code-snippets";
@@ -88,6 +89,7 @@ const piCells = piPixelPattern.flatMap((line, sourceRow) =>
     <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
   </head>
   <body class="bg-white text-gray-950 font-[system-ui,sans-serif] antialiased">
+    <BetaBanner />
 
     <!-- NAV -->
     <nav class="relative z-50 border-b border-gray-200 bg-white/80 backdrop-blur-sm lg:sticky lg:top-0">
@@ -255,14 +257,14 @@ const piCells = piPixelPattern.flatMap((line, sourceRow) =>
                 </svg>
                 <span class="font-[JetBrains_Mono,monospace] text-[13px] text-gray-600">flue run ./agents/assistant.ts</span>
               </div>
-              <!-- HTTP agent interaction mode -->
-              <div class="hidden sm:flex items-baseline gap-2 px-4 py-2.5" title="Prompt a persistent agent instance over HTTP">
+              <!-- dispatch() agent interaction mode -->
+              <div class="hidden sm:flex items-baseline gap-2 px-4 py-2.5" title="Send a message to a persistent agent instance from your code">
                 <svg class="w-3.5 h-3.5 text-blue-500 shrink-0 self-center" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <circle cx="12" cy="12" r="10"/>
                   <line x1="2" y1="12" x2="22" y2="12"/>
                   <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/>
                 </svg>
-                <span class="font-[JetBrains_Mono,monospace] text-[13px] text-gray-600">POST /agents/assistant/:id</span>
+                <span class="font-[JetBrains_Mono,monospace] text-[13px] text-gray-600">dispatch(MyAssistant, {'{'} id {'}'})</span>
               </div>
 
             </div>
@@ -466,7 +468,7 @@ const piCells = piPixelPattern.flatMap((line, sourceRow) =>
             </div>
             <div class="flex-1 border-x border-b border-gray-300 p-6">
               <h3 class="font-heading text-xl font-semibold tracking-tight text-gray-950">Agents</h3>
-              <p class="mt-1.5 text-[15px] text-gray-600 leading-relaxed">Build agents that can keep context across conversations and events as they autonomously work toward a goal. Each one is durable, stateful, and addressable over HTTP.</p>
+              <p class="mt-1.5 text-[15px] text-gray-600 leading-relaxed">Build agents that can keep context across conversations and events as they autonomously work toward a goal. Each one is durable, stateful, and addressable from your code, your server, or the SDK.</p>
             </div>
           </a>
 

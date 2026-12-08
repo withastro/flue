@@ -9,8 +9,8 @@ import * as v from 'valibot';
  * calls `usePersistentState` and `useInstruction`.
  *
  * The machine is advisory, not structural: every phase hook stays mounted
- * for the agent's whole life (see `agents/support.ts` — hook calls are
- * never conditional). `check(phase)` and `enter(phase)` give phase-guarded
+ * for the agent's whole life (see `agents/support.ts`, which mounts every
+ * phase unconditionally). `check(phase)` and `enter(phase)` give phase-guarded
  * tools a deterministic legality check and a way to announce a move through
  * the transition tool's own result, without ever reshaping the render.
  */

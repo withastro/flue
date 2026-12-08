@@ -1,4 +1,5 @@
 ---
+import BetaBanner from '../components/docs/BetaBanner.astro';
 import type { MarkdownHeading } from 'astro';
 import DocsCover from '../components/docs/DocsCover.astro';
 import DocsHeader from '../components/docs/DocsHeader.astro';
@@ -83,6 +84,7 @@ const formattedReviewedDate = lastReviewedAt?.toLocaleDateString('en-US', {
 		<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
 	</head>
 	<body>
+		<BetaBanner />
 		<a class="fixed left-4 -top-16 z-[100] rounded-lg bg-blue-500 px-3 py-2 text-white focus:top-4" href="#main-content">Skip to content</a>
 		<DocsHeader currentSlug={currentSlug} />
 		<MobileDocsNavigation groups={currentSection.groups} currentSlug={currentSlug} sectionTitle={currentSection.title} />

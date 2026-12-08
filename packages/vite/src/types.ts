@@ -16,28 +16,17 @@
 // from `@flue/vite`.
 
 export interface LoadFlueNodeApplicationOptions {
-	/** Local (dev) mode: dev error rendering, dev SQLite file, lifecycle logs. */
+	/** Local (dev) mode: dev error rendering and the dev storage directory. */
 	local?: boolean;
 	/** Environment for the runtime; defaults to `process.env`. */
 	env?: Record<string, string | undefined>;
 }
 
-/** An activity lease marking an in-flight request; release it when the request settles. */
-export interface FlueNodeActivityLease {
-	release(): void;
-}
-
-/** The loaded application's lifecycle surface (admission, drain, shutdown). */
+/** The loaded application's lifecycle surface. */
 export interface LoadedFlueNodeApplication {
 	fetch(request: Request, env?: unknown): Response | Promise<Response>;
-	/** Take an activity lease marking an in-flight request; `pauseAdmissions()` rejects new leases. */
-	enterActivity(): FlueNodeActivityLease;
-	/** Stop admitting new durable work (drain phase). */
-	pauseAdmissions(): void;
-	/** Graceful shutdown: coordinator, instrumentation, persistence. */
-	stop(timeoutMs?: number): Promise<void>;
-	/** Synchronous best-effort teardown for abnormal exits. */
-	closeSync(): void;
+	/** Close every open agent instance; interrupted work resumes on next open. */
+	stop(): Promise<void>;
 }
 
 export interface StartFlueNodeServerOptions extends LoadFlueNodeApplicationOptions {

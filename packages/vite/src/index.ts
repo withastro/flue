@@ -22,7 +22,6 @@ export { flueWorkerConfig } from './cloudflare-worker-config.ts';
 export type { FlueResolvedProjectInfo, FlueVitePluginApi } from './flue-plugin.ts';
 export { flue } from './flue-plugin.ts';
 export type {
-	FlueNodeActivityLease,
 	FlueNodeServer,
 	LoadedFlueNodeApplication,
 	LoadFlueNodeApplicationOptions,

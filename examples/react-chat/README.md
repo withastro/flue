@@ -3,7 +3,7 @@
 A Flue server plus a React UI driven by `@flue/react` hooks. Exercises the
 offline scripted `assistant` agent, the real-model `helper` agent
 (`ANTHROPIC_API_KEY` required), and a `demo` agent whose deterministic
-background job is a model-callable action (formerly a workflow).
+background job is a model-callable tool.
 
 ## Vite arrangement (two configs)
 

@@ -1,7 +1,7 @@
 ---
 {
   "kind": "sandbox",
-  "version": 1,
+  "version": 2,
   "website": "https://boxd.sh",
   "aliases": ["@boxd-sh/sdk"]
 }
@@ -45,7 +45,7 @@ Write this file verbatim. Do not "improve" it — it conforms to the published
 `SandboxDriver` contract.
 
 ```ts
-// flue-blueprint: sandbox/boxd@1
+// flue-blueprint: sandbox/boxd@2
 /**
  * boxd adapter for Flue.
  *
@@ -62,10 +62,9 @@ Write this file verbatim. Do not "improve" it — it conforms to the published
  *
  * export function Assistant() {
  *   useModel('anthropic/claude-sonnet-4-6');
- *   useSandbox({
- *     // Lazy, per the SandboxFactory contract: constructing this object is
- *     // cheap; the expensive boxd VM creation happens once, inside
- *     // createSandbox(), at initialization — never on a re-render.
+ *   useSandbox(() => ({
+ *     // With `[]` deps, the factory is created once per agent instance, so
+ *     // the boxd VM is created on first use, not on every render.
  *     async createSandbox(options) {
  *       const client = new Compute({ apiKey: process.env.BOXD_API_KEY });
  *       const box = await client.box.create({ name: 'my-agent' });
@@ -74,13 +73,13 @@ Write this file verbatim. Do not "improve" it — it conforms to the published
  *       // rejects the call instead of hanging it.
  *       return boxd(box, { client }).createSandbox(options);
  *     },
- *   });
+ *   }), []);
  *   return 'You are a helpful assistant with a full sandbox.';
  * }
  * ```
  */
 import { sandboxFromDriver, SandboxDiedError } from '@flue/runtime';
-import type { SandboxDriver, SandboxFactory, Sandbox, FileStat } from '@flue/runtime';
+import type { SandboxDriver, SandboxFactory, ExecutionEnv } from '@flue/runtime';
 import { NotFoundError } from '@boxd-sh/sdk';
 import type { Box as BoxdBox, Compute } from '@boxd-sh/sdk';
 
@@ -172,9 +171,10 @@ const TERMINAL_VM_STATUSES = new Set(['destroyed', 'failed', 'stopped']);
  * command on a healthy VM is never interrupted.
  *
  * Liveness only: this never races the caller's abort signal. Caller-facing
- * cancellation is owned one layer up, by `sandboxFromDriver`'s `exec`
- * abort race — it rejects promptly on abort and consumes this promise's
- * eventual settlement once the caller has already been released.
+ * cancellation is owned one layer up, by the execution environment
+ * `sandboxFromDriver` builds on this driver — it rejects promptly on abort
+ * and consumes this promise's eventual settlement once the caller has
+ * already been released.
  */
 function raceVmDeath<T>(
 	client: Compute,
@@ -244,9 +244,9 @@ function raceVmDeath<T>(
  *
  * boxd's `box.exec()` takes an argv array and has no native `cwd` option,
  * so we route everything through `bash -lc` and prepend `cd <cwd>` when
- * the caller passes one. Filesystem operations that don't have a direct
- * SDK analogue (`stat`, `readdir`, `mkdir`, `rm`, `exists`) are implemented
- * via shell commands, the same pattern the Daytona adapter uses.
+ * the caller passes one. The SDK has no `stat`, `readdir`, `mkdir`, or
+ * `rm`, so the driver omits them and the Flue environment runs them through
+ * `exec` (GNU coreutils, default on the boxd Ubuntu image).
  *
  * When a `Compute` client is available, every SDK call goes through the
  * death detector so a call that is in flight when the VM dies settles
@@ -268,88 +268,12 @@ class BoxdSandboxDriver implements SandboxDriver {
 		return raceVmDeath(this.client, this.box.id, operation, call);
 	}
 
-	async readFile(path: string): Promise<string> {
-		const bytes = await this.guarded('readFile', this.box.readFile(path));
-		return new TextDecoder('utf-8').decode(bytes);
-	}
-
-	async readFileBuffer(path: string): Promise<Uint8Array> {
+	async readFile(path: string): Promise<Uint8Array> {
 		return this.guarded('readFile', this.box.readFile(path));
 	}
 
 	async writeFile(path: string, content: string | Uint8Array): Promise<void> {
 		await this.guarded('writeFile', this.box.writeFile(path, content));
-	}
-
-	async stat(path: string): Promise<FileStat> {
-		// `stat -c` is GNU stat (default on the boxd Ubuntu image). Format:
-		//   <type>|<size>|<mtime-epoch>
-		const result = await this.runShell(
-			'stat',
-			`stat -c '%F|%s|%Y' ${shellQuote(path)}`,
-		);
-		if (result.exitCode !== 0) {
-			throw new Error(`[flue:boxd] stat failed for ${path}: ${result.stdout || result.stderr}`);
-		}
-		const fields = result.stdout.trim().split('|');
-		const [type, sizeStr, mtimeStr] = fields;
-		const size = Number(sizeStr);
-		const mtimeSecs = Number(mtimeStr);
-		const mtime = new Date(mtimeSecs * 1000);
-		if (
-			fields.length !== 3 ||
-			!sizeStr ||
-			!mtimeStr ||
-			!Number.isSafeInteger(size) ||
-			size < 0 ||
-			!Number.isSafeInteger(mtimeSecs) ||
-			!Number.isFinite(mtime.getTime())
-		) {
-			throw new Error(`[flue:boxd] malformed stat output for ${path}`);
-		}
-		return {
-			isFile: type === 'regular file' || type === 'regular empty file',
-			isDirectory: type === 'directory',
-			isSymbolicLink: type === 'symbolic link',
-			size,
-			mtime,
-		};
-	}
-
-	async readdir(path: string): Promise<string[]> {
-		// `ls -A` excludes `.` and `..` but lists dotfiles. `-1` forces one
-		// entry per line so we don't have to parse columns.
-		const result = await this.runShell('readdir', `ls -A1 ${shellQuote(path)}`);
-		if (result.exitCode !== 0) {
-			throw new Error(
-				`[flue:boxd] readdir failed for ${path}: ${result.stdout || result.stderr}`,
-			);
-		}
-		return result.stdout.split('\n').filter((line) => line.length > 0);
-	}
-
-	async exists(path: string): Promise<boolean> {
-		const result = await this.runShell('exists', `test -e ${shellQuote(path)}`);
-		return result.exitCode === 0;
-	}
-
-	async mkdir(path: string, options?: { recursive?: boolean }): Promise<void> {
-		const cmd = options?.recursive
-			? `mkdir -p ${shellQuote(path)}`
-			: `mkdir ${shellQuote(path)}`;
-		const result = await this.runShell('mkdir', cmd);
-		if (result.exitCode !== 0) {
-			throw new Error(`[flue:boxd] mkdir failed for ${path}: ${result.stdout || result.stderr}`);
-		}
-	}
-
-	async rm(path: string, options?: { recursive?: boolean; force?: boolean }): Promise<void> {
-		const flags = `${options?.recursive ? 'r' : ''}${options?.force ? 'f' : ''}`;
-		const flagArg = flags ? `-${flags} ` : '';
-		const result = await this.runShell('rm', `rm ${flagArg}${shellQuote(path)}`);
-		if (result.exitCode !== 0) {
-			throw new Error(`[flue:boxd] rm failed for ${path}: ${result.stdout || result.stderr}`);
-		}
 	}
 
 	async exec(
@@ -379,9 +303,9 @@ class BoxdSandboxDriver implements SandboxDriver {
 			: command;
 		// Flue and boxd both express command timeouts in milliseconds. boxd's
 		// exec does not accept an AbortSignal, so it is deliberately not
-		// forwarded here — sandboxFromDriver (which this adapter builds
-		// on) owns caller-facing abort and rejects promptly while the VM
-		// keeps running the command.
+		// forwarded here — the execution environment built on this driver
+		// owns caller-facing abort and rejects promptly while the VM keeps
+		// running the command.
 		const result = await this.guarded(
 			operation,
 			this.box.exec(['bash', '-lc', wrapped], {
@@ -405,13 +329,15 @@ class BoxdSandboxDriver implements SandboxDriver {
 export function boxd(box: BoxdBox, options?: BoxdAdapterOptions): SandboxFactory {
 	let readyPromise: Promise<void> | undefined;
 	return {
-		async createSandbox(): Promise<Sandbox> {
+		async createSandbox(request): Promise<ExecutionEnv> {
 			const sandboxCwd = options?.cwd ?? '/home/boxd';
 			// Probe once per box, not once per session.
 			readyPromise ??= waitForReady(box, options?.readyTimeoutMs ?? 30_000);
 			await readyPromise;
 			const driver = new BoxdSandboxDriver(box, options?.client);
-			return sandboxFromDriver(driver, sandboxCwd);
+			// `sandboxFromDriver` builds the Pi execution environment over the
+			// driver, at `sandboxCwd`.
+			return sandboxFromDriver(driver, sandboxCwd).createSandbox(request);
 		},
 	};
 }
@@ -464,10 +390,9 @@ import { boxd } from '../sandboxes/boxd'; // adjust path to match the user's lay
 
 export function Assistant() {
 	useModel('anthropic/claude-sonnet-4-6');
-	useSandbox({
-		// Lazy, per the SandboxFactory contract: constructing this object is
-		// cheap; the expensive boxd VM creation happens once, inside
-		// createSandbox(), at initialization — never on a re-render.
+	useSandbox(() => ({
+		// With `[]` deps, the factory is created once per agent instance, so
+		// the boxd VM is created on first use, not on every render.
 		async createSandbox(options) {
 			const client = new Compute({ apiKey: process.env.BOXD_API_KEY });
 			const box = await client.box.create({ name: `agent-${Date.now()}` });
@@ -477,7 +402,7 @@ export function Assistant() {
 			// Keep the client open while the sandbox is in use.
 			return boxd(box, { client }).createSandbox(options);
 		},
-	});
+	}), []);
 	return 'You are a helpful assistant with a full sandbox.';
 }
 ```
@@ -508,6 +433,92 @@ When updating an existing integration, inspect and compare it against this compl
 
 ## Upgrade Guide
 
-### Version 1 — 2026-06-14
+### Version 1 — 2026-10-16
 
 Initial version.
+
+### Version 2 — 2026-11-18
+
+Flue's sandbox contract changed. `SandboxFactory.createSandbox()` returns Pi's `ExecutionEnv` directly, and `SandboxEnvironments` is gone. `SandboxDriver` has seven methods: `readFile` returns the file's bytes, in place of the string `readFile` and `readFileBuffer`, and `exists` is gone. The environment answers existence checks from `stat`, so `stat` rejects a missing path with an error Flue reads as not found (`code: 'ENOENT'`, or, with no `code`, a message containing `No such file or directory`); any other `stat` failure propagates. Upgrade `@flue/runtime` to the version with this contract.
+
+```diff
+--- a/src/sandboxes/boxd.ts
++++ b/src/sandboxes/boxd.ts
+@@ -1,4 +1,4 @@
+-// flue-blueprint: sandbox/boxd@1
++// flue-blueprint: sandbox/boxd@2
+ /**
+  * boxd adapter for Flue.
+  *
+@@ -32,7 +32,7 @@
+  * ```
+  */
+ import { sandboxFromDriver, SandboxDiedError } from '@flue/runtime';
+-import type { SandboxDriver, SandboxFactory, SandboxEnvironments, FileStat } from '@flue/runtime';
++import type { SandboxDriver, SandboxFactory, ExecutionEnv, FileStat } from '@flue/runtime';
+ import { NotFoundError } from '@boxd-sh/sdk';
+ import type { Box as BoxdBox, Compute } from '@boxd-sh/sdk';
+ 
+@@ -198,7 +198,7 @@
+  * boxd's `box.exec()` takes an argv array and has no native `cwd` option,
+  * so we route everything through `bash -lc` and prepend `cd <cwd>` when
+  * the caller passes one. Filesystem operations that don't have a direct
+- * SDK analogue (`stat`, `readdir`, `mkdir`, `rm`, `exists`) are implemented
++ * SDK analogue (`stat`, `readdir`, `mkdir`, `rm`) are implemented
+  * via shell commands, the same pattern the Daytona adapter uses.
+  *
+  * When a `Compute` client is available, every SDK call goes through the
+@@ -221,12 +221,7 @@
+ 		return raceVmDeath(this.client, this.box.id, operation, call);
+ 	}
+ 
+-	async readFile(path: string): Promise<string> {
+-		const bytes = await this.guarded('readFile', this.box.readFile(path));
+-		return new TextDecoder('utf-8').decode(bytes);
+-	}
+-
+-	async readFileBuffer(path: string): Promise<Uint8Array> {
++	async readFile(path: string): Promise<Uint8Array> {
+ 		return this.guarded('readFile', this.box.readFile(path));
+ 	}
+ 
+@@ -242,6 +237,8 @@
+ 			`stat -c '%F|%s|%Y' ${shellQuote(path)}`,
+ 		);
+ 		if (result.exitCode !== 0) {
++			// stat's stderr (`No such file or directory`) is how the environment
++			// tells a missing path, which answers its existence checks.
+ 			throw new Error(`[flue:boxd] stat failed for ${path}: ${result.stdout || result.stderr}`);
+ 		}
+ 		const fields = result.stdout.trim().split('|');
+@@ -279,11 +276,6 @@
+ 			);
+ 		}
+ 		return result.stdout.split('\n').filter((line) => line.length > 0);
+-	}
+-
+-	async exists(path: string): Promise<boolean> {
+-		const result = await this.runShell('exists', `test -e ${shellQuote(path)}`);
+-		return result.exitCode === 0;
+ 	}
+ 
+ 	async mkdir(path: string, options?: { recursive?: boolean }): Promise<void> {
+@@ -358,14 +350,14 @@
+ export function boxd(box: BoxdBox, options?: BoxdAdapterOptions): SandboxFactory {
+ 	let readyPromise: Promise<void> | undefined;
+ 	return {
+-		async createSandbox(request): Promise<SandboxEnvironments> {
++		async createSandbox(request): Promise<ExecutionEnv> {
+ 			const sandboxCwd = options?.cwd ?? '/home/boxd';
+ 			// Probe once per box, not once per session.
+ 			readyPromise ??= waitForReady(box, options?.readyTimeoutMs ?? 30_000);
+ 			await readyPromise;
+ 			const driver = new BoxdSandboxDriver(box, options?.client);
+-			// `sandboxFromDriver` builds the Pi execution environments over the
+-			// driver, one per working directory, based at `sandboxCwd`.
++			// `sandboxFromDriver` builds the Pi execution environment over the
++			// driver, at `sandboxCwd`.
+ 			return sandboxFromDriver(driver, sandboxCwd).createSandbox(request);
+ 		},
+ 	};
+```

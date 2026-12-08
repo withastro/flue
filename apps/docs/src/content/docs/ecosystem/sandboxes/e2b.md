@@ -20,16 +20,16 @@ The blueprint installs `e2b` when needed and creates `sandboxes/e2b.ts` in your 
 
 ```ts title="<source-root>/sandboxes/e2b.ts (abridged)"
 // flue-blueprint: sandbox/e2b@2
-import { sandboxFromDriver, useModel } from '@flue/runtime';
-import type { SandboxDriver, SandboxFactory, Sandbox, FileStat } from '@flue/runtime';
+import { sandboxFromDriver } from '@flue/runtime';
+import type { SandboxDriver, SandboxFactory, ExecutionEnv, FileStat } from '@flue/runtime';
 import type { Sandbox as E2BSandbox } from 'e2b';
 
 class E2BSandboxDriver implements SandboxDriver {
   constructor(private sandbox: E2BSandbox) {}
 
-  /* Implements file reads, writes, stat, listing, existence, and mkdir with sandbox.files. */
+  /* Implements file reads, writes, stat, listing, and mkdir with sandbox.files. */
 
-  /* Rejects recursive or force before calling sandbox.files.remove(). */
+  /* Omits rm; Flue runs it through exec(). */
 
   /* Implements exec() with sandbox.commands.run(), forwarding timeoutMs unchanged
      and returning a non-zero exit (CommandExitError) as a result. */
@@ -37,16 +37,16 @@ class E2BSandboxDriver implements SandboxDriver {
 
 export function e2b(sandbox: E2BSandbox): SandboxFactory {
   return {
-    async createSandbox(): Promise<Sandbox> {
+    async createSandbox(request): Promise<ExecutionEnv> {
       const sandboxCwd = '/home/user';
       const driver = new E2BSandboxDriver(sandbox);
-      return sandboxFromDriver(driver, sandboxCwd);
+      return sandboxFromDriver(driver, sandboxCwd).createSandbox(request);
     },
   };
 }
 ```
 
-Pass an initialized E2B `Sandbox` to `e2b(...)`, then pass the returned factory to the agent's `useSandbox(...)` call. Flue resolves workspace paths from `/home/user`, exposes E2B's files and commands through session operations, forwards command timeouts in milliseconds, and reports only the file metadata E2B exposes. E2B's direct remove API has no recursive or force controls, so the adapter rejects either option before deletion. Your application remains responsible for sandbox configuration and lifecycle.
+Pass an initialized E2B `Sandbox` to `e2b(...)`, then return the factory from the agent's `useSandbox(() => ..., [])` function. Flue resolves workspace paths from `/home/user`, exposes E2B's files and commands through session operations, forwards command timeouts in milliseconds, and reports only the file metadata E2B exposes. E2B's remove API has no recursive or force controls, so Flue runs `rm` in the sandbox's shell. Your application remains responsible for sandbox configuration and lifecycle.
 
 ## Configure
 
@@ -69,15 +69,17 @@ import { e2b } from '../sandboxes/e2b';
 
 export function Assistant() {
   useModel('anthropic/claude-sonnet-4-6');
-  useSandbox({
-    // Lazy, per the SandboxFactory contract: constructing this object is
-    // cheap; the expensive E2B sandbox creation happens once, inside
-    // createSandbox(), at initialization — never on a re-render.
-    async createSandbox(options) {
-      const sandbox = await Sandbox.create();
-      return e2b(sandbox).createSandbox(options);
-    },
-  });
+  useSandbox(
+    () => ({
+      // With `[]` deps, the factory is created once per agent instance, so
+      // the E2B sandbox is created on first use, not on every render.
+      async createSandbox(options) {
+        const sandbox = await Sandbox.create();
+        return e2b(sandbox).createSandbox(options);
+      },
+    }),
+    [],
+  );
 }
 ```
 

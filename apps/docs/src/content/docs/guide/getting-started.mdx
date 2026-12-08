@@ -6,12 +6,12 @@ lastReviewedAt: 2026-07-21
 
 import CopyPrompt from '../../../components/docs/CopyPrompt.astro';
 
-**Flue** is the open agent framework, from the creators of [Astro](https://astro.build/). Use a React-like hooks API to build agents in TypeScript using your favorite LLMs. Run them locally or deploy them anywhere: Node.js, Cloudflare, GitHub Actions, GitHub CI/CD, etc.
+**Flue** is the open agent framework, from the creators of [Astro](https://astro.build/). Use a React-like hooks API to build agents in TypeScript using your favorite LLMs. Run them locally or deploy them anywhere: Node.js, Cloudflare, GitHub Actions, GitLab CI/CD, and more.
 
 ## Prerequisites
 
-- **Node.js** — `>=22.19.0` minimum required version.
-- **LLM** — API key(s) to connect to your favorite model provider. Flue is built on Pi, and supports [all Pi providers](https://pi.dev/docs/latest/providers) out of the box. Flue's [Cloudflare runtime](/docs/guide/cloudflare-target/) provides a built-in `cloudflare/*` AI gateway, no API keys required.
+- **Node.js** `>=22.19.0` is the minimum required version.
+- **An LLM provider** needs API keys to connect to your favorite model provider. Flue is built on Pi, and supports [all Pi providers](https://pi.dev/docs/latest/providers) out of the box. Flue's [Cloudflare runtime](/docs/guide/cloudflare-target/) provides built-in `cloudflare/*` models through AI Gateway, with no API keys required.
 
 ## Automatic Installation
 
@@ -49,7 +49,7 @@ And finally, create your first `src/agents/assistant.ts`:
 import { useModel } from '@flue/runtime';
 
 // This is your first agent: `Assistant`.
-// It's return value is your agent's instructions, which become the agent's "system" instructions.
+// Its return value is your agent's instructions, which become the agent's "system" instructions.
 // Flue Hooks like `useModel()` allow you to customize and modify your agent abilities.
 export function Assistant() {
 	useModel('anthropic/claude-haiku-4-5');
@@ -57,9 +57,9 @@ export function Assistant() {
 }
 ```
 
-Congratulations, you just built your first agent! From here you can shape its behavior and add capabilities — or keep going and put it behind a real server.
+Congratulations, you just built your first agent! From here you can shape its behavior and add capabilities, or keep going and run it.
 
-You can use any [Model/Provider](/docs/guide/models/) that Pi supports. In the example above, we use Claude Haiku. Whichever you choose, just be sure to provide the required API keys to the agent runtime. Its recommended to use a `.env` file to manage your API keys:
+You can use any [Model/Provider](/docs/guide/models/) that Pi supports. In the example above, we use Claude Haiku. Whichever you choose, just be sure to provide the required API keys to the agent runtime. It's recommended to use a `.env` file to manage your API keys:
 
 ```
 # .env
@@ -74,7 +74,7 @@ You can now spin up new agents from your terminal, running on your local machine
 npx flue run src/agents/assistant.ts --message "Say hello in five words or fewer."
 ```
 
-Agents are addressable, so you can message with a specific agent by passing an agent ID (`--id`). Agent conversations are persistent — the second message remembers the first. See [`flue run`](/docs/cli/run/) for the full set of flags.
+Agents are addressable, so you can message with a specific agent by passing an agent ID (`--id`). Agent conversations are persistent, so the second message remembers the first. See [`flue run`](/docs/cli/run/) for the full set of flags.
 
 ```bash
 npx flue run src/agents/assistant.ts --id hello-1 --message "What's a good name for a pet crab?"
@@ -83,9 +83,9 @@ npx flue run src/agents/assistant.ts --id hello-1 --message "Give me three more.
 
 Congratulations! You just ran your first Flue agent. You can use `flue run` to run agents on your local machine, or in CI environments like [GitHub Actions](/docs/ecosystem/deploy/github-actions/) and [GitLab CI/CD](/docs/ecosystem/deploy/gitlab-ci/).
 
-## Deploy your agent
+## Serve your agent
 
-To host your agent remotely, you'll need to deploy it. Flue uses [Hono](http://hono.dev/) and [Vite](https://vite.dev/) to power its server framework and build pipeline, respectively. Follow the following steps to build your agent for deployment.
+`flue run` is all you need for local tools, scripts, and CI jobs. To reach your agent from a browser, another service, or a webhook, put it behind your own server. Your server is a [Hono](https://hono.dev/) app that you write, built with [Vite](https://vite.dev/), and Flue gives you a router to mount your agent in it.
 
 ### 1. Install dependencies
 
@@ -95,7 +95,7 @@ npm install @flue/vite hono vite
 
 ### 2. Configure the project
 
-Create two small config files at the project root:
+Create a `vite.config.ts` file at the project root:
 
 ```ts title="vite.config.ts"
 import { flue } from '@flue/vite';
@@ -106,11 +106,23 @@ export default defineConfig({
 });
 ```
 
-If you are deploying to Cloudflare, then you should also install `@cloudflare/vite-plugin` and add `cloudflare()` after `flue()` in the Vite plugins array. see the [Cloudflare runtime](/docs/guide/cloudflare-target/) guide for more.
+If you are deploying to Cloudflare, also install `@cloudflare/vite-plugin` and add `cloudflare()` after `flue()`, passing it Flue's generated Worker config:
 
-### 3. Build your app router
+```ts title="vite.config.ts"
+import { cloudflare } from '@cloudflare/vite-plugin';
+import { flue, flueWorkerConfig } from '@flue/vite';
+import { defineConfig } from 'vite';
 
-`src/app.ts` is the special file where your Flue app router always lives. Create your [Hono](https://hono.dev/) application instance, mount your agent, and export it so that it gets picked up by your build.
+export default defineConfig({
+	plugins: [flue(), cloudflare({ config: flueWorkerConfig() })],
+});
+```
+
+See the [Cloudflare runtime](/docs/guide/cloudflare-target/) guide for `wrangler.jsonc` and migrations.
+
+### 3. Write your server
+
+`src/app.ts` is your server's entrypoint. Create your [Hono](https://hono.dev/) application instance, mount your agent, and export it so that it gets picked up by your build.
 
 ```ts title="src/app.ts"
 import { createAgentRouter } from '@flue/runtime/routing';
@@ -135,24 +147,39 @@ As mentioned, Flue leverages Vite to power its dev and build pipeline. To spin u
 npx vite dev
 ```
 
-Vite spins up your `app.ts` (by default at `http://localhost:5173`) application and servers your agents at the routes that you defined. Test your setup by sending your agent a message — one `POST` per message, `202` on admission:
+Vite spins up your `app.ts` (by default at `http://localhost:5173`) and serves your agents at the routes that you defined. Test your setup by sending your agent a message. The server answers `202` with a receipt once the message is stored:
 
 ```bash
 curl -X POST http://localhost:5173/agents/assistant/hello-1 \
   -H 'content-type: application/json' \
-  -d '{"kind":"user","body":"Tell me a joke."}'
+  -d '{"message":"Tell me a joke."}'
 ```
 
-The `hello-1` in the URL is the agent ID, the same `--id` you passed to `flue run` above. Read the conversation back with `curl "http://localhost:5173/agents/assistant/hello-1?view=history"`, or use the [Flue Agent SDK](/docs/sdk/overview/) and [React hooks](/docs/guide/react/) when you're ready to build real product experiences.
+The `hello-1` in the URL is the agent ID, the same `--id` you passed to `flue run` above. Read the whole conversation with `curl http://localhost:5173/agents/assistant/hello-1`.
+
+From application code, connect with the [Flue Agent SDK](/docs/sdk/overview/) (`npm install @flue/sdk`) instead. It runs in browsers, Node.js services, and other Workers, and addresses one agent instance by its URL:
+
+```ts
+import { createFlueClient } from '@flue/sdk';
+
+const assistant = createFlueClient({ url: 'http://localhost:5173/agents/assistant/hello-1' });
+const receipt = await assistant.dispatch('Tell me another one.');
+const reply = await assistant.read(receipt);
+console.log(reply.text);
+```
+
+For chat interfaces, [`@flue/react`](/docs/guide/react/) builds on the same client.
 
 `vite build` will produce a runnable `dist/server.mjs` build output for the `"node"` runtime target, or a deployable Cloudflare Worker when configured with the `"cloudflare"` runtime target.
 
-Congratulations, you've completed our quickstart guide! You have created your first Flue agent, run it locally, and successfully built it for production.
+Congratulations, you've completed our quickstart guide! You have created your first Flue agent, run it locally, served it from your own server, and built it for production.
 
 ## Next steps
 
-- [Agents](/docs/guide/building-agents/) — configure the model, add capabilities, and understand how conversations persist over time.
-- [Tools](/docs/guide/tools/), [Skills](/docs/guide/skills/), and [Sandboxes](/docs/guide/sandboxes/) — give your agent real capabilities and a workspace to work in.
-- [Routing](/docs/guide/routing/) — mount additional agents and application routes in `app.ts`.
-- [Deploy to Cloudflare](/docs/ecosystem/deploy/cloudflare/) or [Node.js](/docs/ecosystem/deploy/node/) — host your agent for real traffic.
-- [Agent SDK](/docs/sdk/overview/) and [React](/docs/guide/react/) — build product experiences on top of a deployed agent.
+- [Agents](/docs/guide/building-agents/): configure the model, add capabilities, and understand how conversations persist over time.
+- [Tools](/docs/guide/tools/), [Skills](/docs/guide/skills/), and [Sandboxes](/docs/guide/sandboxes/): give your agent real capabilities and a workspace to work in.
+- [Workflows](/docs/guide/workflows/): drive agents from scripts and CI jobs with `dispatch()` and `init()`.
+- [Routing](/docs/guide/routing/): mount additional agents, protect them, and add your own routes in `app.ts`.
+- [Agent SDK](/docs/sdk/overview/) and [React](/docs/guide/react/): connect to your agents from browsers and other services.
+- [Channels](/docs/guide/channels/): connect Slack, GitHub, Stripe, and other providers with `flue add channel`.
+- [Deploy to Cloudflare](/docs/ecosystem/deploy/cloudflare/) or [Node.js](/docs/ecosystem/deploy/node/): host your agent for real traffic.

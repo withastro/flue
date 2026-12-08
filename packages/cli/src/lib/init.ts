@@ -36,12 +36,12 @@ export interface ScaffoldFile {
  * Kept in sync with the ranges the repo's own examples use.
  */
 const DEPENDENCY_VERSIONS = {
-	cloudflareVitePlugin: '^1.39.2',
-	hono: '^4.12.32',
+	cloudflareVitePlugin: '^1.64.0',
+	hono: '^4.13.13',
 	typescript: '^7.0.2',
 	typesNode: '^22.10.10',
-	vite: '^8.0.14',
-	wrangler: '^4.113.0',
+	vite: '^8.3.4',
+	wrangler: '^4.151.2',
 } as const;
 
 /** `npm` unless the invoking package manager identifies itself otherwise. */
@@ -199,7 +199,7 @@ function renderApp(): string {
 		`//`,
 		`//   curl -X POST http://localhost:5173/agents/hello/my-first-chat \\`,
 		`//     -H 'content-type: application/json' \\`,
-		`//     -d '{"kind":"user","body":"Tell me a joke."}'`,
+		`//     -d '{"message":"Tell me a joke."}'`,
 		`app.route('/agents/hello', createAgentRouter(Hello));`,
 		``,
 		`export default app;`,
@@ -211,11 +211,10 @@ function renderDb(): string {
 	return [
 		`import { sqlite } from '@flue/runtime/node';`,
 		``,
-		`// Conversations, attachments, and accepted submissions are stored here so`,
-		`// they survive a restart. Swap in another adapter (Postgres, libSQL, ...)`,
-		`// when one host's SQLite file is no longer enough:`,
+		`// Each agent instance's conversation lives in its own SQLite file under`,
+		`// ./data, so it survives a restart. For another backend, see:`,
 		`// https://flueframework.com/docs/guide/database/`,
-		`export default sqlite('./data/flue.db');`,
+		`export default sqlite('./data');`,
 		``,
 	].join('\n');
 }
@@ -243,8 +242,8 @@ function renderWrangler(opts: InitPlanOptions): string {
 		`\t"name": "${projectNameFrom(opts.targetDir)}",`,
 		`\t"compatibility_date": "2026-06-01",`,
 		`\t"compatibility_flags": ["nodejs_compat"],`,
-		`\t// Workers Traces shows each agent response as a trace with agent-level`,
-		`\t// spans: https://flueframework.com/docs/guide/observability/#cloudflare`,
+		`\t// Workers Traces and Logs for the deployed Worker:`,
+		`\t// https://flueframework.com/docs/guide/observability/`,
 		`\t"observability": { "traces": { "enabled": true } },`,
 		`\t// Keyless \`cloudflare/...\` models run through this Workers AI binding.`,
 		`\t// It reaches your Cloudflare account even in local dev:`,

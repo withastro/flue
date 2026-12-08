@@ -1,6 +1,6 @@
 ---
 title: CLI
-description: The flue command-line interface — invocation, command catalog, global flags, and exit codes.
+description: The flue command-line interface. Invocation, command catalog, and global flags.
 lastReviewedAt: 2026-07-21
 ---
 
@@ -25,12 +25,12 @@ npx flue run src/agents/assistant.ts -m "Say hello"
 ## Commands
 
 - [`flue init [directory]`](/docs/cli/init/) — scaffold a starter Flue project, prompting for the build target and server setup when flags are omitted.
-- [`flue run <path>`](/docs/cli/run/) — run one agent module locally without a server: submit one message, stream the turn, print the reply, exit.
+- [`flue run <path>`](/docs/cli/run/) — run one agent module locally without a server: submit one message, stream its events, print the reply, exit.
 - [`flue add [kind] [name|url]`](/docs/cli/add/) — fetch a blueprint implementation guide for a coding agent to follow; with no arguments, list the available blueprints.
 - [`flue update <kind> <name|url>`](/docs/cli/update/) — fetch the same blueprint guide for updating an existing integration.
 - [`flue docs [read|search]`](/docs/cli/docs/) — list the bundled documentation pages, print one as markdown, or search them.
 
-Each command page is the reference for that command's arguments, flags, and output. Every command prints its primary payload to stdout and everything else — prompts, streaming output, errors — to stderr, so piping stdout is always safe.
+Each command page is the reference for that command's arguments, flags, and output. Every command prints its primary payload to stdout and everything else (prompts, streaming output, errors) to stderr.
 
 ## Global flags
 
@@ -39,4 +39,4 @@ Each command page is the reference for that command's arguments, flags, and outp
 | `--help`, `-h`    | Print usage to stdout and exit 0. Works globally and per command (`flue run --help`). |
 | `--version`, `-v` | Print the `@flue/cli` version to stdout and exit 0.                                   |
 
-There are no other global flags; every command rejects flags it does not declare.
+There are no other global flags; every command rejects flags it does not declare. `flue help` prints the global usage. An unknown command, or no command, prints the global usage to stderr and exits `1`, with a `Did you mean` hint for a close command name.

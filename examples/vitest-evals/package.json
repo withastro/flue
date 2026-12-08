@@ -12,16 +12,16 @@
 	},
 	"dependencies": {
 		"@flue/runtime": "workspace:*",
-		"hono": "^4.12.32",
-		"valibot": "^1.0.0"
+		"hono": "^4.13.13",
+		"valibot": "^1.5.0"
 	},
 	"devDependencies": {
 		"@flue/cli": "workspace:*",
 		"@flue/sdk": "workspace:*",
 		"@flue/vite": "workspace:*",
 		"typescript": "^7.0.2",
-		"vite": "^8.0.14",
-		"vitest": "^4.1.6",
-		"vitest-evals": "^0.15.0"
+		"vite": "^8.3.4",
+		"vitest": "^5.0.5",
+		"vitest-evals": "^0.18.1"
 	}
 }

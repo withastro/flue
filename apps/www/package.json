@@ -6,23 +6,23 @@
 	"scripts": {
 		"dev": "astro dev",
 		"build": "astro build",
-		"deploy": "pnpm run build && pnpm exec wrangler deploy",
+		"deploy": "pnpm run build && cf deploy ./dist",
 		"preview": "astro preview",
 		"astro": "astro",
 		"test": "vitest run"
 	},
 	"dependencies": {
-		"@astrojs/mdx": "7.0.5",
-		"@earendil-works/pi-ai": "^1.5.0",
-		"@paper-design/shaders": "0.0.78",
-		"@tailwindcss/vite": "^4.2.0",
-		"astro": "7.1.6",
-		"tailwindcss": "^4.2.0"
+		"@astrojs/mdx": "8.1.6",
+		"@earendil-works/pi-ai": "^1.8.0",
+		"@paper-design/shaders": "0.0.82",
+		"@tailwindcss/vite": "^4.3.3",
+		"astro": "7.4.12",
+		"tailwindcss": "^4.3.3"
 	},
 	"devDependencies": {
+		"cf": "1.0.0-rc.7",
 		"typescript": "^7.0.2",
-		"vite": "^8.0.14",
-		"wrangler": "^4.113.0",
-		"vitest": "^4.1.6"
+		"vite": "^8.3.4",
+		"vitest": "^5.0.5"
 	}
 }

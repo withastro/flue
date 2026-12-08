@@ -1,7 +1,7 @@
 ---
 {
   "kind": "sandbox",
-  "version": 1,
+  "version": 2,
   "website": "https://daytona.io",
   "aliases": ["@daytona/sdk"]
 }
@@ -15,9 +15,14 @@ when something is genuinely ambiguous (e.g. an unusual project layout).
 
 ## What this adapter does
 
-Wraps an already-initialized Daytona sandbox (created with the user's own
-`@daytona/sdk` client) into Flue's `SandboxFactory` interface. The user owns
-the Daytona client lifecycle; this adapter just adapts the sandbox.
+Wraps an already-initialized Daytona v2 sandbox (created with the user's own
+`@daytona/sdk` 2.x client through `client.v2`) into Flue's `SandboxFactory`
+interface. The user owns the Daytona client lifecycle; this adapter just
+adapts the sandbox.
+
+This adapter targets `@daytona/sdk` 2.x and the Daytona v2 platform
+(`daytona.v2`). It does not support the 0.x SDK or the `daytona.v0`
+namespace: their sandbox, process, and filesystem APIs are different.
 
 ## Where to write the file
 
@@ -35,11 +40,11 @@ Write this file verbatim. Do not "improve" it — it conforms to the published
 `SandboxDriver` contract.
 
 ```ts
-// flue-blueprint: sandbox/daytona@1
+// flue-blueprint: sandbox/daytona@2
 /**
  * Daytona adapter for Flue.
  *
- * Wraps an already-initialized Daytona sandbox into Flue's SandboxFactory
+ * Wraps an already-initialized Daytona v2 sandbox into Flue's SandboxFactory
  * interface. The user creates and configures the sandbox using the Daytona
  * SDK directly — Flue just adapts it.
  *
@@ -52,28 +57,24 @@ Write this file verbatim. Do not "improve" it — it conforms to the published
  *
  * export function Assistant() {
  *   useModel('anthropic/claude-sonnet-4-6');
- *   useSandbox({
- *     // Lazy, per the SandboxFactory contract: constructing this object is
- *     // cheap; the expensive Daytona sandbox creation happens once, inside
- *     // createSandbox(), at initialization — never on a re-render.
+ *   useSandbox(() => ({
+ *     // With `[]` deps, the factory is created once per agent instance, so
+ *     // the Daytona sandbox is created on first use, not on every render.
  *     async createSandbox(options) {
  *       const client = new Daytona({ apiKey: process.env.DAYTONA_API_KEY });
- *       const sandbox = await client.create({ image: 'ubuntu:latest' });
+ *       const sandbox = await client.v2.create();
+ *       if (sandbox.state !== 'started') await sandbox.wait();
  *       return daytona(sandbox).createSandbox(options);
  *     },
- *   });
+ *   }), []);
  *   return 'You are a helpful assistant with a full sandbox.';
  * }
  * ```
  */
-import {
-	sandboxFromDriver,
-	SandboxDiedError,
-	SandboxOperationUnsupportedError,
-} from '@flue/runtime';
-import type { SandboxDriver, SandboxFactory, Sandbox, FileStat } from '@flue/runtime';
+import { sandboxFromDriver, SandboxDiedError } from '@flue/runtime';
+import type { ExecutionEnv, SandboxDriver, SandboxFactory, FileStat } from '@flue/runtime';
 import { DaytonaNotFoundError } from '@daytona/sdk';
-import type { Sandbox as DaytonaSandbox } from '@daytona/sdk';
+import { FileNotFoundError, type Sandbox as DaytonaSandbox } from '@daytona/sdk/v2';
 
 /** How often the death detector reads sandbox state while a call is pending. */
 const STATE_POLL_MS = 5_000;
@@ -83,37 +84,33 @@ const PROBE_SILENCE_MS = 10_000;
 /**
  * Sandbox states that mean the sandbox is authoritatively gone. Everything
  * else — transitional states (`starting`, `stopping`, `destroying`, …),
- * `unknown`, `archived`, `paused`, a missing value, and any state added in
- * future SDK versions — counts as alive, so a legitimately slow command on
- * a healthy sandbox is never interrupted.
+ * `paused`, `unknown`, and any state added in future SDK versions — counts
+ * as alive, so a legitimately slow command on a healthy sandbox is never
+ * interrupted.
  */
-const DEAD_STATES: ReadonlySet<string> = new Set([
-	'destroyed',
-	'stopped',
-	'error',
-	'build_failed',
-]);
+const DEAD_STATES: ReadonlySet<string> = new Set(['destroyed', 'stopped', 'error']);
 
 /**
- * Await a Daytona SDK call while watching for sandbox death. The Daytona SDK
- * routes control-plane and toolbox requests through one HTTP client whose
- * request timeout is 24 hours — effectively unbounded — so a call that is in
- * flight when the sandbox dies can hang an agent for hours. While the call
- * is pending, this polls `sandbox.refreshData()` (one control-plane GET) and
- * rejects with {@link SandboxDiedError} once `sandbox.state` reports a dead
- * state; a probe that itself goes unanswered for the silence bound means the
- * control plane is unreachable too, and the sandbox is presumed dead with it.
+ * Await a Daytona SDK call while watching for sandbox death. `sandbox.exec()`
+ * long-polls the process with no HTTP timeout until it ends, so a command
+ * that is in flight when the sandbox dies can hang an agent indefinitely.
+ * While the call is pending, this polls `sandbox.refreshData()` (one
+ * control-plane GET) and rejects with {@link SandboxDiedError} once
+ * `sandbox.state` reports a dead state; a probe that itself goes unanswered
+ * for the silence bound means the control plane is unreachable too, and the
+ * sandbox is presumed dead with it.
  *
  * There is deliberately no deadline: any state outside {@link DEAD_STATES}
  * counts as alive, and a rejecting probe is an answer, not death — a
  * transient control-plane error must not kill a healthy command. The one
  * exception is `DaytonaNotFoundError`: the control plane no longer knows the
- * sandbox, which the SDK itself maps to `destroyed`.
+ * sandbox.
  *
  * Liveness only: this never races the caller's abort signal. Caller-facing
- * cancellation is owned one layer up, by `sandboxFromDriver`'s `exec`
- * abort race — it rejects promptly on abort and consumes this promise's
- * eventual settlement once the caller has already been released.
+ * cancellation is owned one layer up, by the execution environment
+ * `sandboxFromDriver` builds on this driver — it rejects promptly on abort
+ * and consumes this promise's eventual settlement once the caller has
+ * already been released.
  */
 function raceSandboxDeath<T>(
 	sandbox: DaytonaSandbox,
@@ -141,8 +138,7 @@ function raceSandboxDeath<T>(
 				() => {
 					if (settled) return;
 					clearTimeout(silenceTimer);
-					const state = sandbox.state;
-					if (state !== undefined && DEAD_STATES.has(state)) {
+					if (DEAD_STATES.has(sandbox.state)) {
 						settle(() => reject(new SandboxDiedError({ operation, reason: 'stopped' })));
 					} else {
 						pollTimer = setTimeout(probe, STATE_POLL_MS);
@@ -173,10 +169,19 @@ function raceSandboxDeath<T>(
 	});
 }
 
+/** A missing path, as an errno-style error the Flue environment reads as not found. */
+function notFound(path: string, cause: unknown): Error {
+	return Object.assign(new Error(`ENOENT: no such file or directory, stat '${path}'`, { cause }), {
+		code: 'ENOENT',
+	});
+}
+
 /**
  * Implements SandboxDriver by wrapping Daytona's TypeScript SDK. Every SDK call
  * goes through the death detector so a call that is in flight when the
- * sandbox dies settles instead of hanging.
+ * sandbox dies settles instead of hanging. The driver omits `mkdir` and
+ * `rm`, whose `-p` and `-f` the SDK lacks, so the Flue environment runs them
+ * through `exec`.
  */
 class DaytonaSandboxDriver implements SandboxDriver {
 	constructor(private sandbox: DaytonaSandbox) {}
@@ -185,65 +190,39 @@ class DaytonaSandboxDriver implements SandboxDriver {
 		return raceSandboxDeath(this.sandbox, operation, call);
 	}
 
-	async readFile(path: string): Promise<string> {
-		const buffer = await this.guarded('readFile', this.sandbox.fs.downloadFile(path));
-		return buffer.toString('utf-8');
-	}
-
-	async readFileBuffer(path: string): Promise<Uint8Array> {
-		const buffer = await this.guarded('readFile', this.sandbox.fs.downloadFile(path));
-		return new Uint8Array(buffer);
+	async readFile(path: string): Promise<Uint8Array> {
+		return this.guarded('readFile', this.sandbox.fs.readBytes(path));
 	}
 
 	async writeFile(path: string, content: string | Uint8Array): Promise<void> {
-		const buffer =
-			typeof content === 'string' ? Buffer.from(content, 'utf-8') : Buffer.from(content);
-		await this.guarded('writeFile', this.sandbox.fs.uploadFile(buffer, path));
+		await this.guarded(
+			'writeFile',
+			typeof content === 'string'
+				? this.sandbox.fs.writeText(path, content)
+				: this.sandbox.fs.writeBytes(path, content),
+		);
 	}
 
 	async stat(path: string): Promise<FileStat> {
-		const info = await this.guarded('stat', this.sandbox.fs.getFileDetails(path));
+		let info: Awaited<ReturnType<DaytonaSandbox['fs']['stat']>>;
+		try {
+			info = await this.guarded('stat', this.sandbox.fs.stat(path));
+		} catch (error) {
+			// The environment answers existence checks from a not-found stat.
+			if (error instanceof FileNotFoundError) throw notFound(path, error);
+			throw error;
+		}
 		return {
 			isFile: !info.isDir,
 			isDirectory: info.isDir,
 			size: info.size,
-			mtime: new Date(info.modTime),
+			mtime: new Date(info.modifiedAt),
 		};
 	}
 
 	async readdir(path: string): Promise<string[]> {
-		const entries = await this.guarded('readdir', this.sandbox.fs.listFiles(path));
-		return entries.map((e) => e.name).filter((name): name is string => !!name);
-	}
-
-	async exists(path: string): Promise<boolean> {
-		try {
-			await this.guarded('exists', this.sandbox.fs.getFileDetails(path));
-			return true;
-		} catch (error) {
-			// Sandbox death is an infrastructure failure, not a missing path.
-			if (error instanceof SandboxDiedError) throw error;
-			return false;
-		}
-	}
-
-	async mkdir(path: string, options?: { recursive?: boolean }): Promise<void> {
-		if (options?.recursive) {
-			await this.exec(`mkdir -p '${path.replace(/'/g, "'\\''")}'`);
-			return;
-		}
-		await this.guarded('mkdir', this.sandbox.fs.createFolder(path, '755'));
-	}
-
-	async rm(path: string, options?: { recursive?: boolean; force?: boolean }): Promise<void> {
-		if (options?.force) {
-			throw new SandboxOperationUnsupportedError({
-				operation: 'rm',
-				provider: 'Daytona',
-				options: ['force'],
-			});
-		}
-		await this.guarded('rm', this.sandbox.fs.deleteFile(path, options?.recursive));
+		const { items } = await this.guarded('readdir', this.sandbox.fs.list(path));
+		return items.map((entry) => entry.name);
 	}
 
 	async exec(
@@ -255,42 +234,52 @@ class DaytonaSandboxDriver implements SandboxDriver {
 			signal?: AbortSignal;
 		},
 	): Promise<{ stdout: string; stderr: string; exitCode: number }> {
-		// Daytona's executeCommand does not accept an AbortSignal, so it is
-		// deliberately not forwarded here — sandboxFromDriver (which
-		// this adapter builds on) owns caller-facing abort and rejects
-		// promptly while the sandbox keeps running the command.
-		const response = await this.guarded(
+		// Daytona's exec does not accept an AbortSignal, so it is deliberately
+		// not forwarded here — the execution environment built on this driver
+		// owns caller-facing abort and rejects promptly while the sandbox keeps
+		// running the command. `executionTimeoutSeconds` is the server-side
+		// deadline that kills the process tree; round up to whole seconds so
+		// it is never shorter than the requested one.
+		const result = await this.guarded(
 			'exec',
-			this.sandbox.process.executeCommand(
-				command,
-				options?.cwd,
-				options?.env,
-				typeof options?.timeoutMs === 'number'
-					? Math.ceil(options.timeoutMs / 1000)
-					: undefined,
-			),
+			this.sandbox.exec(command, {
+				...(options?.cwd !== undefined ? { cwd: options.cwd } : {}),
+				...(options?.env !== undefined ? { env: options.env } : {}),
+				...(typeof options?.timeoutMs === 'number'
+					? { executionTimeoutSeconds: Math.ceil(options.timeoutMs / 1000) }
+					: {}),
+			}),
 		);
 		return {
-			stdout: response.result ?? '',
-			stderr: '',
-			exitCode: response.exitCode ?? 0,
+			stdout: result.stdout,
+			stderr: result.stderr,
+			// A process ended by a signal or the deadline reports no exit code.
+			exitCode: result.exitCode ?? (result.reason === 'exited' ? 0 : 1),
 		};
 	}
 }
 
 /**
- * Create a Flue sandbox factory from an initialized Daytona sandbox.
+ * Create a Flue sandbox factory from an initialized Daytona v2 sandbox.
  * The user owns the sandbox lifecycle; Flue wraps it into a Sandbox
  * for agent use.
  */
 export function daytona(sandbox: DaytonaSandbox): SandboxFactory {
 	return {
-		async createSandbox(): Promise<Sandbox> {
-			const sandboxCwd =
-				(await raceSandboxDeath(sandbox, 'getWorkDir', sandbox.getWorkDir())) ??
-				'/home/daytona';
+		async createSandbox(request): Promise<ExecutionEnv> {
 			const driver = new DaytonaSandboxDriver(sandbox);
-			return sandboxFromDriver(driver, sandboxCwd);
+			// The SDK has no working-directory accessor. A command starts in the
+			// image's working directory, so ask the shell.
+			const pwd = await driver.exec('pwd');
+			const sandboxCwd = pwd.stdout.trim();
+			if (pwd.exitCode !== 0 || !sandboxCwd.startsWith('/')) {
+				throw new Error(
+					`[flue:daytona] could not read the sandbox working directory: ${pwd.stderr}`,
+				);
+			}
+			// `sandboxFromDriver` builds the Pi execution environment over the
+			// driver, at `sandboxCwd`.
+			return sandboxFromDriver(driver, sandboxCwd).createSandbox(request);
 		},
 	};
 }
@@ -298,12 +287,13 @@ export function daytona(sandbox: DaytonaSandbox): SandboxFactory {
 
 ## Required dependencies
 
-This adapter imports from `@daytona/sdk`, so the user's project needs to
-depend on it directly. If their `package.json` does not already list it,
-add it:
+This adapter imports from `@daytona/sdk` 2.x, so the user's project needs to
+depend on it directly. If their `package.json` does not already list it, add
+it. If it lists a 0.x version, upgrade it to 2.x and migrate the code that
+creates the sandbox (`client.create()` becomes `client.v2.create()`):
 
 ```bash
-npm install @daytona/sdk@^0.187.0
+npm install @daytona/sdk@^2.0.0
 ```
 
 (Use the user's package manager — `pnpm add`, `yarn add`, etc. if their
@@ -338,19 +328,25 @@ import { daytona } from '../sandboxes/daytona'; // adjust path to match the user
 
 export function Assistant() {
 	useModel('anthropic/claude-sonnet-4-6');
-	useSandbox({
-		// Lazy, per the SandboxFactory contract: constructing this object is
-		// cheap; the expensive Daytona sandbox creation happens once, inside
-		// createSandbox(), at initialization — never on a re-render.
+	useSandbox(() => ({
+		// With `[]` deps, the factory is created once per agent instance, so
+		// the Daytona sandbox is created on first use, not on every render.
 		async createSandbox(options) {
 			const client = new Daytona({ apiKey: process.env.DAYTONA_API_KEY });
-			const sandbox = await client.create();
+			// Without an image, Daytona boots its platform default Linux image.
+			const sandbox = await client.v2.create();
+			if (sandbox.state !== 'started') await sandbox.wait();
 			return daytona(sandbox).createSandbox(options);
 		},
-	});
+	}), []);
 	return 'You are a helpful assistant with a full sandbox.';
 }
 ```
+
+`client.v2.create(image, options)` takes a registered image name or `img_…`
+id, not a registry reference: register a registry image first with
+`client.v2.images.pull('python:3.12', { name: 'py312' })`, then
+`client.v2.create('py312')`.
 
 The `'use agent'` directive at the top is what registers the module with
 the application. Mount `createAgentRouter(...)` (from `@flue/runtime/routing`) in
@@ -363,7 +359,7 @@ an HTTP endpoint — `flue run` and `dispatch()` work without a mount.
    confirm the new file has no errors.
 2. Confirm the import path you used for the adapter matches where you
    actually wrote the file.
-3. Tell the user the next steps: install `@daytona/sdk` (if you didn't),
+3. Tell the user the next steps: install `@daytona/sdk` 2.x (if you didn't),
    make sure `DAYTONA_API_KEY` is available at runtime (per the
    Authentication section above), and run
    `flue run <path-to-the-agent-module> --message "..."` (or `vite dev`
@@ -373,6 +369,114 @@ When updating an existing integration, inspect and compare it against this compl
 
 ## Upgrade Guide
 
-### Version 1 — 2026-06-14
+### Version 1 — 2026-10-16
 
 Initial version.
+
+### Version 2 — 2026-11-18
+
+Flue's sandbox contract changed. `SandboxFactory.createSandbox()` returns Pi's `ExecutionEnv` directly, and `SandboxEnvironments` is gone. `SandboxDriver` has seven methods: `readFile` returns the file's bytes, in place of the string `readFile` and `readFileBuffer`, and `exists` is gone. The environment answers existence checks from `stat`, so `stat` rejects a missing path with an error Flue reads as not found (`code: 'ENOENT'`, or, with no `code`, a message containing `No such file or directory`); any other `stat` failure propagates. Upgrade `@flue/runtime` to the version with this contract.
+
+```diff
+--- a/src/sandboxes/daytona.ts
++++ b/src/sandboxes/daytona.ts
+@@ -1,4 +1,4 @@
+-// flue-blueprint: sandbox/daytona@1
++// flue-blueprint: sandbox/daytona@2
+ /**
+  * Daytona adapter for Flue.
+  *
+@@ -30,9 +30,9 @@
+  * ```
+  */
+ import { sandboxFromDriver, SandboxDiedError } from '@flue/runtime';
+-import type { SandboxDriver, SandboxFactory, SandboxEnvironments, FileStat } from '@flue/runtime';
++import type { ExecutionEnv, SandboxDriver, SandboxFactory, FileStat } from '@flue/runtime';
+ import { DaytonaNotFoundError } from '@daytona/sdk';
+-import type { Sandbox as DaytonaSandbox } from '@daytona/sdk/v2';
++import { FileNotFoundError, type Sandbox as DaytonaSandbox } from '@daytona/sdk/v2';
+ 
+ /** How often the death detector reads sandbox state while a call is pending. */
+ const STATE_POLL_MS = 5_000;
+@@ -127,6 +127,13 @@
+ 	});
+ }
+ 
++/** A missing path, as an errno-style error the Flue environment reads as not found. */
++function notFound(path: string, cause: unknown): Error {
++	return Object.assign(new Error(`ENOENT: no such file or directory, stat '${path}'`, { cause }), {
++		code: 'ENOENT',
++	});
++}
++
+ /**
+  * Implements SandboxDriver by wrapping Daytona's TypeScript SDK. Every SDK call
+  * goes through the death detector so a call that is in flight when the
+@@ -139,11 +146,7 @@
+ 		return raceSandboxDeath(this.sandbox, operation, call);
+ 	}
+ 
+-	async readFile(path: string): Promise<string> {
+-		return this.guarded('readFile', this.sandbox.fs.readText(path));
+-	}
+-
+-	async readFileBuffer(path: string): Promise<Uint8Array> {
++	async readFile(path: string): Promise<Uint8Array> {
+ 		return this.guarded('readFile', this.sandbox.fs.readBytes(path));
+ 	}
+ 
+@@ -157,7 +160,14 @@
+ 	}
+ 
+ 	async stat(path: string): Promise<FileStat> {
+-		const info = await this.guarded('stat', this.sandbox.fs.stat(path));
++		let info: Awaited<ReturnType<DaytonaSandbox['fs']['stat']>>;
++		try {
++			info = await this.guarded('stat', this.sandbox.fs.stat(path));
++		} catch (error) {
++			// The environment answers existence checks from a not-found stat.
++			if (error instanceof FileNotFoundError) throw notFound(path, error);
++			throw error;
++		}
+ 		return {
+ 			isFile: !info.isDir,
+ 			isDirectory: info.isDir,
+@@ -169,17 +179,6 @@
+ 	async readdir(path: string): Promise<string[]> {
+ 		const { items } = await this.guarded('readdir', this.sandbox.fs.list(path));
+ 		return items.map((entry) => entry.name);
+-	}
+-
+-	async exists(path: string): Promise<boolean> {
+-		try {
+-			await this.guarded('exists', this.sandbox.fs.stat(path));
+-			return true;
+-		} catch (error) {
+-			// Sandbox death is an infrastructure failure, not a missing path.
+-			if (error instanceof SandboxDiedError) throw error;
+-			return false;
+-		}
+ 	}
+ 
+ 	async mkdir(path: string, options?: { recursive?: boolean }): Promise<void> {
+@@ -246,7 +245,7 @@
+  */
+ export function daytona(sandbox: DaytonaSandbox): SandboxFactory {
+ 	return {
+-		async createSandbox(request): Promise<SandboxEnvironments> {
++		async createSandbox(request): Promise<ExecutionEnv> {
+ 			const driver = new DaytonaSandboxDriver(sandbox);
+ 			// The SDK has no working-directory accessor. A command starts in the
+ 			// image's working directory, so ask the shell.
+@@ -257,8 +256,8 @@
+ 					`[flue:daytona] could not read the sandbox working directory: ${pwd.stderr}`,
+ 				);
+ 			}
+-			// `sandboxFromDriver` builds the Pi execution environments over the
+-			// driver, one per working directory, based at `sandboxCwd`.
++			// `sandboxFromDriver` builds the Pi execution environment over the
++			// driver, at `sandboxCwd`.
+ 			return sandboxFromDriver(driver, sandboxCwd).createSandbox(request);
+ 		},
+ 	};
+```

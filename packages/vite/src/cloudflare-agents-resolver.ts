@@ -46,7 +46,7 @@ export function cloudflareAgentsResolverPlugin(state: CloudflareAgentsResolverSt
  * letting the default pipeline take it is equivalent and keeps dep
  * optimization on its normal path.
  */
-function projectReachesAgents(root: string): boolean {
+export function projectReachesAgents(root: string): boolean {
 	let dir = path.resolve(root);
 	while (true) {
 		if (fs.existsSync(path.join(dir, 'node_modules', 'agents', 'package.json'))) return true;

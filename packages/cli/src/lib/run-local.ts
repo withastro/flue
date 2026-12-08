@@ -15,6 +15,7 @@ import * as fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { format } from 'node:util';
+import type { AgentReply } from '@flue/runtime';
 import {
 	type FlueConfig,
 	loadFlueConfigModule,
@@ -30,18 +31,16 @@ import {
 	markdownImportPlugin,
 	scanAgentModuleCode,
 } from '@flue/vite/internal';
-import { ulid } from 'ulidx';
 import { UsageError } from '../errors.ts';
-import type { FlueRunOutcome, FlueRunSession, FlueRunSessionOptions } from './run-bootstrap.ts';
+import type { FlueRunObserver, FlueRunSession, FlueRunSessionOptions } from './run-bootstrap.ts';
 
 interface LocalAgentRunReadyInfo {
-	identity: string;
+	agentName: string;
 	conversationId: string;
 	root: string;
 	configPath: string | undefined;
-	/** The db entry module path when one resolved, else the default cache db file. */
-	dbEntry: string | undefined;
-	dbPath: string | undefined;
+	/** Where instances live: the db entry's path when one resolved, else the default storage directory. */
+	db: string;
 }
 
 export interface LocalAgentRunOptions {
@@ -52,37 +51,36 @@ export interface LocalAgentRunOptions {
 	message: string;
 	/** Instance-creation data; the seed, consulted only when this send creates. */
 	initialData?: unknown;
-	/**
-	 * Send condition: a string continues only the incarnation with that uid;
-	 * `null` creates only when no instance exists; omit for unconditional.
-	 */
-	uid?: string | null;
-	/** Caller-chosen conversation id; a fresh ulid is minted when absent. */
+	/** Names the message: a repeated key converges on the original submission. */
+	requestId?: string;
+	/** Caller-chosen conversation id; a fresh `instance_<ULID>` is minted when absent. */
 	conversationId?: string;
 	cwd?: string;
-	onEvent?: (chunk: unknown) => void;
+	/** Follows the conversation's views while the message is answered. */
+	observer?: FlueRunObserver;
 	/** Captured runtime/module console output (routed to stderr by the caller). */
 	onRuntimeOutput?: (line: string) => void;
 	/** Fires after the module graph loads, before the message is submitted. */
 	onReady?: (info: LocalAgentRunReadyInfo) => void;
 }
 
-interface LocalAgentRunResult extends FlueRunOutcome {
-	identity: string;
+type LocalAgentRunResult = AgentReply & {
+	agentName: string;
 	conversationId: string;
-}
+};
 
 export interface LocalAgentRun {
 	readonly signal: AbortSignal;
 	start(): Promise<LocalAgentRunResult>;
-	/** Request an abort: the run drains to its aborted settlement. */
+	/** Request an abort: the run waits for its aborted reply. */
 	cancel(reason?: unknown): void;
-	/** Deterministic teardown: coordinator, adapter, instrumentation, Vite. */
+	/** Deterministic teardown: instances, runtime, Vite. */
 	close(): Promise<void>;
 	forceCloseSync(): void;
 }
 
-const RUN_DB_RELATIVE_PATH = path.join('node_modules', '.cache', 'flue', 'run.db');
+/** The default storage directory (one sqlite file per instance); never wiped. */
+const RUN_STORAGE_RELATIVE_PATH = path.join('node_modules', '.cache', 'flue', 'run');
 
 /** Config fields `flue run` honors; anything else (legacy `root`/`output`, …) is ignored. */
 const RUN_CONFIG_FIELDS = ['target', 'app', 'db', 'cloudflare', 'agents'] as const;
@@ -148,13 +146,9 @@ export function createLocalAgentRun(options: LocalAgentRunOptions): LocalAgentRu
 		const agentScan = await scanAgentModuleCode(fs.readFileSync(agentPath, 'utf8'), agentPath, {
 			requireDirective: false,
 		});
-		const conversationId = options.conversationId ?? ulid();
 
 		const { configPath, project } = await resolveRunProject(cwd);
-		const defaultSqlitePath = path.join(project.root, RUN_DB_RELATIVE_PATH);
-		if (project.db === undefined) {
-			fs.mkdirSync(path.dirname(defaultSqlitePath), { recursive: true });
-		}
+		const defaultStorageDir = path.join(project.root, RUN_STORAGE_RELATIVE_PATH);
 
 		throwIfAborted(controller.signal);
 		const importTrace = createImportTrace({ enabled: () => true });
@@ -182,33 +176,32 @@ export function createLocalAgentRun(options: LocalAgentRunOptions): LocalAgentRu
 							dbSource: displayPath(project.root, project.db),
 						}
 					: {}),
-				defaultSqlitePath,
-				env: process.env,
+				defaultStorageDir,
 				loadModule: (modulePath) => loadRunModule(server, modulePath, loadContext),
 			});
 			throwIfAborted(controller.signal);
-			const resolvedIdentity = session.identity;
+			const agentName = session.agentName;
+			const conversationId = options.conversationId ?? session.generateInstanceId();
 
 			options.onReady?.({
-				identity: resolvedIdentity,
+				agentName,
 				conversationId,
 				root: project.root,
 				configPath,
-				dbEntry: project.db !== undefined ? displayPath(project.root, project.db) : undefined,
-				dbPath: project.db === undefined ? displayPath(project.root, defaultSqlitePath) : undefined,
+				db: displayPath(project.root, project.db ?? defaultStorageDir),
 			});
 
-			const outcome = await session.submit(
+			const reply = await session.submit(
 				conversationId,
 				{ kind: 'user', body: options.message },
 				{
 					signal: controller.signal,
 					initialData: options.initialData,
-					uid: options.uid,
-					onEvent: (chunk) => options.onEvent?.(chunk),
+					requestId: options.requestId,
+					...(options.observer ? { observer: options.observer } : {}),
 				},
 			);
-			return { ...outcome, identity: resolvedIdentity, conversationId };
+			return { ...reply, agentName, conversationId };
 		} finally {
 			restoreConsole();
 		}
