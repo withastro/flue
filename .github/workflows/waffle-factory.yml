@@ -1,0 +1,43 @@
+# Tells the Waffle factory about new issues and comments. The factory decides what to act on.
+# It sits behind Cloudflare Access, which GitHub's own webhooks cannot sign in to, so this
+# forwards the same event with an Access service token, signed the way GitHub signs a webhook.
+#
+# Secrets: WAFFLE_FACTORY_URL, WAFFLE_ACCESS_CLIENT_ID, WAFFLE_ACCESS_CLIENT_SECRET, WAFFLE_WEBHOOK_SECRET.
+name: Waffle factory
+
+on:
+  issues:
+    types: [opened]
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  forward:
+    # Not pull requests: an issue_comment event fires for their comments too.
+    if: ${{ !github.event.issue.pull_request }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Forward the event
+        env:
+          FACTORY_URL: ${{ secrets.WAFFLE_FACTORY_URL }}
+          ACCESS_ID: ${{ secrets.WAFFLE_ACCESS_CLIENT_ID }}
+          ACCESS_SECRET: ${{ secrets.WAFFLE_ACCESS_CLIENT_SECRET }}
+          WEBHOOK_SECRET: ${{ secrets.WAFFLE_WEBHOOK_SECRET }}
+        run: |
+          signature="sha256=$(openssl dgst -sha256 -hmac "$WEBHOOK_SECRET" < "$GITHUB_EVENT_PATH" | sed 's/^.*= //')"
+          answer=$(curl -sS --max-time 30 -X POST "$FACTORY_URL/events/github" \
+            -H "CF-Access-Client-Id: $ACCESS_ID" \
+            -H "CF-Access-Client-Secret: $ACCESS_SECRET" \
+            -H "X-GitHub-Event: $GITHUB_EVENT_NAME" \
+            -H "X-GitHub-Delivery: $GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+            -H "X-Hub-Signature-256: $signature" \
+            -H "Content-Type: application/json" \
+            --data-binary @"$GITHUB_EVENT_PATH")
+          # Anything else (a sign-in page, an error) means the factory did not get it.
+          case "$answer" in
+            accepted|ignored) echo "The factory answered: $answer" ;;
+            *) echo "The factory did not take the event." >&2; exit 1 ;;
+          esac
