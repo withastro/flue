@@ -31,7 +31,6 @@ import {
 	assistantText,
 	deliveredMessage,
 	deliveredMessageContent,
-	entriesBetween,
 	FlueInstanceDoc,
 	type FlueInstanceState,
 	type FlueMessageData,
@@ -39,6 +38,7 @@ import {
 	FlueResponseEntry,
 	newestDelivery,
 	renderSignal,
+	settledRunEntries,
 	settledRunStart,
 	storedDeliveredMessage,
 	toolData,
@@ -702,12 +702,13 @@ export class FlueInstance implements RenderHost {
 			return { submissionId, ...requestId, status: 'done', text: '', data: {} };
 		}
 		// Pi settles every input of a run with the same answer, so each one's
-		// reply reads the whole run, from its first input through the answer.
-		const entries = await entriesBetween(
+		// reply reads the whole run, from its first input through the answer and
+		// the tool results after it.
+		const entries = await settledRunEntries(
 			this.root,
 			{
 				from: await settledRunStart(this.#requests, this.root.id, record, context),
-				to: record.answer,
+				answer: record.answer,
 			},
 			context,
 		);

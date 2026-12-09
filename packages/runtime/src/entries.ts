@@ -285,6 +285,40 @@ export async function promptRunEntries(
 	return next === -1 ? entries : entries.slice(0, next);
 }
 
+/**
+ * A settled run's entries, from its first input's entry through its answer
+ * and the tool results that follow it: a run a tool ended with
+ * `control: { terminate: true }` answers with the message that made the
+ * calls, and their results land after it. The range stops at the first later
+ * message that is not a tool result, so a later run's entries stay out.
+ */
+export async function settledRunEntries(
+	conversation: Conversation,
+	range: { from: EntryId; answer: EntryId },
+	context: Context,
+): Promise<EntryRecord[]> {
+	const entries: EntryRecord[] = [];
+	let cursor: Parameters<Conversation['entries']>[2];
+	do {
+		const page = await conversation.entries(
+			{ minEntryId: range.from, order: 'ascending' },
+			200,
+			cursor,
+			context,
+		);
+		for (const entry of page.items) {
+			if (entry.id > range.answer) {
+				const role = entry.model?.[0]?.role;
+				if (role !== undefined && role !== 'toolResult') return entries;
+				if (FlueMessageEntry.is(entry) || FlueResponseEntry.is(entry)) return entries;
+			}
+			entries.push(entry);
+		}
+		cursor = page.next;
+	} while (cursor !== undefined);
+	return entries;
+}
+
 /** The data parts a tool result entry carries: its call's `details.data`. */
 export function toolData(entry: EntryRecord): Record<string, JsonValue> | undefined {
 	const message = entry.model?.[0];

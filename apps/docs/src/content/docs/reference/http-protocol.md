@@ -181,7 +181,7 @@ type AgentReply = {
 - `requestId` — Pi's request id of the submission: the dispatch's deduplication key, or the one the instance minted for a dispatch that gave none.
 - `status`, `reason`, `detail` — Pi's settled submission record: `done` when the submission was answered; `unanswered` when it can no longer be, with Pi's `reason` (`aborted`, `faulted`, `model_error`, `reset`, `turn_limit`, ...) and its optional `detail`.
 - `text` — the answering assistant message's text blocks, joined. `''` when there is none.
-- `data` — the latest value of each data part of the run that answered the input, by name: the `dataParts` of the run's `flue.message` entries, the `data` of its `flue.response` entries, and the `details.data` of its `pi.tool-result` entries, in transcript order, from the run's first input through the answer. Every input a run answers gets the same `data`.
+- `data` — the latest value of each data part of the run that answered the input, by name: the `dataParts` of the run's `flue.message` entries, the `data` of its `flue.response` entries, and the `details.data` of its `pi.tool-result` entries, in transcript order, from the run's first input through the answer and the tool results that follow it (a run a tool ended with `control: { terminate: true }` answers with the message that made the calls). Every input a run answers gets the same `data`.
 - `metadata` — the metadata of the response that answered the input: the `useResponseStart()` metadata of the run's inputs deep-merged with the `useResponseFinish()` metadata. Absent when the response recorded none.
 
 ## `POST /:id/submissions/:submissionId/abort`
