@@ -1,4 +1,5 @@
-# Tells the Waffle factory about new issues and comments. The factory decides what to act on.
+# Tells the Waffle factory about issues, their comments and pull requests. The factory decides what
+# to act on (new issues and comments), and reads the repository's state again on every change.
 # It sits behind Cloudflare Access, which GitHub's own webhooks cannot sign in to, so this
 # forwards the same event with an Access service token, signed the way GitHub signs a webhook.
 #
@@ -7,9 +8,12 @@ name: Waffle factory
 
 on:
   issues:
-    types: [opened]
+    types: [opened, closed, reopened, deleted, transferred]
   issue_comment:
     types: [created]
+  # Not `pull_request`: a run for a fork's pull request gets no secrets. This job checks out nothing.
+  pull_request_target:
+    types: [opened, closed, reopened, ready_for_review, converted_to_draft]
   workflow_dispatch:
 
 permissions: {}
