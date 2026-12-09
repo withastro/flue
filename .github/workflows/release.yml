@@ -1,0 +1,77 @@
+name: Release
+
+# Publishes every public package to npm when a release tag (v<VERSION>) is
+# pushed. Authentication is npm trusted publishing (OIDC): each package lists
+# this workflow file as its trusted publisher on npmjs.com, so no npm token is
+# stored, and every version gets a provenance attestation.
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout the tagged commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup PNPM
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - name: Setup Node
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24
+          cache: pnpm
+          registry-url: https://registry.npmjs.org
+
+      - name: Check the tag matches every public package version
+        id: version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          node --input-type=module <<'EOF'
+          import { readdirSync, readFileSync, appendFileSync } from 'node:fs';
+          const version = process.env.TAG.replace(/^v/, '');
+          const mismatched = [];
+          for (const dir of readdirSync('packages')) {
+            const manifest = JSON.parse(readFileSync(`packages/${dir}/package.json`, 'utf8'));
+            if (manifest.private) continue;
+            if (manifest.version !== version) mismatched.push(`${manifest.name}@${manifest.version}`);
+          }
+          if (mismatched.length > 0) {
+            console.error(`Tag ${process.env.TAG} does not match: ${mismatched.join(', ')}`);
+            process.exit(1);
+          }
+          const distTag = version.includes('-') ? 'next' : 'latest';
+          appendFileSync(process.env.GITHUB_OUTPUT, `dist-tag=${distTag}\n`);
+          console.log(`Publishing ${version} to the "${distTag}" dist-tag`);
+          EOF
+
+      - name: Install deps
+        run: pnpm install --frozen-lockfile
+
+      - name: Build the packages
+        run: pnpm turbo run build --filter="./packages/*"
+
+      - name: Prepare publish artifacts
+        run: node scripts/prepare-publish.mjs
+
+      - name: Publish
+        run: pnpm -r publish --no-git-checks --access public --provenance --tag ${{ steps.version.outputs.dist-tag }}

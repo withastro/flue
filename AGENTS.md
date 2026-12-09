@@ -48,7 +48,7 @@ pnpm run check      # the full check bar: build, lint, knip, types, tests, Cloud
 
 ## Releases
 
-Maintainers cut releases with the release skill (`.opencode/skills/release`), which is the authority on the steps: every public package is versioned in lockstep, the changelog is updated, the full check bar runs, and the release is published to npm, committed as `chore: release v<VERSION>`, tagged, and pushed. The sites deploy afterwards with `pnpm run deploy` in `apps/www` and `apps/docs` (`beta.flueframework.com` unless `--mode production`).
+Maintainers cut releases with the release skill (`.opencode/skills/release`), which is the authority on the steps: every public package is versioned in lockstep, the changelog is updated, the full check bar runs, and the release is committed as `chore: release v<VERSION>`, tagged, and pushed. Pushing the tag runs the Release workflow (`.github/workflows/release.yml`), which publishes to npm with trusted publishing and provenance. The sites deploy afterwards with `pnpm run deploy` in `apps/www` and `apps/docs` (`beta.flueframework.com` unless `--mode production`).
 
 ## Errors
 

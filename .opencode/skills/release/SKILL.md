@@ -29,23 +29,19 @@ Before editing, inspect all workspace `package.json` files. Change versions only
 5. Inspect all workspace package manifests and update the `version` field in each public package `package.json` to the selected release version.
 6. Run `pnpm install --lockfile-only` if necessary to update version-related lockfile metadata.
 7. Rebuild from scratch: remove generated build outputs for public packages, then run the repository build command (`pnpm run build` from the repository root).
-8. Run repository validation before publishing: `pnpm run check` from the repository root.
-9. Prepare publish artifacts: run `node scripts/prepare-publish.mjs` from the repository root. This copies the docs content into each public package's `docs/` folder (gitignored) and syncs the root `README.md` into the core packages (`@flue/cli`, `@flue/runtime`, `@flue/sdk`).
-10. Publish each public package from its package directory using `pnpm publish -r --no-git-checks`, adding `--tag next` for a prerelease. Publish in dependency order when required (for this repository, publish `@flue/runtime` before packages that depend on it). The repository npm token does not cover `pi-durable-steps`; if its publish is refused (403/404), the maintainer publishes it with `npm publish --tag next` from `packages/pi-durable-steps`, and the rest publish with `pnpm -r --filter '!pi-durable-steps' publish --no-git-checks --tag next`.
-11. Inspect the final diff and stage only release-generated changes, including the changelog, package versions, lockfile updates, and build or prepublish-generated tracked files.
-12. Commit after publication with `git commit -m "chore: release v<VERSION>"`.
-13. Tag that final commit with `git tag v<VERSION>`.
-14. Push the current branch, then push the tag: `git push` followed by `git push --tags`.
-15. Deploy the sites: `pnpm run deploy` in `apps/www` and in `apps/docs`, then verify the deployed site and its `/docs` respond 200. The sites deploy with `cf`; each `cloudflare.config.ts` targets `beta.flueframework.com` unless deployed with `--mode production`.
-16. Post-release sweep: verify the dist-tag moved on npm (`npm info @flue/runtime dist-tags`: `latest` for a stable release; `next` for a prerelease, with `latest` unchanged) and a scratch-dir `npm install @flue/runtime@<tag>` resolves the new version; check the public tracker for `fix pending` issues the release resolves; notify version-pinned consumers where a channel exists.
+8. Run repository validation: `pnpm run check` from the repository root.
+9. Inspect the diff and stage only release changes: the changelog, package versions, and lockfile updates.
+10. Commit with `git commit -m "chore: release v<VERSION>"`, tag it with `git tag v<VERSION>`, then push the branch and the tag: `git push` followed by `git push origin v<VERSION>`.
+11. The tag push starts the Release workflow (`.github/workflows/release.yml`). It checks that the tag matches every public package version, builds the packages, runs `node scripts/prepare-publish.mjs`, and publishes with npm trusted publishing (OIDC) and provenance, to `next` for a prerelease and `latest` otherwise. Watch it to completion: `gh run watch` on the run `gh run list --workflow release.yml --limit 1` names.
+12. Deploy the sites: `pnpm run deploy` in `apps/www` and in `apps/docs`, then verify the deployed site and its `/docs` respond 200. The sites deploy with `cf`; each `cloudflare.config.ts` targets `beta.flueframework.com` unless deployed with `--mode production`.
+13. Post-release sweep: verify the dist-tag moved on npm (`npm info @flue/runtime dist-tags`: `latest` for a stable release; `next` for a prerelease, with `latest` unchanged; the registry can lag a few minutes) and a scratch-dir `npm install @flue/runtime@<tag>` resolves the new version; check the public tracker for `fix pending` issues the release resolves; notify version-pinned consumers where a channel exists.
 
 ## Guardrails
 
 - Do not begin without an explicitly stated release increment or version.
-- Do not alter files, build, validate, or publish until the initial clean working-directory check has succeeded and `CHANGELOG.md` has been reviewed.
-- Never use a normal `pnpm publish`; always include `-r --no-git-checks` because publishing occurs from an intentionally unclean release tree before the commit.
-- Never publish a prerelease without `--tag next`: it would become `latest`.
+- Do not alter files, build, validate, or push until the initial clean working-directory check has succeeded and `CHANGELOG.md` has been reviewed.
+- Never publish from a local machine; the Release workflow is the only publisher.
+- Never push the tag until `pnpm run check` passes and the release commit exists.
 - Never commit unrelated pre-existing work.
-- Never create the tag until publishing and the release commit both succeed.
-- If publish fails partway through, stop and report which packages published; do not tag or push.
+- If the Release workflow fails, stop and report which packages published (check each with `npm view <name>@<VERSION> version`). Fix forward with a new version; never move or reuse a pushed tag.
 - If verification, commit, tag, or push fails, stop and report the failure rather than changing the requested version.
