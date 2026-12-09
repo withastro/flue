@@ -10,7 +10,8 @@
  * `env.AI.fetch()` unchanged. This module adds only what the binding route
  * needs on top: the gateway options as `cf-aig-*` headers, the vendor-prefix
  * strip on the request body, non-null assistant content on chat completions,
- * and a stream-idle deadline.
+ * Gemini thought signatures on chat-completions tool calls, and a stream-idle
+ * deadline.
  */
 import type {
 	AssistantMessage,
@@ -21,6 +22,7 @@ import type {
 	ProviderHeaders,
 	ProviderStreams,
 	StreamOptions,
+	ToolCall,
 	TranscriptContext,
 } from '@earendil-works/pi-ai';
 import { type Api, createAssistantMessageEventStream, createProvider } from '@earendil-works/pi-ai';
@@ -253,21 +255,133 @@ function bindingRequest<TOptions extends StreamOptions>(
 ): AssistantMessageEventStream {
 	const target = route(model, config);
 	const transport = bindingFetch(config.binding, options?.timeoutMs);
+	const signatures = target.api === 'openai-completions' ? new ThoughtSignatures() : undefined;
 	const requestOptions = {
 		...options,
 		fetch: transport.fetch,
 		...(target.api === 'anthropic-messages'
 			? { cacheRetention: options?.cacheRetention ?? config.cacheRetention }
 			: {}),
+		...(signatures
+			? {
+					onProviderStreamEvent: async (data: unknown, eventModel: Model<Api>) => {
+						signatures.capture(data);
+						await options?.onProviderStreamEvent?.(data, eventModel);
+					},
+				}
+			: {}),
 		onPayload: async (payload: unknown, payloadModel: Model<Api>) => {
-			const routed = withRouteModelId(payload, target);
+			let routed = withRouteModelId(payload, target);
+			if (signatures) routed = withThoughtSignatures(routed, context, target);
 			const overridden = await options?.onPayload?.(routed, payloadModel);
 			return overridden === undefined ? routed : overridden;
 		},
 	} as TOptions;
 	return relay(stream(target, context, requestOptions), (message) => {
+		signatures?.apply(message);
 		if (transport.gatewayLogId) attachGatewayLogId(message, transport.gatewayLogId);
 	});
+}
+
+// Gemini on a chat-completions route returns each tool call's thought
+// signature as `tool_calls[].extra_content.google.thought_signature`, and
+// rejects the next request when the tool call comes back without it. pi's
+// openai-completions implementation neither reads nor replays that field
+// (https://github.com/earendil-works/pi/issues/10157), so the binding carries
+// it in pi's own `ToolCall.thoughtSignature` through pi's stream hooks.
+// Replace with pi's compat setting once it has one.
+
+/** Thought signatures read from one chat-completions stream, by tool call. */
+class ThoughtSignatures {
+	private readonly idByIndex = new Map<number, string>();
+	private readonly signatureByIndex = new Map<number, string>();
+	private readonly signatureById = new Map<string, string>();
+
+	/** Read one raw chunk (`onProviderStreamEvent`), as pi reads `choices[0]`. */
+	capture(chunk: unknown): void {
+		const choices = (chunk as { choices?: unknown } | null)?.choices;
+		if (!Array.isArray(choices)) return;
+		const toolCalls = (choices[0] as { delta?: { tool_calls?: unknown } } | undefined)?.delta
+			?.tool_calls;
+		if (!Array.isArray(toolCalls)) return;
+		for (const toolCall of toolCalls as (StreamedToolCall | null)[]) {
+			const index = typeof toolCall?.index === 'number' ? toolCall.index : undefined;
+			const id = typeof toolCall?.id === 'string' && toolCall.id ? toolCall.id : undefined;
+			if (index !== undefined && id) this.idByIndex.set(index, id);
+			const signature = toolCall?.extra_content?.google?.thought_signature;
+			if (typeof signature !== 'string' || signature.length === 0) continue;
+			if (id) this.signatureById.set(id, signature);
+			else if (index !== undefined) this.signatureByIndex.set(index, signature);
+		}
+	}
+
+	/** Set each captured signature on its tool-call block of the final message. */
+	apply(message: AssistantMessage): void {
+		for (const [index, signature] of this.signatureByIndex) {
+			const id = this.idByIndex.get(index);
+			if (id && !this.signatureById.has(id)) this.signatureById.set(id, signature);
+		}
+		if (this.signatureById.size === 0) return;
+		for (const block of message.content) {
+			if (block.type !== 'toolCall' || block.thoughtSignature) continue;
+			const signature = this.signatureById.get(block.id);
+			if (signature) block.thoughtSignature = signature;
+		}
+	}
+}
+
+interface StreamedToolCall {
+	index?: unknown;
+	id?: unknown;
+	extra_content?: { google?: { thought_signature?: unknown } };
+}
+
+/**
+ * Write each stored thought signature back as the tool call's `extra_content`,
+ * for tool calls of assistant messages from the request's own model: the rule
+ * pi's message transform applies to `thoughtSignature`. A JSON value is pi's
+ * legacy `reasoning_details` replay, which pi sends itself.
+ */
+function withThoughtSignatures(
+	payload: unknown,
+	context: TranscriptContext,
+	model: Model<Api>,
+): unknown {
+	const signatures = new Map<string, string>();
+	for (const message of context.messages) {
+		if (message.role !== 'assistant') continue;
+		if (
+			message.provider !== model.provider ||
+			message.api !== model.api ||
+			message.model !== model.id
+		) {
+			continue;
+		}
+		for (const block of message.content) {
+			if (block.type !== 'toolCall') continue;
+			const signature = (block as ToolCall).thoughtSignature;
+			if (signature && !signature.startsWith('{')) signatures.set(block.id, signature);
+		}
+	}
+	if (signatures.size === 0 || !payload || typeof payload !== 'object') return payload;
+	const body = payload as { messages?: unknown };
+	if (!Array.isArray(body.messages)) return payload;
+	let changed = false;
+	const messages = body.messages.map((message: unknown) => {
+		const entry = message as { role?: unknown; tool_calls?: unknown } | null;
+		if (entry?.role !== 'assistant' || !Array.isArray(entry.tool_calls)) return message;
+		return {
+			...entry,
+			tool_calls: entry.tool_calls.map((toolCall: { id?: unknown; extra_content?: unknown }) => {
+				const signature =
+					typeof toolCall?.id === 'string' ? signatures.get(toolCall.id) : undefined;
+				if (!signature || toolCall.extra_content !== undefined) return toolCall;
+				changed = true;
+				return { ...toolCall, extra_content: { google: { thought_signature: signature } } };
+			}),
+		};
+	});
+	return changed ? { ...body, messages } : payload;
 }
 
 /**
