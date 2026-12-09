@@ -230,6 +230,7 @@ export function flue(config: FlueConfig = {}): Plugin[] {
 			return state.agents.map((agent) => agent.className);
 		},
 		customizerInvoked: false,
+		durableObjectExportNames: [],
 	};
 	registerFlueWorkerConfigSource(workerConfigSource);
 
@@ -311,6 +312,7 @@ export function flue(config: FlueConfig = {}): Plugin[] {
 			workerConfigSource.configReady = false;
 			workerConfigSource.isPreview = state.isPreview;
 			workerConfigSource.customizerInvoked = false;
+			workerConfigSource.durableObjectExportNames = [];
 
 			const ambiguityWarning = flueConfigAmbiguityWarning(loaded.configPath);
 			if (ambiguityWarning) state.pendingWarnings.push(ambiguityWarning);
@@ -583,6 +585,7 @@ export function flue(config: FlueConfig = {}): Plugin[] {
 					cloudflareEntry: state.project.cloudflare,
 					agents: state.agents,
 					providers: state.project.providers,
+					declaredDurableObjects: workerConfigSource.durableObjectExportNames,
 				});
 			}
 			return undefined;

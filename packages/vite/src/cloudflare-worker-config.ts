@@ -87,6 +87,12 @@ export interface FlueWorkerConfigSource {
 	readonly agentClassNames: readonly string[];
 	/** Set by the customizer so `configResolved` can diagnose missing wiring. */
 	customizerInvoked: boolean;
+	/**
+	 * Set by the customizer: the classes the effective `worker.exports`
+	 * declares as live Durable Objects, for the generated Worker entry's check
+	 * of the Durable Object classes `cloudflare.ts` exports.
+	 */
+	durableObjectExportNames: readonly string[];
 }
 
 let latestSource: FlueWorkerConfigSource | undefined;
@@ -160,7 +166,9 @@ export function flueWorkerConfig(
 				),
 			);
 		}
-		return applyFlueWorkerConfig(workerConfig, source.agentClassNames);
+		const applied = applyFlueWorkerConfig(workerConfig, source.agentClassNames);
+		source.durableObjectExportNames = liveDurableObjectExportNames(applied.exports);
+		return applied;
 	};
 	if (worker !== undefined) {
 		return () => customize(worker as Record<string, unknown>);
@@ -232,6 +240,20 @@ function applyFlueWorkerConfig(
 		compatibilityFlags: flags,
 		exports: { ...generatedExports, ...userExports },
 	};
+}
+
+/** The `exports` entries that declare a live Durable Object namespace. */
+function liveDurableObjectExportNames(exports: unknown): string[] {
+	if (typeof exports !== 'object' || exports === null) return [];
+	return Object.entries(exports as Record<string, unknown>)
+		.filter(([, entry]) => {
+			const record = (typeof entry === 'object' && entry !== null ? entry : {}) as Record<
+				string,
+				unknown
+			>;
+			return record.type === 'durable-object' && LIVE_EXPORT_STATES.has(record.state as string);
+		})
+		.map(([name]) => name);
 }
 
 /**
