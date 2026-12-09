@@ -281,6 +281,16 @@ The changes in detail:
 - `abortSubmission(receipt)` is new: Pi's `abortSubmission`, which withdraws one still-queued message and resolves `'aborted'`, `'already_placed'`, or `'settled'`. It does not stop a running response; `abort()` does.
 - `history()`, `historyBefore()`, `observe()`, `readSubmissionReply()`, and `attachmentUrl()` are removed. Use `view()` for a point-in-time read of the conversation's newest entries and `watch()` to follow it live, and project a view into display messages with `conversationMessages()`. A view holds a window of the newest entries; older history is not paged.
 
+`reply.data` holds the latest value of each `useDataWriter()` part by name, no longer wrapped in an array. A Flue 2 array held one element, the latest write, so read the value directly:
+
+```ts
+// Flue 2
+const result = reply.data.result[0]; // or reply.data.result.at(-1)
+
+// Flue 3
+const result = reply.data.result;
+```
+
 Conversation messages use Pi's message shape. `FlueConversationMessage` and its `parts` are replaced by `ConversationMessage`, whose `type` is `user`, `assistant`, `data`, or one of Pi's own entries (`pi.user`, `pi.compaction`, `pi.reset`). `observe()`'s `FlueConversationState` is replaced by `createConversation()`'s snapshot, which carries Pi's `ConversationView` as `view`; a failed or stopped response shows as its assistant message's Pi `stopReason`. See the [Agent SDK](/docs/sdk/overview/).
 
 ## `init()` returns the SDK client
@@ -491,7 +501,7 @@ Move your dispatch logic from the package's handler callbacks into the generated
 9. Convert document attachments to text before sending.
 10. Replace `response.toolCalls` and `response.usage` in finish hooks with `response.messages`, and read response metadata from the final assistant message instead of `responseMetadata`.
 11. Regenerate each channel with `flue add channel <provider>`, remove its `@flue/<provider>` package, and mount the exported router in place of `channel.route()`.
-12. Check `status` on `read()` replies instead of catching `AgentRunError`, replace `instanceof` checks on `AgentInstanceNotFoundError` and `SubmissionNotFoundError` with `FlueApiError` `status` and `type`, and update SDK code to `dispatch()`, `read(receipt)`, `view()`, `watch()`, and the new message shape, and React code to `send()` and `messages` without `failedSends`.
+12. Check `status` on `read()` replies instead of catching `AgentRunError`, read `reply.data[name]` as the value instead of indexing an array, replace `instanceof` checks on `AgentInstanceNotFoundError` and `SubmissionNotFoundError` with `FlueApiError` `status` and `type`, and update SDK code to `dispatch()`, `read(receipt)`, `view()`, `watch()`, and the new message shape, and React code to `send()` and `messages` without `failedSends`.
 13. Remove `transport`, `requestInit`, and `resetTimeoutOnProgress` from MCP connection definitions, rename `timeoutMs` to `requestTimeoutMs`, wrap `auth` functions as `{ token }`, replace `createMcpConnection()` wrappers with `useMcpConnection()` and a `beforeTool` hook, and update code and prompts that match on MCP tool names.
 14. On Cloudflare, pass `flueWorkerConfig()` to `cloudflare()`, clean up `.gitignore` and `wrangler.jsonc`, move `extend()` code into `cloudflare.ts`, and retire the Flue 2 classes.
 15. Move `model` and `thinkingLevel` from subagent definitions into `useModel()` calls in the delegates' agent functions.
