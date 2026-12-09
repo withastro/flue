@@ -67,6 +67,11 @@ jobs:
       - name: Install deps
         run: pnpm install --frozen-lockfile
 
+      # The same bar a maintainer runs before tagging (`pnpm run check`: build, lint, types,
+      # tests, the Cloudflare integration tests), so a tag on a broken commit publishes nothing.
+      - name: Run the checks
+        run: pnpm run check
+
       - name: Build the packages
         run: pnpm turbo run build --filter="./packages/*"
 
