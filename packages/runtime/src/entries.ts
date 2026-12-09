@@ -166,15 +166,20 @@ function escapeXmlAttribute(value: string): string {
 
 /**
  * The newest `flue.message` in a conversation's whole history, compacted or
- * reset ranges included, with its entry.
+ * reset ranges included, with its entry. Entries are read newest first in
+ * pages that start at one entry and double, so reopening an instance whose
+ * newest delivery is recent does not load older entries' payloads (inline
+ * images included).
  */
 export async function newestDelivery(
 	conversation: Conversation,
 	context: Context,
 ): Promise<{ entry: EntryId; message: DeliveredMessage } | undefined> {
 	let cursor: Parameters<Conversation['entries']>[2];
+	let limit = 1;
 	do {
-		const page = await conversation.entries({ order: 'descending' }, 50, cursor, context);
+		const page = await conversation.entries({ order: 'descending' }, limit, cursor, context);
+		limit = Math.min(limit * 2, 64);
 		for (const entry of page.items) {
 			if (FlueMessageEntry.is(entry)) return { entry: entry.id, message: deliveredMessage(entry) };
 		}
