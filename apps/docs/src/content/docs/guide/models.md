@@ -164,7 +164,7 @@ When the environment-variable convention doesn't fit, such as a gateway with its
 
 ## Custom providers
 
-Providers are [Pi](https://pi.dev/docs/latest/providers)'s own objects, and Flue accepts them directly: build one with Pi's `createProvider()` (or any provider factory) and hand it to `setProvider()` at module top level in `app.ts`, before any agent runs. Since your code now imports Pi directly, add `@earendil-works/pi-ai` to your project's dependencies at the exact version `@flue/runtime` depends on (listed in its `package.json`), so your project and Flue share one copy. The `Provider` type is re-exported from `@flue/runtime`. Registrations are keyed by the provider's `id`, and each call replaces that ID's previous provider, including a built-in. To override `anthropic`, register your own provider under that ID. [`flue run`](/docs/cli/run/) loads only the agent module and never `app.ts`, so when an agent must also work under `flue run`, put the registration in the agent module.
+Providers are [Pi](https://pi.dev/docs/latest/providers)'s own objects, and Flue accepts them directly: build one with Pi's `createProvider()` (or any provider factory) and hand it to `setProvider()` at module top level in `app.ts`, before any agent runs. Since your code now imports Pi directly, add `@earendil-works/pi-ai` to your project's dependencies at the exact version `@flue/runtime` depends on (listed in its `package.json`), so your project and Flue share one copy. The `Provider` type is re-exported from `@flue/runtime`. Registrations are keyed by the provider's `id`, and each call replaces that ID's previous provider, including a built-in. To override `anthropic`, register your own provider under that ID. [`flue run`](/docs/cli/run/) loads only the agent module and never `app.ts`, so when an agent must also work under `flue run`, put the registration in the agent module, or in a [shared module](#sharing-a-registration-with-flue-run) the agent imports.
 
 Any OpenAI- or Anthropic-compatible endpoint works. Here's a local Ollama server:
 
@@ -229,6 +229,26 @@ setProvider(
 ```
 
 The agents' specifiers (`anthropic/claude-sonnet-4-6`) don't change, and cost, context-window, and capability metadata come from the catalog. Pi's provider protocol also supports OAuth, dynamic model discovery, and custom wire protocols through the `api` field, all documented in [Pi's provider guide](https://pi.dev/docs/latest/providers#custom-providers). Flue's own contract is in the [Provider API reference](/docs/reference/provider-api/).
+
+### Sharing a registration with `flue run`
+
+To register a provider once for both the server and [`flue run`](/docs/cli/run/), call `setProvider()` at top level in a module of its own and import it from `app.ts` and from each agent module that uses the provider. A module evaluates once per process, so the server registers it once:
+
+```ts title="src/providers.ts"
+import { setProvider } from '@flue/runtime';
+
+setProvider(/* createProvider({ id: 'ollama', ... }) as above */);
+```
+
+```ts title="src/agents/local-assistant.ts"
+'use agent';
+import '../providers.ts';
+import { useModel } from '@flue/runtime';
+```
+
+```ts title="src/app.ts"
+import './providers.ts';
+```
 
 ## Cloudflare Workers AI (Cloudflare only)
 

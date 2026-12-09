@@ -64,7 +64,7 @@ setProvider(
 ```
 
 - Each call replaces the ID's previous provider. The latest `setProvider()` for an ID wins, including over the generated entry's built-in registrations.
-- The registry is module-scoped and in memory. Call `setProvider()` at module top level, before any agent runs. On Node one process hosts every agent, so a registration in `app.ts` covers all of them. On Cloudflare each agent instance runs in its own Durable Object, and `app.ts` is evaluated in every isolate. [`flue run`](/docs/cli/run/) loads only the agent module, never `app.ts`; a registration that must apply there belongs in the agent module.
+- The registry is module-scoped and in memory. Call `setProvider()` at module top level, before any agent runs. On Node one process hosts every agent, so a registration in `app.ts` covers all of them. On Cloudflare each agent instance runs in its own Durable Object, and `app.ts` is evaluated in every isolate. [`flue run`](/docs/cli/run/) loads only the agent module, never `app.ts`; a registration that must apply there belongs in the agent module or a module it imports (see [sharing a registration](/docs/guide/models/#sharing-a-registration-with-flue-run)).
 - The call performs no network I/O and no credential validation. A wrong endpoint or key surfaces as a model error on the first request. There is no unregister function.
 - Credentials resolve through the provider's own `auth`. Built-in factories read environment variables (`envApiKeyAuth`); custom providers declare their own resolver. See [Pi Authentication](https://pi.dev/docs/latest/providers#authentication).
 

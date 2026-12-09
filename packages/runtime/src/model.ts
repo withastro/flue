@@ -224,8 +224,9 @@ export function resolveModel(modelSpecifier: string): Model<Api> {
 				(registered.length > 0
 					? `Registered providers: ${registered.join(', ')}. `
 					: 'No providers are registered. ') +
-				`Include built-in providers via the \`providers\` option of the flue() Vite plugin, ` +
-				`or register one with setProvider() in app.ts.`,
+				`Register it with setProvider() at module top level: in app.ts for the server (vite dev/build), ` +
+				`or in the agent module (or a module it imports) for flue run, which never loads app.ts. ` +
+				`For a built-in provider in a server build, list it in the \`providers\` option of the flue() Vite plugin.`,
 		);
 	}
 	if (modelId === '') {
