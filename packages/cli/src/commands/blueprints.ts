@@ -3,6 +3,7 @@ import type { CAC } from 'cac';
 import { UsageError } from '../errors.ts';
 import { booleanOption, type CliOptions, rejectDoubleDashArgs } from '../flags.ts';
 import { BLUEPRINTS, KIND_ROOTS } from '../generated/blueprints.ts';
+import { readCliVersion } from '../lib/package-root.ts';
 
 /**
  * `flue add` / `flue update` — fetch a blueprint implementation guide from
@@ -98,9 +99,16 @@ async function blueprintAction(
 
 // ─── Registry ───────────────────────────────────────────────────────────────
 
-// Default blueprint registry base. FLUE_REGISTRY_URL is an internal-only
-// override used for local development against `pnpm --filter @flue/www dev`.
-const DEFAULT_REGISTRY_URL = 'https://flueframework.com/cli/blueprints';
+// Default blueprint registry base. A prerelease CLI (e.g. 3.0.0-beta.2) reads
+// the beta site, which serves the prerelease line's blueprints; a stable CLI
+// reads the stable site. FLUE_REGISTRY_URL is an internal-only override used
+// for local development against `pnpm --filter @flue/www dev`.
+const STABLE_REGISTRY_URL = 'https://flueframework.com/cli/blueprints';
+const BETA_REGISTRY_URL = 'https://beta.flueframework.com/cli/blueprints';
+
+function defaultRegistryUrl(): string {
+	return readCliVersion().includes('-') ? BETA_REGISTRY_URL : STABLE_REGISTRY_URL;
+}
 
 // Bound on one registry fetch — a blackholed connection must fail with a
 // diagnosis, not hold the command until the OS gives up on the socket.
@@ -108,7 +116,7 @@ const DEFAULT_REGISTRY_URL = 'https://flueframework.com/cli/blueprints';
 const REGISTRY_FETCH_TIMEOUT_MS = 30_000;
 
 function registryUrlFor(slug: string): string {
-	const base = (process.env.FLUE_REGISTRY_URL ?? DEFAULT_REGISTRY_URL).replace(/\/+$/, '');
+	const base = (process.env.FLUE_REGISTRY_URL ?? defaultRegistryUrl()).replace(/\/+$/, '');
 	return `${base}/${slug}.md`;
 }
 

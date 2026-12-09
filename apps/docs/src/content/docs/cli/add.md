@@ -14,7 +14,7 @@ flue add [<kind> <name|url>] [--print]
 
 `flue add` fetches a blueprint, a Markdown implementation guide that a coding agent follows to build an integration into the project. The command prints the guide and installs nothing. With no arguments it lists every available blueprint on stderr. An unknown blueprint name prints that kind's catalog on stderr and exits `1`.
 
-When a coding agent invokes the command (detected from environment markers) or `--print` is passed, the guide's Markdown is written to stdout. From a plain shell without `--print`, instructions for piping it to a coding agent print on stderr instead. Blueprints are fetched at run time from `https://flueframework.com/cli/blueprints/`, with a 30-second timeout.
+When a coding agent invokes the command (detected from environment markers) or `--print` is passed, the guide's Markdown is written to stdout. From a plain shell without `--print`, instructions for piping it to a coding agent print on stderr instead. Blueprints are fetched at run time from `https://flueframework.com/cli/blueprints/`, or from `https://beta.flueframework.com/cli/blueprints/` when the CLI is a prerelease version (such as `3.0.0-beta.2`), with a 30-second timeout.
 
 [`flue update`](/docs/cli/update/) fetches the same guide for upgrading an existing integration.
 
