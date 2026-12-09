@@ -353,7 +353,81 @@ import { flue, flueWorkerConfig } from '@flue/vite';
 plugins: [flue(), cloudflare({ config: flueWorkerConfig() })],
 ```
 
-Remove `.flue-vite/` and `.flue-vite.wrangler.jsonc` from `.gitignore`. `flueWorkerConfig()` adds the Worker entry, one Durable Object binding per agent, and the `nodejs_compat` flag, so `nodejs_compat` can be removed from `wrangler.jsonc`. Set `compatibility_date` to `2026-04-01` or later. Migrations stay yours to author, and generated class and binding names are unchanged.
+Remove `.flue-vite/` and `.flue-vite.wrangler.jsonc` from `.gitignore`. `flueWorkerConfig()` adds the Worker entry, one Durable Object export per agent, and the `nodejs_compat` flag. Generated class names are unchanged. The Worker config itself moves from `wrangler.jsonc` to `cloudflare.config.ts`, as the next section describes.
+
+### `wrangler.jsonc` becomes `cloudflare.config.ts`
+
+This change applies to Flue 2 projects and to projects on Flue 3.0.0-beta.1. The Cloudflare target builds with `@cloudflare/vite-plugin` 2 and deploys with the `cf` CLI. Wrangler is no longer part of a Flue project. The Cloudflare plugin loads the Worker config from `cloudflare.config.ts` at the project root and passes it through `flueWorkerConfig()`. `vite dev` and `vite build` fail without the file.
+
+Create `cloudflare.config.ts` before you run any `cf` command in the project. In a project without one, `cf` runs Cloudflare's automatic project configuration and writes a configuration of its own. Carry the Worker's settings over from `wrangler.jsonc`, then delete `wrangler.jsonc`:
+
+```ts title="cloudflare.config.ts"
+import { bindings, defineConfig, triggers } from 'cf/config';
+
+export default defineConfig({
+  worker: {
+    name: 'my-flue-worker',
+    compatibilityDate: '2026-06-01',
+    env: {
+      AI: bindings.ai(),
+      ANTHROPIC_API_KEY: bindings.secret(),
+    },
+    triggers: [triggers.scheduled({ schedule: '0 9 * * *' })],
+  },
+});
+```
+
+#### Packages and commands
+
+- The `wrangler` dev dependency becomes `cf`, and `@cloudflare/vite-plugin` moves to version 2.
+- `wrangler deploy` becomes `cf deploy`, which runs `vite build` itself, so a `"deploy": "vite build && wrangler deploy"` script becomes `"deploy": "cf deploy"`.
+- `wrangler login` becomes `cf auth login`.
+- `wrangler secret put NAME` becomes `cf workers secrets update NAME --worker <worker-name>`, and `wrangler deploy --secrets-file <path>` becomes `cf deploy --secrets-file <path>`.
+- The build output moves from `dist/` to `.cloudflare/output/`, and local dev state from `.wrangler/` to `.cloudflare/`. Replace `.wrangler/` with `.cloudflare/` in `.gitignore`.
+- The dev URL that fires a scheduled handler, `/cdn-cgi/handler/scheduled`, becomes `/cdn-cgi/local/scheduled`.
+
+#### Worker config fields
+
+- Top-level `name`, `compatibility_date`, and `compatibility_flags` become `worker.name`, `worker.compatibilityDate`, and `worker.compatibilityFlags`. Other fields move under `worker` in camelCase as well, such as `observability` and `limits.cpuMs`. Flue adds `nodejs_compat`, so you can leave it out.
+- Bindings move into `worker.env` as `bindings.*()` calls. `"ai": { "binding": "AI" }` becomes `AI: bindings.ai()`.
+- `"triggers": { "crons": [...] }` becomes `triggers: [triggers.scheduled({ schedule })]`, one entry per cron expression.
+- A local `.dev.vars` or `.env` value reaches the Worker only when `worker.env` declares it as a secret, for example `ANTHROPIC_API_KEY: bindings.secret()`. Declare every provider key the agents read.
+- Wrangler environments (`env.staging`) become Vite modes. Export a function, `defineConfig(({ mode }) => ({ worker: { ... } }))`, and deploy with `cf deploy --mode staging`.
+
+#### Durable Objects
+
+- Delete the `migrations` array. Flue declares every agent's Durable Object class in the Worker's `exports`, so agents need no config entry. The first `cf deploy` switches the Worker from migrations to `exports`. Stored instances are unchanged, and the Worker can't return to migrations afterward. `cf` can't apply a migration to an existing Worker, so express a rename or deletion that isn't deployed yet as an `exports` entry, and leave out the ones already applied.
+- Renaming or removing an agent becomes an `exports` entry under the old class name: `exports.durableObject({ state: 'renamed', renamedTo: 'FlueNewAgent' })` keeps its instances, and `{ state: 'deleted' }` destroys them. See [Renaming and removing agents](/docs/guide/cloudflare-target/#renaming-and-removing-agents).
+- A Durable Object class of your own in `cloudflare.ts` becomes an `exports` entry, `SalesforceAuthCache: exports.durableObject({ storage: 'sqlite' })`, plus a `bindings.durableObject({ worker: '<worker-name>', exportName: 'SalesforceAuthCache' })` binding in `env` when code reaches it through `env`. Use `storage: 'legacy-kv'` for a class created with `new_classes`. A Durable Object class without an `exports` entry fails when the Worker starts.
+- A Workflow class becomes an `exports.workflow({ name })` entry, bound with `bindings.workflow()`.
+- Flue no longer generates the `FLUE_<NAME>_AGENT` Durable Object bindings on `env`. Reach agents with `dispatch()`, `init()`, or a mounted route. `FlueDurableObjectIdentity.bindingName` is removed from `getDurableObjectIdentity()`.
+- A `containers` entry keyed by `class_name` becomes a `defineContainer()` in the top-level `containers` array, attached to the agent's generated class with an `exports` entry that keeps `storage: 'sqlite'`:
+
+```ts title="cloudflare.config.ts"
+import { defineConfig, defineContainer, exports } from 'cf/config';
+
+const sandbox = defineContainer({
+  name: 'assistant-sandbox',
+  schedulingPolicy: 'durable-object',
+  images: { sandbox: { dockerfile: './Dockerfile' } },
+});
+
+export default defineConfig({
+  worker: {
+    name: 'my-flue-worker',
+    compatibilityDate: '2026-06-01',
+    exports: {
+      FlueAssistantAgent: exports.durableObject({ storage: 'sqlite', container: sandbox }),
+    },
+  },
+  containers: [sandbox],
+});
+```
+
+#### `vite.config.ts`
+
+- `flue()` and `cloudflare({ config: flueWorkerConfig() })` stay as they are. Remove a `configPath` option passed to `cloudflare()`.
+- The Cloudflare plugin names the Worker's Vite environment `ssr`, so options under `environments.<workerName>`, such as `optimizeDeps`, move to `environments.ssr`.
 
 ### Agent classes
 
@@ -380,7 +454,7 @@ export class TokenCache extends DurableObject {
 }
 ```
 
-Declare the new class's binding and migration in `wrangler.jsonc`. A leftover `cloudflare` export in an agent module is ignored. See [The `cloudflare.ts` entrypoint](/docs/guide/cloudflare-target/#the-cloudflarets-entrypoint).
+Declare the new class in the `exports` of `cloudflare.config.ts`, with a binding if tools reach it through `env`. A leftover `cloudflare` export in an agent module is ignored. See [The `cloudflare.ts` entrypoint](/docs/guide/cloudflare-target/#the-cloudflarets-entrypoint).
 
 ### `getCloudflareContext()` is removed
 
@@ -401,19 +475,20 @@ Table names starting with `pi_`, `cf_`, or `_cf_` are reserved. See [The instanc
 
 ### Retiring Flue 2 instances
 
-Flue 3 doesn't read the Flue 2 tables in existing Durable Objects. To start every agent clean, give each agent a new identity with an [`agentName` static](/docs/guide/building-agents/#use-agent-directive), add its new class with `new_sqlite_classes`, and remove the old class with `deleted_classes`, which deletes its stored data:
+Flue 3 doesn't read the Flue 2 tables in existing Durable Objects. To start every agent clean, give each agent a new identity with an [`agentName` static](/docs/guide/building-agents/#use-agent-directive). Flue generates the new class, and an `exports` entry under the old class name deletes it with its stored data:
 
-```jsonc title="wrangler.jsonc"
-{
-  "migrations": [
-    { "tag": "v1", "new_sqlite_classes": ["FlueSupportAgent"] },
-    {
-      "tag": "v2",
-      "new_sqlite_classes": ["FlueSupportV3Agent"],
-      "deleted_classes": ["FlueSupportAgent"],
+```ts title="cloudflare.config.ts"
+import { defineConfig, exports } from 'cf/config';
+
+export default defineConfig({
+  worker: {
+    name: 'my-flue-worker',
+    compatibilityDate: '2026-06-01',
+    exports: {
+      FlueSupportAgent: exports.durableObject({ state: 'deleted' }),
     },
-  ],
-}
+  },
+});
 ```
 
 ## MCP connections
@@ -503,5 +578,5 @@ Move your dispatch logic from the package's handler callbacks into the generated
 11. Regenerate each channel with `flue add channel <provider>`, remove its `@flue/<provider>` package, and mount the exported router in place of `channel.route()`.
 12. Check `status` on `read()` replies instead of catching `AgentRunError`, read `reply.data[name]` as the value instead of indexing an array, replace `instanceof` checks on `AgentInstanceNotFoundError` and `SubmissionNotFoundError` with `FlueApiError` `status` and `type`, and update SDK code to `dispatch()`, `read(receipt)`, `view()`, `watch()`, and the new message shape, and React code to `send()` and `messages` without `failedSends`.
 13. Remove `transport`, `requestInit`, and `resetTimeoutOnProgress` from MCP connection definitions, rename `timeoutMs` to `requestTimeoutMs`, wrap `auth` functions as `{ token }`, replace `createMcpConnection()` wrappers with `useMcpConnection()` and a `beforeTool` hook, and update code and prompts that match on MCP tool names.
-14. On Cloudflare, pass `flueWorkerConfig()` to `cloudflare()`, clean up `.gitignore` and `wrangler.jsonc`, move `extend()` code into `cloudflare.ts`, and retire the Flue 2 classes.
+14. On Cloudflare, pass `flueWorkerConfig()` to `cloudflare()`, move `wrangler.jsonc` to `cloudflare.config.ts` before running any `cf` command, delete the migrations, replace `wrangler` with `cf`, clean up `.gitignore`, move `extend()` code into `cloudflare.ts`, and retire the Flue 2 classes.
 15. Move `model` and `thinkingLevel` from subagent definitions into `useModel()` calls in the delegates' agent functions.

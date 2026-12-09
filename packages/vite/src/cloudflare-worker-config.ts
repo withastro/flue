@@ -11,23 +11,40 @@
  * });
  * ```
  *
- * The sibling plugin owns the wrangler config end to end: it reads the
- * user's authored `wrangler.jsonc` (its `configPath`), resolves the active
- * Cloudflare environment, invokes this customizer on the resolved config,
- * and emits the merged deploy config into the build output. Flue never
- * reads, merges, or writes a wrangler config file. The customizer
+ * The sibling plugin owns the Cloudflare config end to end: it loads the
+ * user's `cloudflare.config.ts` (evaluated for the active mode), passes the
+ * loaded config through this customizer, validates the result, and records
+ * it in the Build Output. Flue never reads or writes a config file, and the
+ * user's `cloudflare.config.ts` imports nothing from Flue. The customizer
  * contributes only what Flue derives at config-resolution time:
  *
- *   - `main` → `virtual:flue/worker`, the generated Worker entry served by
- *     the `flue()` plugin (left alone when the user set their own `main`);
- *   - one Durable Object binding per scanned `'use agent'` agent;
+ *   - `worker.entrypoint` → `virtual:flue/worker`, the generated Worker
+ *     entry served by the `flue()` plugin (left alone when the user set
+ *     their own entrypoint);
+ *   - one live `worker.exports` entry (`durable-object`, `sqlite`) per
+ *     scanned `'use agent'` agent class, so adding an agent needs no config;
  *   - the `nodejs_compat` compatibility flag (unioned in);
- *   - validation of a user-set `compatibility_date` against Flue's floor.
+ *   - validation of a user-set `compatibilityDate` against Flue's floor.
  *
- * Everything else — user Durable Object bindings, containers, R2 buckets,
- * and the complete migration history — belongs to the user's own
- * `wrangler.jsonc` and passes through untouched (adding an agent = file +
- * mount + migration tag).
+ * The generated Worker entry reaches each agent's namespace through the
+ * Worker's own `exports` (`cloudflare:workers`), so no `env` binding is
+ * contributed. A user `exports` entry for a generated class wins, which is
+ * how a container attaches to an agent's Durable Object; it must stay a live
+ * SQLite Durable Object. Retiring an agent class (`state: 'deleted'` or
+ * `'renamed'`) is a user-authored entry for a class Flue no longer
+ * generates. Everything else passes through untouched.
+ *
+ * As an auxiliary Worker (the Flue app reached from another entry Worker),
+ * `flueWorkerConfig(worker)` takes that Worker's inline config and returns
+ * the auxiliary-Worker config provider with the same contributions:
+ *
+ * ```ts
+ * cloudflare({
+ *   auxiliaryWorkers: [
+ *     { config: flueWorkerConfig({ name: 'agents', compatibilityDate: '2026-12-01' }) },
+ *   ],
+ * })
+ * ```
  *
  * Linkage: `vite.config.ts` is re-evaluated per Vite config resolution, so
  * `flue()` and `flueWorkerConfig()` are fresh instances each resolution.
@@ -45,19 +62,16 @@ import { stackless } from './diagnostics.ts';
 
 const MIN_COMPATIBILITY_DATE = '2026-04-01';
 
-/** compatibility_flag Flue requires for pi-ai's process.env-based API key lookup. */
+/** Compatibility flag Flue requires for pi-ai's process.env-based API key lookup. */
 const REQUIRED_COMPAT_FLAG = 'nodejs_compat';
 
-/** The virtual Worker entry `main` points at (served by the flue() plugin). */
+/** The virtual Worker entry `worker.entrypoint` points at (served by the flue() plugin). */
 export const VIRTUAL_WORKER_ENTRY = 'virtual:flue/worker';
 
-// ─── State linkage ──────────────────────────────────────────────────────────
+/** States of a Durable Object `exports` entry whose class keeps a live namespace. */
+const LIVE_EXPORT_STATES = new Set([undefined, 'created', 'expecting-transfer']);
 
-/** A Flue-owned generated DO binding. */
-interface FlueDoBinding {
-	readonly name: string;
-	readonly class_name: string;
-}
+// ─── State linkage ──────────────────────────────────────────────────────────
 
 /**
  * The narrow view of `flue()`'s plugin state the customizer needs. The
@@ -69,8 +83,8 @@ export interface FlueWorkerConfigSource {
 	configReady: boolean;
 	/** Preview serves built artifacts; the customizer must not touch the config. */
 	isPreview: boolean;
-	/** The scanned per-agent Durable Object bindings. */
-	readonly doBindings: readonly FlueDoBinding[];
+	/** The scanned per-agent Durable Object class names. */
+	readonly agentClassNames: readonly string[];
 	/** Set by the customizer so `configResolved` can diagnose missing wiring. */
 	customizerInvoked: boolean;
 }
@@ -85,18 +99,32 @@ export function registerFlueWorkerConfigSource(source: FlueWorkerConfigSource): 
 // ─── Public API ─────────────────────────────────────────────────────────────
 
 /**
- * Flue's worker-config customizer, compatible with the sibling plugin's
- * `cloudflare({ config })` option. The parameter is typed structurally
- * (`object`) because `@flue/vite` deliberately has no dependency on
- * `@cloudflare/vite-plugin`; the sibling passes its resolved `WorkerConfig`.
+ * Flue's config customizer, compatible with the sibling plugin's
+ * `cloudflare({ config })` option: it receives the loaded `CloudflareConfig`
+ * and returns it with Flue's contributions. Typed structurally because
+ * `@flue/vite` deliberately has no dependency on `@cloudflare/vite-plugin`.
  */
-export type FlueWorkerConfigCustomizer = (config: object) => void;
+export type FlueWorkerConfigCustomizer = <TConfig extends object>(config: TConfig) => TConfig;
 
 /**
- * Create the worker-config customizer for the `flue()` instance created in
- * the same `vite.config.ts` evaluation. Must be called after `flue()`.
+ * Flue's auxiliary-Worker config provider, compatible with the sibling
+ * plugin's `auxiliaryWorkers[].config` option.
  */
-export function flueWorkerConfig(): FlueWorkerConfigCustomizer {
+export type FlueAuxiliaryWorkerConfig<TWorker extends object> = () => TWorker;
+
+/**
+ * Create the config customizer for the `flue()` instance created in the same
+ * `vite.config.ts` evaluation. Must be called after `flue()`. With a Worker
+ * config, returns the provider for a Flue app that runs as an auxiliary
+ * Worker instead.
+ */
+export function flueWorkerConfig(): FlueWorkerConfigCustomizer;
+export function flueWorkerConfig<TWorker extends object>(
+	worker: TWorker,
+): FlueAuxiliaryWorkerConfig<TWorker>;
+export function flueWorkerConfig(
+	worker?: object,
+): FlueWorkerConfigCustomizer | FlueAuxiliaryWorkerConfig<object> {
 	// One-shot capture: consuming the slot means a flueWorkerConfig() created
 	// before its flue() always hits the clear error below — even in a warm
 	// process where a previous resolution's registration would otherwise
@@ -112,11 +140,11 @@ export function flueWorkerConfig(): FlueWorkerConfigCustomizer {
 			),
 		);
 	}
-	return (config: object) => {
+	const customize = (workerConfig: Record<string, unknown>): Record<string, unknown> => {
 		source.customizerInvoked = true;
 		// Preview serves the already-built Worker output; its config is the
-		// emitted deploy config and must pass through untouched.
-		if (source.isPreview) return;
+		// recorded deploy config and must pass through untouched.
+		if (source.isPreview) return workerConfig;
 		if (!source.configReady) {
 			// The linked flue() never took the Cloudflare config path in this
 			// resolution — its hook hasn't run yet (plugin ordering), or it
@@ -132,7 +160,15 @@ export function flueWorkerConfig(): FlueWorkerConfigCustomizer {
 				),
 			);
 		}
-		applyFlueWorkerConfig(config as Record<string, unknown>, source.doBindings);
+		return applyFlueWorkerConfig(workerConfig, source.agentClassNames);
+	};
+	if (worker !== undefined) {
+		return () => customize(worker as Record<string, unknown>);
+	}
+	return <TConfig extends object>(config: TConfig): TConfig => {
+		const loaded = config as Record<string, unknown>;
+		const loadedWorker = (loaded.worker ?? {}) as Record<string, unknown>;
+		return { ...loaded, worker: customize(loadedWorker) } as TConfig;
 	};
 }
 
@@ -155,112 +191,96 @@ export function cloudflareOrderingError(): Error {
 // ─── Customizer body ────────────────────────────────────────────────────────
 
 /**
- * Mutate the sibling's resolved worker config in place. The sibling resolves
- * the active Cloudflare environment (`CLOUDFLARE_ENV`) before invoking the
- * customizer, so this always sees — and every contribution lands in — the
- * effective config for the environment actually being built or served.
+ * Return the Worker config with Flue's contributions. The sibling evaluates
+ * `cloudflare.config.ts` for the active mode before invoking the customizer,
+ * so this always sees the effective config for the mode being built or
+ * served. Nested objects are copied, never mutated: the loaded config is the
+ * sibling's.
  */
 function applyFlueWorkerConfig(
-	config: Record<string, unknown>,
-	doBindings: readonly FlueDoBinding[],
-): void {
-	validateCompatibilityDate(config);
+	worker: Record<string, unknown>,
+	agentClassNames: readonly string[],
+): Record<string, unknown> {
+	validateCompatibilityDate(worker.compatibilityDate);
 
-	// compatibility_flags: union in nodejs_compat. The deploy artifact is the
-	// sibling-emitted merged config, so the union is always effective; the
-	// user's authored file no longer needs to carry the flag itself.
-	const flags = Array.isArray(config.compatibility_flags)
-		? (config.compatibility_flags as unknown[]).filter((f): f is string => typeof f === 'string')
+	const flags = Array.isArray(worker.compatibilityFlags)
+		? (worker.compatibilityFlags as unknown[]).filter((f): f is string => typeof f === 'string')
 		: [];
 	if (!flags.includes(REQUIRED_COMPAT_FLAG)) flags.push(REQUIRED_COMPAT_FLAG);
-	config.compatibility_flags = flags;
 
-	// main: default to the generated virtual Worker entry. A user-set main is
-	// respected — it owns the Worker entry and can re-export the generated
-	// module (`export * from 'virtual:flue/worker'` for the Durable Object
-	// classes) while composing its own default handler.
-	if (typeof config.main !== 'string' || config.main.length === 0) {
-		config.main = VIRTUAL_WORKER_ENTRY;
-	}
-
-	mergeDurableObjectBindings(config, doBindings);
-
-	// compatibility_date and name are left to the sibling's own defaults when
-	// unset (its date default tracks the workerd version it bundles, which is
-	// strictly better than a Flue-pinned floor). containers, migrations, and
-	// every other field pass through untouched.
-}
-
-/**
- * Enforce Flue's compatibility_date floor on a user-set value. We're
- * intentionally strict rather than silently bumping the date — the failure
- * modes of an old date (missing SQLite DO support, nodejs_compat v2,
- * AsyncLocalStorage) produce confusing runtime errors, and a user pins a
- * date deliberately.
- */
-function validateCompatibilityDate(config: Record<string, unknown>): void {
-	if (typeof config.compatibility_date !== 'string') return;
-	const userDate = config.compatibility_date;
-	if (!/^\d{4}-\d{2}-\d{2}$/.test(userDate)) {
-		throw stackless(
-			new Error(
-				`[flue] Your wrangler config's "compatibility_date" ("${userDate}") is not in YYYY-MM-DD format.`,
-			),
-		);
-	}
-	if (userDate < MIN_COMPATIBILITY_DATE) {
-		throw stackless(
-			new Error(
-				`[flue] Your wrangler config's "compatibility_date" is "${userDate}". ` +
-					`Flue requires at least "${MIN_COMPATIBILITY_DATE}" for SQLite-backed Durable Object support, nodejs_compat v2, and AsyncLocalStorage. ` +
-					`Bump the date (set it to today unless you have a specific reason).`,
-			),
-		);
-	}
-}
-
-/**
- * Add Flue's generated per-agent DO bindings, validating that any user
- * binding occupying a Flue-reserved name is exactly the binding Flue would
- * generate (harmless duplication) rather than a conflicting redirection.
- */
-function mergeDurableObjectBindings(
-	config: Record<string, unknown>,
-	doBindings: readonly FlueDoBinding[],
-): void {
-	const existingDo =
-		typeof config.durable_objects === 'object' && config.durable_objects !== null
-			? (config.durable_objects as Record<string, unknown>)
+	const userExports =
+		typeof worker.exports === 'object' && worker.exports !== null
+			? (worker.exports as Record<string, unknown>)
 			: {};
-	const existingBindings = Array.isArray(existingDo.bindings)
-		? (existingDo.bindings as unknown[]).filter(
-				(b): b is Record<string, unknown> => typeof b === 'object' && b !== null,
-			)
-		: [];
-	const existingByName = new Map(
-		existingBindings.filter((b) => typeof b.name === 'string').map((b) => [b.name as string, b]),
-	);
-	for (const binding of doBindings) {
-		const existing = existingByName.get(binding.name);
-		if (!existing) continue;
-		if (
-			existing.class_name !== binding.class_name ||
-			existing.script_name !== undefined ||
-			existing.environment !== undefined
-		) {
-			throw stackless(
-				new Error(
-					`[flue] wrangler config durable object binding "${binding.name}" is reserved by Flue. ` +
-						`Expected a local class_name "${binding.class_name}" binding without script_name or environment.`,
-				),
-			);
+	const generatedExports: Record<string, unknown> = {};
+	for (const className of agentClassNames) {
+		const userEntry = userExports[className];
+		if (userEntry !== undefined) {
+			validateUserAgentExport(className, userEntry);
+			continue;
 		}
+		generatedExports[className] = { type: 'durable-object', storage: 'sqlite' };
 	}
-	const bindingsToAdd = doBindings
-		.filter((binding) => !existingByName.has(binding.name))
-		.map((binding) => ({ name: binding.name, class_name: binding.class_name }));
-	config.durable_objects = {
-		...existingDo,
-		bindings: [...existingBindings, ...bindingsToAdd],
+
+	// name and compatibilityDate stay the user's: Flue only enforces the floor.
+	return {
+		...worker,
+		// A user-set entrypoint is respected: it owns the Worker entry and
+		// re-exports the generated module (`export * from 'virtual:flue/worker'`
+		// for the agent classes) while composing its own default handler.
+		entrypoint: worker.entrypoint ?? VIRTUAL_WORKER_ENTRY,
+		compatibilityFlags: flags,
+		exports: { ...generatedExports, ...userExports },
 	};
+}
+
+/**
+ * Enforce Flue's compatibility-date floor on a user-set value. We're
+ * intentionally strict rather than silently bumping the date — the failure
+ * modes of an old date (missing SQLite Durable Object support, nodejs_compat
+ * v2, AsyncLocalStorage, the Worker's own `exports`) produce confusing
+ * runtime errors, and a user pins a date deliberately. The date's format is
+ * the sibling's schema to validate.
+ */
+function validateCompatibilityDate(date: unknown): void {
+	if (typeof date !== 'string' || date >= MIN_COMPATIBILITY_DATE) return;
+	throw stackless(
+		new Error(
+			`[flue] Your cloudflare.config.ts "compatibilityDate" is "${date}". ` +
+				`Flue requires at least "${MIN_COMPATIBILITY_DATE}" for SQLite-backed Durable Object support, nodejs_compat v2, and AsyncLocalStorage. ` +
+				`Bump the date (set it to today unless you have a specific reason).`,
+		),
+	);
+}
+
+/**
+ * A user entry for a class Flue generates replaces the generated entry (to
+ * attach a container), so it must still declare the live SQLite Durable
+ * Object the generated Worker exports. Retiring the class (`deleted`,
+ * `renamed`, `transferred`) contradicts the generated Worker, which keeps
+ * exporting it for as long as its agent exists.
+ */
+function validateUserAgentExport(className: string, entry: unknown): void {
+	const record = (typeof entry === 'object' && entry !== null ? entry : {}) as Record<
+		string,
+		unknown
+	>;
+	if (record.type !== 'durable-object' || !LIVE_EXPORT_STATES.has(record.state as string)) {
+		const state = typeof record.state === 'string' ? ` (state "${record.state}")` : '';
+		throw stackless(
+			new Error(
+				`[flue] cloudflare.config.ts declares worker.exports.${className}${state}, but ${className} is the Durable Object class of an agent in this project. ` +
+					'Only remove or rename the class in exports after removing or renaming its agent; ' +
+					`to customize the class, declare it live: exports.durableObject({ storage: 'sqlite', ... }).`,
+			),
+		);
+	}
+	if (record.storage !== 'sqlite') {
+		throw stackless(
+			new Error(
+				`[flue] cloudflare.config.ts declares worker.exports.${className} with storage "${String(record.storage)}". ` +
+					"Agent Durable Objects keep their conversations in SQLite; use storage: 'sqlite'.",
+			),
+		);
+	}
 }

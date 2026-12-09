@@ -1,5 +1,17 @@
 # Changelog
 
+## 3.0.0-beta.2 - 2026-12-09
+
+### Headline changes
+
+- **The Cloudflare target moves from Wrangler to `@cloudflare/vite-plugin` 2, the `cf` CLI, and `cloudflare.config.ts`.** Flue declares every agent's Durable Object in the Worker's `exports`, so the `migrations` history and the generated `FLUE_*_AGENT` bindings are gone; see [`wrangler.jsonc` becomes `cloudflare.config.ts`](https://beta.flueframework.com/docs/guide/migration/#wranglerjsonc-becomes-cloudflareconfigts) in the migration guide before your first `cf deploy`.
+
+### Fixes & Other Changes
+
+- **Gemini tool calls work through the Cloudflare binding.** The binding keeps each Gemini tool call's thought signature and sends it back on the next request, so the tool-result turn no longer fails with 400 / 7003.
+- **`reply.data` includes data parts written by tools that end the run** with `control: { terminate: true }`.
+- **The unknown-provider error says where to register a provider for both the server and `flue run`.**
+
 ## 3.0.0-beta.1 - 2026-12-07
 
 Flue 3 is a beta, published to the `next` dist-tag (`npm i @flue/runtime@next`). It rebuilds Flue on [Pi Durable](https://github.com/earendil-works/pi/tree/main/packages/durable): every agent instance is a Pi Durable storage, and conversations, submissions, and runs are Pi's. Agent functions, hooks, routing, and `dispatch(...)` keep their shape. The [migration guide](https://beta.flueframework.com/docs/guide/migration/) covers every change from Flue 2 with before-and-after code, and the beta docs are at [beta.flueframework.com](https://beta.flueframework.com/docs/).

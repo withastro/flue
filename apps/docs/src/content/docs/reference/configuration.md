@@ -115,7 +115,7 @@ Path to the non-HTTP Cloudflare handlers entry (`cloudflare.ts`), whose default 
 A glob narrowing the [`'use agent'` scan](/docs/guide/building-agents/#use-agent-directive), interpreted relative to the source root (for example `'agents/**/*.ts'`).
 
 - Default: the entire source root, recursively (`**/*.{ts,mts,js,mjs}`).
-- Matches are always restricted to `.ts`/`.mts`/`.js`/`.mjs` files. `node_modules/`, `dist/`, `output/`, and `.wrangler/` directories are always excluded, and dot-directories are not matched.
+- Matches are always restricted to `.ts`/`.mts`/`.js`/`.mjs` files. `node_modules/`, `dist/`, and `.cloudflare/` directories are always excluded, and dot-directories are not matched.
 - `flue run` ignores `agents`; it takes an explicit module path and performs no scan.
 
 ## `providers`
@@ -180,7 +180,8 @@ Cloudflare wiring is validated at config-resolution time; each failure is a dist
 - `target: 'cloudflare'` without `@cloudflare/vite-plugin` in the plugin array.
 - `cloudflare()` listed before `flue()`. `flue()` must precede it, because the sibling's config resolution invokes Flue's [worker-config customizer](#flueworkerconfig) and needs the completed project resolution and agent scan.
 - The Cloudflare plugin present but not visible to `flue()` as a plain `plugins` entry (wrapped in a Promise, or injected by another plugin).
-- `cloudflare()` invoked without `config: flueWorkerConfig()`, leaving the sibling without Flue's Worker entry and Durable Object bindings.
+- `cloudflare()` invoked without `config: flueWorkerConfig()`, leaving the sibling without Flue's Worker entry and Durable Object exports.
+- No `cloudflare.config.ts` at the project root (`vite dev` and `vite build`).
 
 ## Vite configuration set by the plugin
 
@@ -207,7 +208,7 @@ The plugin serves six virtual modules; they are resolvable only inside module gr
 - `virtual:flue/agents` — the scanned `'use agent'` module set.
 - `virtual:flue/providers` — provider registration generated from [`providers`](#providers) (or the all-built-ins default).
 - `virtual:flue/server` — the Node server bootstrap.
-- `virtual:flue/worker` — the generated Cloudflare Worker entry (wrangler `main`; one Durable Object class per agent).
+- `virtual:flue/worker` — the generated Cloudflare Worker entry (the Worker's `entrypoint`; one Durable Object class per agent).
 
 ## `FlueVitePluginApi`
 
@@ -239,11 +240,15 @@ Exported from `@flue/vite`. The core `flue` plugin exposes `FlueVitePluginApi` o
 import { flue, flueWorkerConfig } from '@flue/vite';
 
 function flueWorkerConfig(): FlueWorkerConfigCustomizer;
+function flueWorkerConfig<TWorker extends object>(
+  worker: TWorker,
+): FlueAuxiliaryWorkerConfig<TWorker>;
 
-type FlueWorkerConfigCustomizer = (config: object) => void;
+type FlueWorkerConfigCustomizer = <TConfig extends object>(config: TConfig) => TConfig;
+type FlueAuxiliaryWorkerConfig<TWorker extends object> = () => TWorker;
 ```
 
-Creates the worker-config customizer for the Cloudflare target, passed to the sibling plugin's `config` option:
+Creates the config customizer for the Cloudflare target, passed to the sibling plugin's `config` option:
 
 ```ts
 // vite.config.ts
@@ -255,14 +260,24 @@ export default defineConfig({
 });
 ```
 
-`flueWorkerConfig()` must be called after `flue()` in the same Vite config evaluation; calling it first throws `[flue] flueWorkerConfig() was called before flue(). …`. The customizer runs inside the Cloudflare plugin's config resolution, against the resolved config of the active Cloudflare environment (`CLOUDFLARE_ENV`), and contributes exactly four things:
+`flueWorkerConfig()` must be called after `flue()` in the same Vite config evaluation; calling it first throws `[flue] flueWorkerConfig() was called before flue(). …`. The Cloudflare plugin evaluates `cloudflare.config.ts` for the active Vite mode and passes the result to the customizer, which returns it with these contributions to `worker`:
 
-- `main` — set to `virtual:flue/worker`, the generated Worker entry, unless the user's wrangler config sets its own `main` (which can re-export the generated module: `export * from 'virtual:flue/worker'`).
-- One Durable Object binding per scanned agent. A user binding that occupies a Flue-reserved binding name must match the binding Flue would generate (same `class_name`, no `script_name`/`environment`); a conflicting one throws `[flue] wrangler config durable object binding "…" is reserved by Flue. …`.
-- The `nodejs_compat` compatibility flag, unioned into `compatibility_flags`.
-- Validation of a user-set `compatibility_date`: it must be `YYYY-MM-DD` and at least `2026-04-01`. An older date is an error, not a silent bump. An unset date is left to the Cloudflare plugin's own default.
+- `entrypoint` — set to `virtual:flue/worker`, the generated Worker entry, unless the config sets its own `entrypoint` (which can re-export the generated module: `export * from 'virtual:flue/worker'`).
+- One `exports` entry per scanned agent class: a live Durable Object with `storage: 'sqlite'`. A user entry for the same class replaces it, to attach a container for example, and must itself be a live SQLite-backed Durable Object. A `deleted`, `renamed`, or `transferred` entry for a class whose agent still exists is an error, and so is a `storage` other than `'sqlite'`.
+- The `nodejs_compat` compatibility flag, unioned into `compatibilityFlags`.
+- Validation of a user-set `compatibilityDate`: it must be at least `2026-04-01`. An older date is an error, not a silent bump. An unset date is left to the Cloudflare plugin's own default.
 
-Everything else in the wrangler config (`name`, user Durable Objects, containers, R2 buckets, migrations) passes through untouched. Flue never reads, merges, or writes a wrangler config file; see [`wrangler.jsonc`](/docs/guide/cloudflare-target/#wranglerjsonc). Under `vite preview` the customizer is a no-op (preview serves the already-built Worker output).
+Everything else in `cloudflare.config.ts` (`name`, bindings, triggers, user exports, containers) passes through untouched. Flue never writes the file; see [`cloudflare.config.ts`](/docs/guide/cloudflare-target/#cloudflareconfigts). Under `vite preview` the customizer is a no-op (preview serves the already-built Worker output).
+
+With a Worker config argument, `flueWorkerConfig(worker)` returns a config provider for the sibling plugin's `auxiliaryWorkers` option instead, for a Flue application that runs as an auxiliary Worker behind another entry Worker. It applies the same contributions to that inline config:
+
+```ts
+cloudflare({
+  auxiliaryWorkers: [
+    { config: flueWorkerConfig({ name: 'agents', compatibilityDate: '2026-06-01' }) },
+  ],
+});
+```
 
 ## Resolution by consumer
 
@@ -271,14 +286,14 @@ Everything else in the wrangler config (`name`, user Durable Objects, containers
 Config resolution runs in the plugin's `config` hook: discover `flue.config.*` in the Vite root, merge inline options, resolve entries, require `app`, scan agents. The dev server then keeps the resolution live:
 
 - An edit to the discovered `flue.config.*`, or the creation of any `flue.config.*` candidate when none existed at startup, restarts the dev server, which re-runs the full resolution.
-- A change to the scanned agent set (file added/removed, directive or identity change) regenerates `virtual:flue/agents` and reloads the app on Node; on Cloudflare it restarts the dev server, so the Worker entry and Durable Object bindings are regenerated.
-- On Cloudflare, an authored `wrangler.jsonc`/`wrangler.json`/`wrangler.toml` appearing or disappearing at the root restarts the dev server; edits to an existing file are handled by the Cloudflare plugin itself.
+- A change to the scanned agent set (file added/removed, directive or identity change) regenerates `virtual:flue/agents` and reloads the app on Node; on Cloudflare it restarts the dev server, so the Worker entry and Durable Object exports are regenerated.
+- On Cloudflare, the Cloudflare plugin watches `cloudflare.config.ts` and the modules it imports, and restarts the dev server when they change.
 - Scan failures during watching (mid-edit syntax, duplicate identities) are logged and leave the last good agent set in place.
 - On Node, without a `db` entry, instances persist in `sqlite()` storage at `node_modules/.cache/flue/dev-storage`. The directory is deleted when the dev server starts and kept across app reloads. Each reload closes the previous application's instances; interrupted work resumes when an instance is next opened.
 
 ## `vite build`
 
-Same resolution as `vite dev`, once. `app` is required; the agent scan must succeed; on Node the [forced build configuration](#vite-configuration-set-by-the-plugin) and the `build.outDir` safety check apply; on Cloudflare the ordering and wiring [validation](#target-detection) applies and the merged wrangler config is emitted into the build output by the Cloudflare plugin.
+Same resolution as `vite dev`, once. `app` is required; the agent scan must succeed; on Node the [forced build configuration](#vite-configuration-set-by-the-plugin) and the `build.outDir` safety check apply; on Cloudflare the ordering and wiring [validation](#target-detection) applies and the Cloudflare plugin writes the Worker and its final config into `.cloudflare/output/`.
 
 ## `vite preview`
 
@@ -397,6 +412,6 @@ const FLUE_CONFIG_BASENAMES: readonly string[];
 ## What configuration does not cover
 
 - **Environment variables.** `flue.config.ts` declares no secrets and reads no `.env` mapping; API keys and runtime variables come from the process environment. See [Environment and secrets](/docs/guide/node-target/#environment-and-secrets).
-- **Wrangler configuration.** Worker name, routes, user bindings, containers, and migrations live in your own `wrangler.jsonc`; Flue only [contributes](#flueworkerconfig) its derived values at build time.
+- **Cloudflare Worker configuration.** Worker name, routes, bindings, triggers, exports, and containers live in your own `cloudflare.config.ts`; Flue only [contributes](#flueworkerconfig) its derived values at build time.
 - **Agent behavior.** Models, tools, and sandboxes are configured in agent modules, not in `flue.config.ts`. See [Models](/docs/guide/models/) and [Tools](/docs/guide/tools/).
 - **Vite options.** `flue.config.ts` carries no Vite configuration; server ports, plugins, and build overrides stay in `vite.config.ts`.

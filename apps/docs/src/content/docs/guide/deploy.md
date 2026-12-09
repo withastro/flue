@@ -69,22 +69,24 @@ For runtime details, including state and durability, process ownership, multi-re
 
 ## Deploy on Cloudflare
 
-On Cloudflare, `flue()` works with the official `@cloudflare/vite-plugin`, which owns workerd dev, build output, preview, and deploy. `flue()` must come **before** `cloudflare()` in the plugins array, and the wrong order fails with an error. Flue generates a Worker entry that registers your scanned agents and exports one Durable Object class per agent. `flueWorkerConfig()` passes the Cloudflare plugin that entry, one Durable Object binding per agent, and the `nodejs_compat` compatibility flag. Flue never writes your `wrangler.jsonc`.
+On Cloudflare, `flue()` works with the official `@cloudflare/vite-plugin`, which owns workerd dev, build output, and preview, and the `cf` CLI deploys the result. `flue()` must come **before** `cloudflare()` in the plugins array, and the wrong order fails with an error. Flue generates a Worker entry that registers your scanned agents and exports one Durable Object class per agent.
 
-The **Durable Object migrations** in `wrangler.jsonc` stay yours to author. They are an append-only record of your deployments. Every deployed agent needs a migration entry for its generated class, so adding an agent takes three changes: the agent, its mount in `app.ts` (skip it for dispatch-only agents), and a new migration tag:
+The Worker's own configuration lives in `cloudflare.config.ts` at the project root, which the Cloudflare plugin loads and passes through `flueWorkerConfig()`. Flue adds the generated Worker entry, one Durable Object export per agent, and the `nodejs_compat` compatibility flag, so the file names no agents. Adding an agent takes two changes: the agent and its mount in `app.ts` (skip the mount for dispatch-only agents). Flue never writes the file:
 
-```jsonc title="wrangler.jsonc"
-{
-  "name": "my-flue-worker",
-  "compatibility_date": "2026-06-01",
-  "compatibility_flags": ["nodejs_compat"],
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["FlueTriageAgent"] }],
-}
+```ts title="cloudflare.config.ts"
+import { defineConfig } from 'cf/config';
+
+export default defineConfig({
+  worker: {
+    name: 'my-flue-worker',
+    compatibilityDate: '2026-06-01',
+  },
+});
 ```
 
-Renaming or removing a deployed agent is also a storage migration (`renamed_classes` or `deleted_classes`). Read [Managing migrations](/docs/guide/cloudflare-target/#managing-migrations) before changing anything already deployed.
+Renaming or removing a deployed agent changes which Durable Object classes the Worker exports, and Cloudflare asks you to declare what happens to the old class's storage. Read [Renaming and removing agents](/docs/guide/cloudflare-target/#renaming-and-removing-agents) before changing anything already deployed.
 
-Build and deploy through the Cloudflare plugin: run `vite build`, then deploy with the config it emits into `dist/`. For the full walkthrough, see [Deploy Agents on Cloudflare](/docs/ecosystem/deploy/cloudflare/). For runtime behavior, including generated classes and bindings, durable execution, and service bindings, see the [Cloudflare target guide](/docs/guide/cloudflare-target/).
+Deploy with `cf deploy`, which runs `vite build` and deploys the Worker output in `.cloudflare/output/`. For the full walkthrough, see [Deploy Agents on Cloudflare](/docs/ecosystem/deploy/cloudflare/). For runtime behavior, including generated classes, durable execution, and service bindings, see the [Cloudflare target guide](/docs/guide/cloudflare-target/).
 
 ## Report background failures
 

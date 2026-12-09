@@ -152,7 +152,7 @@ export class NightlyReview extends WorkflowEntrypoint {
 }
 ```
 
-The class is exported from [`src/cloudflare.ts`](/docs/guide/cloudflare-target/#the-cloudflarets-entrypoint), with its workflow binding declared in `wrangler.jsonc`. See the [Cloudflare target guide](/docs/guide/cloudflare-target/) for the rest of the platform details.
+The class is exported from [`src/cloudflare.ts`](/docs/guide/cloudflare-target/#the-cloudflarets-entrypoint) and declared in the `exports` of `cloudflare.config.ts` with `exports.workflow({ name })`, plus a `bindings.workflow()` binding for the code that starts it. See the [Cloudflare target guide](/docs/guide/cloudflare-target/) for the rest of the platform details.
 
 ### Example: Inngest
 

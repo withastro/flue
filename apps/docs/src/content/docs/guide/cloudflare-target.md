@@ -6,22 +6,21 @@ lastReviewedAt: 2026-07-21
 
 The Cloudflare target builds your agents into a Cloudflare Worker. Each agent becomes a Durable Object class, and each agent instance runs in its own Durable Object with its own SQLite storage, so instances persist, resume interrupted work, and can be addressed from anywhere in the Worker.
 
-This guide covers the generated Durable Objects, `wrangler.jsonc` and migrations, local development, how agent work runs, the instance's SQLite database, service bindings, Workers AI, Cloudflare Sandbox, and the `cloudflare.ts` entrypoint. The build runs through Vite: `flue()` plus the official `@cloudflare/vite-plugin` in `vite.config.ts`, with `flue()` first. See [Deploy](/docs/guide/deploy/#deploy-on-cloudflare) for the plugin setup and [Deploy Agents on Cloudflare](/docs/ecosystem/deploy/cloudflare/) for a deployment walkthrough.
+This guide covers the generated Durable Objects, `cloudflare.config.ts`, renaming and removing agents, local development, how agent work runs, the instance's SQLite database, service bindings, Workers AI, Cloudflare Sandbox, and the `cloudflare.ts` entrypoint. The build runs through Vite: `flue()` plus the official `@cloudflare/vite-plugin` in `vite.config.ts`, with `flue()` first. See [Deploy](/docs/guide/deploy/#deploy-on-cloudflare) for the plugin setup and [Deploy Agents on Cloudflare](/docs/ecosystem/deploy/cloudflare/) for a deployment walkthrough.
 
 ## Generated Durable Objects
 
-Flue generates a Durable Object class and a binding for each agent found by the [`'use agent'` scan](/docs/guide/building-agents/#use-agent-directive), one per exported agent function, so a module with several agents produces several classes. Both names come from the agent's identity, meaning the exported function's name or its [`agentName` static](/docs/guide/building-agents/#use-agent-directive):
+Flue generates a Durable Object class for each agent found by the [`'use agent'` scan](/docs/guide/building-agents/#use-agent-directive), one per exported agent function, so a module with several agents produces several classes. The class name comes from the agent's identity, meaning the exported function's name or its [`agentName` static](/docs/guide/building-agents/#use-agent-directive):
 
 ```txt
 export function SupportChat() {…}   ->  FlueSupportChatAgent
-                                        env.FLUE_SUPPORT_CHAT_AGENT
 ```
 
-Camel-case boundaries split in the binding name, so `SupportChat` yields `FLUE_SUPPORT_CHAT_AGENT`, and a kebab-case `agentName` like `support-chat` generates the same pair. Cloudflare identifies the Durable Object by its class name in migrations, and your application code reaches the Durable Object namespace through the binding on `env`. Because both come from the identity, renaming the agent function changes its storage identity unless `agentName` pins it. Renaming the file changes nothing. See [Managing migrations](#managing-migrations).
+A kebab-case `agentName` like `support-chat` generates the same class. Flue declares each class in the Worker's `exports`, and the generated Worker entry reaches the agent's Durable Object namespace there, so agents need no binding on `env`. Cloudflare identifies the Durable Object by its class name. Because the name comes from the identity, renaming the agent function changes its storage identity unless `agentName` pins it. Renaming the file changes nothing. See [Renaming and removing agents](#renaming-and-removing-agents).
 
 Each Durable Object is named by the instance id and holds that instance's storage: its conversations, pending work, and state. The Cloudflare target does not use `db.ts`, and a source-root `db.ts` is rejected at build time.
 
-Do not declare Flue's generated `FLUE_*` bindings in `wrangler.jsonc`. Declare migrations for generated classes, and declare bindings only for resources your application owns, such as your own Durable Objects, R2 buckets, Queues, Hyperdrive configs, Browser Rendering bindings, or Send Email bindings.
+Generated classes need no entry in `cloudflare.config.ts`. Declare bindings there only for resources your application owns, such as your own Durable Objects, R2 buckets, Queues, Hyperdrive configs, Browser Rendering bindings, or Send Email bindings.
 
 ### Placing instances
 
@@ -40,71 +39,61 @@ Support.cloudflare = { locationHint: 'apac' };
 
 `locationHint` is Cloudflare's own [location hint](https://developers.cloudflare.com/durable-objects/reference/data-location/#provide-a-location-hint) (`'wnam'`, `'enam'`, `'weur'`, `'eeur'`, `'apac'`, `'oc'`, ...): it asks Cloudflare to create a new instance's object in that region. Every path that reaches an instance, including mounted routes, `dispatch()`, `init()`, and `cloudflare.ts` handlers, addresses its Durable Object with the hint, so the first contact places it regardless of which path it came through. The hint is best-effort and read only when the object is created, so changing it leaves existing instances where they are.
 
-## `wrangler.jsonc`
+## `cloudflare.config.ts`
 
-Your project's `wrangler.jsonc` configures your Worker's name, compatibility settings, bindings, and Durable Object migrations. The Cloudflare Vite plugin reads it and calls `flueWorkerConfig()`, which adds the generated Worker entry (`main`), one Durable Object binding per agent, and the `nodejs_compat` compatibility flag. Flue never writes the file, and `compatibility_date` must be `2026-04-01` or later.
+Your project's `cloudflare.config.ts` configures your Worker's name, compatibility settings, bindings, triggers, and exports. It sits at the project root, and the Cloudflare target requires it. The Cloudflare Vite plugin loads it and passes it through `flueWorkerConfig()`, which adds the generated Worker entry, one SQLite-backed Durable Object export per agent, and the `nodejs_compat` compatibility flag. Flue never writes the file, the file imports nothing from Flue, and `compatibilityDate` must be `2026-04-01` or later:
 
-Cloudflare requires an explicit migration whenever a Worker adds, renames, or removes a Durable Object class, so your `wrangler.jsonc` must list every generated class in its migrations:
+```ts title="cloudflare.config.ts"
+import { defineConfig } from 'cf/config';
 
-```jsonc
-{
-  "$schema": "./node_modules/wrangler/config-schema.json",
-  "name": "my-flue-worker",
-  "compatibility_date": "2026-06-01",
-  "migrations": [
-    {
-      "tag": "v1",
-      "new_sqlite_classes": ["FlueSupportChatAgent"],
+export default defineConfig({
+  worker: {
+    name: 'my-flue-worker',
+    compatibilityDate: '2026-06-01',
+  },
+});
+```
+
+Adding an agent needs no change to this file. An `exports` entry you write for a generated class replaces Flue's, which is how a [container](#cloudflare-sandbox) attaches to an agent's Durable Object. It must stay a live SQLite-backed Durable Object: `exports.durableObject({ storage: 'sqlite', ... })`.
+
+### Renaming and removing agents
+
+Cloudflare keeps the storage of every Durable Object class the Worker has deployed. When a deployed agent's class leaves the Worker, because the agent's identity changed or the agent was removed, `cf deploy` fails with an `orphaned_provisioned_namespace` error for the old class. Nothing is deleted, and the previous version keeps serving.
+
+Resolve it with an `exports` entry under the old class name. For a rename, which for Flue agents means the function was renamed or its `agentName` was edited, declare the old class `renamed` to the new one. The stored instances move to the new class:
+
+```ts title="cloudflare.config.ts"
+import { defineConfig, exports } from 'cf/config';
+
+export default defineConfig({
+  worker: {
+    name: 'my-flue-worker',
+    compatibilityDate: '2026-06-01',
+    exports: {
+      FlueSupportChatAgent: exports.durableObject({
+        state: 'renamed',
+        renamedTo: 'FlueSupportAssistantAgent',
+      }),
     },
-  ],
-}
+  },
+});
 ```
 
-### Managing migrations
+For a removed agent whose stored instances you no longer need, declare the old class `deleted`:
 
-Migration history stays in your hands, because it is an ordered, append-only record of your deployments. Adding an agent takes three changes: the exported agent function in a `'use agent'` module, the mount in `app.ts` (unless the agent is dispatch-only), and a new migration entry with a unique tag:
-
-```jsonc
-{
-  "migrations": [
-    { "tag": "v1", "new_sqlite_classes": ["FlueSupportChatAgent"] },
-    { "tag": "v2", "new_sqlite_classes": ["FlueTriageAgent"] },
-  ],
-}
+```ts
+exports: {
+  FlueTriageAgent: exports.durableObject({ state: 'deleted' }),
+},
 ```
 
-Never rewrite or reorder deployed migration entries. Generated agent classes require Durable Object SQLite, so introduce them through `new_sqlite_classes`. Use Cloudflare's `renamed_classes` and `deleted_classes` migration fields when changing deployed class names or removing classes.
+> **Warning:** The deploy error suggests a `deleted` entry. A `deleted` entry destroys every instance stored in the class, and there is no undo. For a rename, use `renamed`.
 
-For example, when you remove an agent that was previously deployed, append a `deleted_classes` migration so Cloudflare knows the class is no longer exported. Without this entry, Wrangler fails because the migration history references a class the Worker no longer provides:
-
-```jsonc
-{
-  "migrations": [
-    { "tag": "v1", "new_sqlite_classes": ["FlueSupportChatAgent", "FlueTriageAgent"] },
-    { "tag": "v2", "deleted_classes": ["FlueTriageAgent"] },
-  ],
-}
-```
-
-Use `renamed_classes` when a deployed class changes its name, which for Flue agents means the agent's **identity** changed: the function was renamed, or its `agentName` was edited:
-
-```jsonc
-{
-  "migrations": [
-    { "tag": "v1", "new_sqlite_classes": ["FlueSupportChatAgent"] },
-    {
-      "tag": "v2",
-      "renamed_classes": [{ "from": "FlueSupportChatAgent", "to": "FlueSupportAssistantAgent" }],
-    },
-  ],
-}
-```
-
-Renaming keeps the class's stored instances under the new name. Mounting an agent at a different URL in `app.ts` needs no migration, since the mount path is not part of the storage identity.
+After the deploy that applies the entry, later deploys report it as a stale tombstone, and you can remove it from `exports`. Flue rejects a `renamed` or `deleted` entry for a class whose agent still exists. Mounting an agent at a different URL in `app.ts` needs none of this, since the mount path is not part of the storage identity.
 
 ## Local development
 
-`vite dev` runs your Worker in workerd through the Cloudflare plugin, with the same localhost CORS defaults as the Node target. Flue keeps the generated entry current: adding or removing a `'use agent'` file, or an agent export within one, regenerates it, and the Cloudflare plugin picks up the change. Editing an agent's body regenerates nothing. `vite preview` and deployment come from the Cloudflare plugin. See [Deploy Agents on Cloudflare](/docs/ecosystem/deploy/cloudflare/).
+`vite dev` runs your Worker in workerd through the Cloudflare plugin, with the same localhost CORS defaults as the Node target. Flue keeps the generated entry current: adding or removing a `'use agent'` file, or an agent export within one, regenerates it, and the Cloudflare plugin picks up the change. Editing an agent's body regenerates nothing. `vite preview` comes from the Cloudflare plugin, and `cf deploy` builds and deploys the Worker. See [Deploy Agents on Cloudflare](/docs/ecosystem/deploy/cloudflare/).
 
 The plugin registers agents and mounts no routes. Your [`app.ts`](/docs/guide/routing/) remains the route map.
 
@@ -114,7 +103,7 @@ The Worker runs `app.ts`, and every request for an agent instance, whether a mou
 
 The client that sent a message doesn't own the work. If it disconnects after the message is stored, the work continues, and the client can read the reply or the conversation later.
 
-The generated class is built on the Cloudflare Agents SDK, whose Pi Durable integration opens the instance's harness, resumes interrupted work when the object starts, and keeps a wake scheduled while work is pending. An instance evicted mid-response therefore resumes without waiting for a new request. Agent work is mostly waiting on I/O and stays well below the default 30-second CPU limit per invocation. Raise [`limits.cpu_ms`](https://developers.cloudflare.com/durable-objects/platform/limits/) in `wrangler.jsonc` if an agent computes heavily.
+The generated class is built on the Cloudflare Agents SDK, whose Pi Durable integration opens the instance's harness, resumes interrupted work when the object starts, and keeps a wake scheduled while work is pending. An instance evicted mid-response therefore resumes without waiting for a new request. Agent work is mostly waiting on I/O and stays well below the default 30-second CPU limit per invocation. Raise the [CPU limit](https://developers.cloudflare.com/durable-objects/platform/limits/) with `limits.cpuMs` in `cloudflare.config.ts` if an agent computes heavily.
 
 For the full recovery model, see [Durability](/docs/guide/durability/).
 
@@ -204,18 +193,27 @@ To customize the gateway or target a named gateway, register the `cloudflare` pr
 
 ## Cloudflare Sandbox
 
-An agent that needs git, package installation, native binaries, or a real filesystem can run a Linux container on its own Durable Object. Declare a `containers` entry for the agent's generated class in `wrangler.jsonc`, then attach the container with `cloudflareSandbox()`. Each agent instance gets its own container:
+An agent that needs git, package installation, native binaries, or a real filesystem can run a Linux container on its own Durable Object. Define the container in `cloudflare.config.ts`, attach it to the agent's generated class with an `exports` entry, then start it with `cloudflareSandbox()`. Each agent instance gets its own container:
 
-```jsonc title="wrangler.jsonc (excerpt)"
-{
-  "containers": [
-    {
-      "class_name": "FlueAssistantAgent",
-      "scheduling_policy": "durable_object",
-      "images": { "sandbox": { "dockerfile": "./Dockerfile" } },
+```ts title="cloudflare.config.ts"
+import { defineConfig, defineContainer, exports } from 'cf/config';
+
+const sandbox = defineContainer({
+  name: 'assistant-sandbox',
+  schedulingPolicy: 'durable-object',
+  images: { sandbox: { dockerfile: './Dockerfile' } },
+});
+
+export default defineConfig({
+  worker: {
+    name: 'my-flue-worker',
+    compatibilityDate: '2026-06-01',
+    exports: {
+      FlueAssistantAgent: exports.durableObject({ storage: 'sqlite', container: sandbox }),
     },
-  ],
-}
+  },
+  containers: [sandbox],
+});
 ```
 
 ```ts
@@ -250,8 +248,8 @@ Any **named export** from this file becomes a top-level Worker export. This is h
 ```ts title="src/cloudflare.ts"
 import { DurableObject } from 'cloudflare:workers';
 
-// This class becomes a Worker export. Declare its binding and
-// migration in wrangler.jsonc so Cloudflare knows about it.
+// This class becomes a Worker export. Declare it in the exports of
+// cloudflare.config.ts so Cloudflare creates its namespace.
 export class SalesforceAuthCache extends DurableObject {
   async refreshIfNeeded() {
     return await this.ctx.storage.get('token');
@@ -259,7 +257,29 @@ export class SalesforceAuthCache extends DurableObject {
 }
 ```
 
-After exporting the class, declare its Durable Object binding and migration in `wrangler.jsonc`. Your agents can then reach it through `env.SALESFORCE_AUTH_CACHE`. A named export that collides with a generated agent class fails the build.
+After exporting the class, declare it in the Worker's `exports`, plus a binding if your code reaches it through `env`:
+
+```ts title="cloudflare.config.ts"
+import { bindings, defineConfig, exports } from 'cf/config';
+
+export default defineConfig({
+  worker: {
+    name: 'my-flue-worker',
+    compatibilityDate: '2026-06-01',
+    env: {
+      SALESFORCE_AUTH_CACHE: bindings.durableObject({
+        worker: 'my-flue-worker',
+        exportName: 'SalesforceAuthCache',
+      }),
+    },
+    exports: {
+      SalesforceAuthCache: exports.durableObject({ storage: 'sqlite' }),
+    },
+  },
+});
+```
+
+Your agents can then reach it through `env.SALESFORCE_AUTH_CACHE`. A Durable Object class exported from `cloudflare.ts` without an `exports` entry fails when the Worker starts, because Cloudflare would deploy it with no namespace. A named export that collides with a generated agent class fails the build.
 
 The **default export** may contribute non-HTTP Worker handlers. For example, a `scheduled` handler that runs on a cron trigger:
 
@@ -291,7 +311,6 @@ Returns the identity of the agent's Durable Object. It is valid only inside an a
 
 The returned `FlueDurableObjectIdentity` includes:
 
-- `bindingName` is the binding name, such as `"FLUE_SUPPORT_CHAT_AGENT"`.
 - `className` is the generated class name, such as `"FlueSupportChatAgent"`.
 - `name` is the instance id the Durable Object was addressed by.
 - `id` is the Durable Object ID as a string.
@@ -318,4 +337,4 @@ import { getDurableObjectContainer } from '@flue/runtime/cloudflare';
 function getDurableObjectContainer(): Container;
 ```
 
-Returns the container of the agent instance's Durable Object, its `ctx.container`. Its `images` map holds the images of the class's `containers` entry, which [`cloudflareSandbox()`](/docs/reference/sandbox-api/#cloudflaresandbox) starts. It is valid in the same places as `getDurableObjectIdentity()`, including a `useSandbox()` function, and throws anywhere else or when the class has no `containers` entry.
+Returns the container of the agent instance's Durable Object, its `ctx.container`. Its `images` map holds the images of the container attached to the class's `exports` entry, which [`cloudflareSandbox()`](/docs/reference/sandbox-api/#cloudflaresandbox) starts. It is valid in the same places as `getDurableObjectIdentity()`, including a `useSandbox()` function, and throws anywhere else or when the class has no container.

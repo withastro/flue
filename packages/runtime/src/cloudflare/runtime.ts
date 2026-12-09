@@ -47,8 +47,6 @@ export interface CloudflareContext {
 }
 
 export interface FlueDurableObjectIdentity {
-	/** Wrangler binding name, e.g. "FLUE_SUPPORT_AGENT". */
-	bindingName: string;
 	/** Durable Object class name, e.g. "FlueSupportAgent". */
 	className: string;
 	/** Instance name passed to idFromName/getByName. */
@@ -96,7 +94,7 @@ export function getDurableObjectContainer(): Container {
 	const { container, identity } = currentContext('getDurableObjectContainer');
 	if (!container) {
 		throw new Error(
-			`[flue] The Durable Object class ${identity.className} has no container. Add a "containers" entry with "class_name": "${identity.className}" to wrangler.jsonc.`,
+			`[flue] The Durable Object class ${identity.className} has no container. Attach one in cloudflare.config.ts: worker.exports.${identity.className} = exports.durableObject({ storage: 'sqlite', container }), with the container listed in "containers".`,
 		);
 	}
 	return container;
@@ -120,7 +118,7 @@ export function getDurableObjectContainer(): Container {
 export interface CloudflareRuntimeOptions {
 	/** The Worker's agent set. */
 	agents: AgentSet;
-	/** The Durable Object namespace (the binding) hosting `agentName`'s instances. */
+	/** The Durable Object namespace hosting `agentName`'s instances. */
 	namespace(agentName: string): DurableObjectNamespace;
 }
 
@@ -274,7 +272,6 @@ export interface FlueAgentClassOptions {
 	agent: Agent;
 	agentName: string;
 	className: string;
-	bindingName: string;
 }
 
 /**
@@ -302,7 +299,7 @@ function unsupportedAgents(api: string): Error {
 }
 
 export function createFlueAgentClass(options: FlueAgentClassOptions): AgentHostClass {
-	const { Agent: Base, PiHarness, agent, agentName, className, bindingName } = options;
+	const { Agent: Base, PiHarness, agent, agentName, className } = options;
 	for (const name of AGENT_METHODS) {
 		if (typeof Base.prototype[name] !== 'function') throw unsupportedAgents(`Agent.${name}()`);
 	}
@@ -477,7 +474,6 @@ export function createFlueAgentClass(options: FlueAgentClassOptions): AgentHostC
 		#enter<T>(fn: () => T): T {
 			const context: CloudflareContext = {
 				identity: {
-					bindingName,
 					className,
 					name: this.#id,
 					id: this.ctx.id.toString(),

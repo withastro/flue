@@ -16,7 +16,7 @@ Add a Cloudflare Sandbox to an existing Flue project with the blueprint.
 
 Copy this prompt into your coding agent. The blueprint is an implementation guide, not an installer: the agent reads it, then inspects and modifies your project. It may:
 
-- Add a `containers` entry for the agent's generated Durable Object class to `wrangler.jsonc`.
+- Define the container in `cloudflare.config.ts` and attach it to the agent's generated Durable Object class.
 - Create a project-root `Dockerfile`.
 - Attach the sandbox in the agent with `useSandbox(...)`.
 
@@ -29,23 +29,30 @@ Before you start, check two prerequisites:
 
 ## Overview
 
-The container belongs to the agent's generated Durable Object class, which `wrangler.jsonc` declares with a `containers` entry. The `Assistant` agent's class is `FlueAssistantAgent`:
+The container belongs to the agent's generated Durable Object class. `cloudflare.config.ts` defines it with `defineContainer()`, lists it in `containers`, and attaches it to the class with an `exports` entry, which replaces the entry Flue generates for the class and keeps `storage: 'sqlite'`. The `Assistant` agent's class is `FlueAssistantAgent`:
 
-```jsonc title="wrangler.jsonc (excerpt)"
-{
-	"containers": [
-		{
-			"class_name": "FlueAssistantAgent",
-			"scheduling_policy": "durable_object",
-			"images": {
-				"sandbox": { "dockerfile": "./Dockerfile" },
-			},
+```ts title="cloudflare.config.ts"
+import { defineConfig, defineContainer, exports } from 'cf/config';
+
+const sandbox = defineContainer({
+	name: 'assistant-sandbox',
+	schedulingPolicy: 'durable-object',
+	images: { sandbox: { dockerfile: './Dockerfile' } },
+});
+
+export default defineConfig({
+	worker: {
+		name: 'my-flue-worker',
+		compatibilityDate: '2026-06-01',
+		exports: {
+			FlueAssistantAgent: exports.durableObject({ storage: 'sqlite', container: sandbox }),
 		},
-	],
-}
+	},
+	containers: [sandbox],
+});
 ```
 
-The agent attaches the sandbox with `cloudflareSandbox()`. Its options are those of Cloudflare's [`ctx.container.start()`](https://developers.cloudflare.com/containers/api/durable-object-container/#start), plus `inactivityTimeoutMs` and `cwd`. Wrangler builds each named image and exposes it on the container's `images` map, which `getDurableObjectContainer()` returns from inside the agent's Durable Object, so the factory is created in the `useSandbox()` function:
+The agent attaches the sandbox with `cloudflareSandbox()`. Its options are those of Cloudflare's [`ctx.container.start()`](https://developers.cloudflare.com/containers/api/durable-object-container/#start), plus `inactivityTimeoutMs` and `cwd`. Each named image is built from its Dockerfile and exposed on the container's `images` map, which `getDurableObjectContainer()` returns from inside the agent's Durable Object, so the factory is created in the `useSandbox()` function:
 
 ```ts title="src/agents/assistant.ts"
 'use agent';

@@ -106,7 +106,7 @@ export default defineConfig({
 });
 ```
 
-If you are deploying to Cloudflare, also install `@cloudflare/vite-plugin` and add `cloudflare()` after `flue()`, passing it Flue's generated Worker config:
+If you are deploying to Cloudflare, also install `@cloudflare/vite-plugin` and `cf`, and add `cloudflare()` after `flue()`, passing it Flue's generated Worker config:
 
 ```ts title="vite.config.ts"
 import { cloudflare } from '@cloudflare/vite-plugin';
@@ -118,7 +118,7 @@ export default defineConfig({
 });
 ```
 
-See the [Cloudflare runtime](/docs/guide/cloudflare-target/) guide for `wrangler.jsonc` and migrations.
+The Worker itself is configured in a `cloudflare.config.ts` at the project root. See the [Cloudflare runtime](/docs/guide/cloudflare-target/) guide for `cloudflare.config.ts`.
 
 ### 3. Write your server
 

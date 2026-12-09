@@ -36,12 +36,12 @@ export interface ScaffoldFile {
  * Kept in sync with the ranges the repo's own examples use.
  */
 const DEPENDENCY_VERSIONS = {
-	cloudflareVitePlugin: '^1.64.0',
+	cf: '^1.0.0',
+	cloudflareVitePlugin: '^2.0.1',
 	hono: '^4.13.13',
 	typescript: '^7.0.2',
 	typesNode: '^22.10.10',
 	vite: '^8.3.4',
-	wrangler: '^4.151.2',
 } as const;
 
 /** `npm` unless the invoking package manager identifies itself otherwise. */
@@ -95,7 +95,7 @@ function renderPackageJson(opts: InitPlanOptions): string {
 	if (opts.deploy) {
 		scripts.dev = 'vite dev';
 		scripts.build = 'vite build';
-		if (cloudflare) scripts.deploy = 'vite build && wrangler deploy';
+		if (cloudflare) scripts.deploy = 'cf deploy';
 		else scripts.start = 'node dist/server.mjs';
 	}
 	scripts['check:types'] = 'tsc --noEmit';
@@ -112,7 +112,7 @@ function renderPackageJson(opts: InitPlanOptions): string {
 		devDependencies.vite = DEPENDENCY_VERSIONS.vite;
 		if (cloudflare) {
 			devDependencies['@cloudflare/vite-plugin'] = DEPENDENCY_VERSIONS.cloudflareVitePlugin;
-			devDependencies.wrangler = DEPENDENCY_VERSIONS.wrangler;
+			devDependencies.cf = DEPENDENCY_VERSIONS.cf;
 		}
 	}
 
@@ -167,7 +167,7 @@ function renderHelloAgent(target: InitTarget): string {
 	if (target === 'cloudflare') {
 		model.unshift(
 			`\t// Cloudflare's built-in models need no API key — uncomment the AI binding`,
-			`\t// in wrangler.jsonc, then swap in e.g.`,
+			`\t// in cloudflare.config.ts, then swap in e.g.`,
 			`\t// useModel('cloudflare/@cf/moonshotai/kimi-k2.6') to go keyless.`,
 		);
 	}
@@ -224,37 +224,41 @@ function renderCloudflareEntry(): string {
 		`// Worker-level Cloudflare code lives here; HTTP routing stays in src/app.ts.`,
 		`//`,
 		`//   - Named exports become top-level Worker exports — e.g. application-owned`,
-		`//     Durable Object classes (declare their bindings in wrangler.jsonc).`,
+		`//     Durable Object classes (declare each in cloudflare.config.ts exports).`,
 		`//   - An optional default export adds non-HTTP handlers: scheduled (cron),`,
 		`//     queue consumers, inbound email, etc. (never \`fetch\`).`,
 		`//`,
-		`// https://flueframework.com/docs/guide/cloudflare-target/#extending-cloudflarets-entrypoint`,
+		`// https://flueframework.com/docs/guide/cloudflare-target/#the-cloudflarets-entrypoint`,
 		``,
 		`export {};`,
 		``,
 	].join('\n');
 }
 
-function renderWrangler(opts: InitPlanOptions): string {
+function renderCloudflareConfig(opts: InitPlanOptions): string {
 	return [
-		`{`,
-		`\t"$schema": "./node_modules/wrangler/config-schema.json",`,
-		`\t"name": "${projectNameFrom(opts.targetDir)}",`,
-		`\t"compatibility_date": "2026-06-01",`,
-		`\t"compatibility_flags": ["nodejs_compat"],`,
-		`\t// Workers Traces and Logs for the deployed Worker:`,
-		`\t// https://flueframework.com/docs/guide/observability/`,
-		`\t"observability": { "traces": { "enabled": true } },`,
-		`\t// Keyless \`cloudflare/...\` models run through this Workers AI binding.`,
-		`\t// It reaches your Cloudflare account even in local dev:`,
-		`\t// https://flueframework.com/docs/guide/models/#cloudflare-workers-ai-cloudflare-only`,
-		`\t// "ai": { "binding": "AI" },`,
-		`\t// Every agent generates a Durable Object class named after its identity`,
-		`\t// (Hello -> FlueHelloAgent), and Cloudflare requires a migration entry`,
-		`\t// for each one. Append a new tag when you add an agent:`,
-		`\t// https://flueframework.com/docs/guide/cloudflare-target/#managing-migrations`,
-		`\t"migrations": [{ "tag": "v1", "new_sqlite_classes": ["FlueHelloAgent"] }]`,
-		`}`,
+		`import { bindings, defineConfig } from 'cf/config';`,
+		``,
+		`// flueWorkerConfig() in vite.config.ts adds the generated Worker entry,`,
+		`// nodejs_compat, and one Durable Object export per agent (Hello ->`,
+		`// FlueHelloAgent), so adding an agent needs no change here.`,
+		`export default defineConfig({`,
+		`\tworker: {`,
+		`\t\tname: '${projectNameFrom(opts.targetDir)}',`,
+		`\t\tcompatibilityDate: '2026-06-01',`,
+		`\t\t// Workers Traces and Logs for the deployed Worker:`,
+		`\t\t// https://flueframework.com/docs/guide/observability/`,
+		`\t\tobservability: { traces: { enabled: true } },`,
+		`\t\tenv: {`,
+		`\t\t\t// Declared secrets read from .env in dev; upload with \`cf deploy --secrets-file .env\`.`,
+		`\t\t\tANTHROPIC_API_KEY: bindings.secret(),`,
+		`\t\t\t// Keyless \`cloudflare/...\` models run through this Workers AI binding.`,
+		`\t\t\t// It reaches your Cloudflare account even in local dev:`,
+		`\t\t\t// https://flueframework.com/docs/guide/models/#cloudflare-workers-ai-cloudflare-only`,
+		`\t\t\t// AI: bindings.ai(),`,
+		`\t\t},`,
+		`\t},`,
+		`});`,
 		``,
 	].join('\n');
 }
@@ -281,8 +285,8 @@ function renderTsconfig(): string {
 function renderGitignore(opts: InitPlanOptions): string {
 	const lines = ['node_modules/', 'dist/', '.env'];
 	if (opts.target === 'cloudflare') {
-		// wrangler/workerd local state (miniflare SQLite, deploy redirect).
-		lines.push('.wrangler/');
+		// Cloudflare build output and local dev state (Durable Object SQLite).
+		lines.push('.cloudflare/');
 	} else {
 		lines.push('data/');
 	}
@@ -309,7 +313,7 @@ function renderAgentsMd(opts: InitPlanOptions): string {
 	if (opts.target === 'cloudflare') {
 		layout.push(
 			`- \`src/cloudflare.ts\` — Worker-level exports and non-HTTP handlers.`,
-			`- \`wrangler.jsonc\` — Worker config; every agent needs a Durable Object migration entry.`,
+			`- \`cloudflare.config.ts\` — Worker config (name, bindings, triggers); agents need no entry here.`,
 		);
 	} else {
 		layout.push(`- \`src/db.ts\` — the persistence adapter for durable conversations.`);
@@ -426,7 +430,7 @@ export function planInitFiles(opts: InitPlanOptions): ScaffoldFile[] {
 	if (opts.target === 'cloudflare') {
 		files.push(
 			{ relPath: path.join('src', 'cloudflare.ts'), content: renderCloudflareEntry() },
-			{ relPath: 'wrangler.jsonc', content: renderWrangler(opts) },
+			{ relPath: 'cloudflare.config.ts', content: renderCloudflareConfig(opts) },
 		);
 	} else {
 		files.push({ relPath: path.join('src', 'db.ts'), content: renderDb() });

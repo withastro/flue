@@ -7,10 +7,11 @@
 		"hono": "^4.13.13"
 	},
 	"devDependencies": {
-		"@cloudflare/vite-plugin": "^1.64.0",
+		"@cloudflare/vite-plugin": "^2.0.1",
 		"@cloudflare/workers-types": "^5.20261019.1",
 		"@flue/cli": "workspace:*",
 		"@flue/vite": "workspace:*",
+		"cf": "^1.0.0",
 		"vite": "^8.3.4"
 	},
 	"scripts": {

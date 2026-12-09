@@ -20,7 +20,7 @@
 		"tailwindcss": "^4.3.3"
 	},
 	"devDependencies": {
-		"cf": "1.0.0-rc.7",
+		"cf": "1.0.0",
 		"typescript": "^7.0.2",
 		"vite": "^8.3.4",
 		"vitest": "^5.0.5"

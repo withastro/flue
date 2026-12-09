@@ -19,12 +19,38 @@ Extensions mounted with [`useExtension()`](/docs/reference/agent-hooks-api/#usee
 
 An agent with a [sandbox](/docs/reference/sandbox-api/) gets Pi's coding tools from `@earendil-works/pi-durable/tools`. Pi documents the coding tools in its [Tools section](https://github.com/earendil-works/pi/blob/main/packages/durable/README.md#tools).
 
-- `read` — `{ path, offset?, limit? }`. Text output is truncated to the first 2000 lines or 50 KB, with a continuation hint. Image files return an image block within the model's image limits.
+- `read` — `{ path, offset?, limit? }`. Text output is truncated to the first 2000 lines or 50 KB, with a continuation hint. Image files return an image block. PNG, JPEG, GIF, and WebP images within the model's image limits (by default 2000x2000 pixels and 4.5 MB of base64) are returned as they are; larger images and other formats, such as BMP, are refused unless `read` has an image processor (see [Image resizing](#image-resizing)).
 - `write` — `{ path, content }`. Creates or overwrites the file and creates parent directories.
 - `edit` — `{ path, edits: { oldText, newText }[] }`. Each `oldText` must match a unique region of the original file, and edits must not overlap.
 - `bash` — `{ command, timeout? }`. `timeout` is in seconds, with no default. Output is the combined stdout and stderr, truncated to the last 2000 lines or 50 KB; the full output is spilled to a temporary file in the sandbox when truncated.
 
 Delegates of an agent with a sandbox get the same sandbox tools. An agent without a sandbox has no file or shell tools.
+
+### Image resizing
+
+Without an image processor, `read` refuses images over the model's image limits and images in formats it does not send as they are. To have it resize and convert them instead, replace `read` with Pi's `read` built with one of Pi's image processors, mounted in an extension with [`useExtension()`](/docs/reference/agent-hooks-api/#useextension):
+
+```ts
+import { defineExtension } from '@earendil-works/pi-durable';
+import { createNodePhotonImages } from '@earendil-works/pi-durable/images/node';
+import { createReadTool } from '@earendil-works/pi-durable/tools';
+import { useExtension, useSandbox } from '@flue/runtime';
+
+const images = defineExtension({
+  name: 'images',
+  tools: [createReadTool({ images: await createNodePhotonImages() })],
+});
+
+export function Reviewer() {
+  useSandbox(sandbox);
+  useExtension(images);
+}
+```
+
+- `read` then returns an oversized image resized to the model's limits, with a note giving the factor that maps coordinates back to the original.
+- Pi ships processors for Node (`/images/node`, `/images/pi-images/node`) and Cloudflare (`/images/cloudflare`, `/images/pi-images/cloudflare`). Its [Tools section](https://github.com/earendil-works/pi/blob/main/packages/durable/README.md#tools) compares their speed and memory use.
+- The replacement works because Pi lets a later extension's tool replace a same-name one, and extensions follow `flue:agent` in the root conversation, every delegate conversation, and every `harness.prompt()` conversation with the sandbox tools. Any sandbox tool can be replaced the same way.
+- Install `@earendil-works/pi-durable` at the exact version `@flue/runtime` depends on (listed in its `package.json`), so your project and Flue share one copy.
 
 ## Skills
 

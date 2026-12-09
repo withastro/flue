@@ -37,6 +37,13 @@
 			"dependsOn": ["build", "^build", "^check:types"],
 			"outputLogs": "errors-only"
 		},
+		// The check bar skips building examples/assistant (filtered out in the root
+		// check script): its vite build runs
+		// docker build for the sandbox image. Its type check needs only its deps.
+		"assistant#check:types": {
+			"dependsOn": ["^build", "^check:types"],
+			"outputLogs": "errors-only"
+		},
 		"test": {
 			"dependsOn": ["build", "^build"],
 			"outputLogs": "new-only"

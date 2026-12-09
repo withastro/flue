@@ -3,8 +3,8 @@ import { flue, flueWorkerConfig } from '@flue/vite';
 import { defineConfig } from 'vite';
 
 // flue() must come before cloudflare(): the Cloudflare plugin invokes
-// flueWorkerConfig() — Flue's worker-config customizer, contributing the
-// generated Worker entry (`main`) and per-agent Durable Object bindings —
+// flueWorkerConfig() — Flue's config customizer, contributing the generated
+// Worker entry and per-agent Durable Object exports to cloudflare.config.ts —
 // while Vite resolves this config, after flue() has scanned the project.
 // The target is auto-detected from the presence of cloudflare() in the
 // plugin array.
@@ -12,7 +12,7 @@ export default defineConfig({
 	plugins: [flue(), cloudflare({ config: flueWorkerConfig() })],
 	environments: {
 		// Monorepo only: pre-bundling doesn't discover the workspace-linked runtime behind the virtual Worker entry, and pi-ai's CommonJS dependency `partial-json` breaks unbundled in workerd.
-		cloudflare: {
+		ssr: {
 			optimizeDeps: {
 				include: [
 					'@flue/runtime > @earendil-works/chord',

@@ -25,7 +25,7 @@ The handler receives Pi Durable's `Report`: the `error` and a `kind` such as `ex
 
 Tools and hooks receive a `log` with `info`, `warn`, and `error`. It writes to the console, and the model never sees it. Flue's own warnings, such as an invalid workspace skill, go to the same place.
 
-Where console output ends up depends on the target. On Node.js it is the process's stdout and stderr, collected by whatever runs the process. On Cloudflare it appears in Workers Logs once the Worker enables them; see [Deploy Agents on Cloudflare](/docs/ecosystem/deploy/cloudflare/) for the `wrangler.jsonc` setting.
+Where console output ends up depends on the target. On Node.js it is the process's stdout and stderr, collected by whatever runs the process. On Cloudflare it appears in Workers Logs once the Worker enables them; see [Deploy Agents on Cloudflare](/docs/ecosystem/deploy/cloudflare/) for the `cloudflare.config.ts` setting.
 
 ## Token usage
 

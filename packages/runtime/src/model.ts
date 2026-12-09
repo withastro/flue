@@ -26,7 +26,7 @@ import { assertKnownKeys, isRecord } from './util.ts';
  * through each provider's own `auth` declaration — env vars on Node, and on
  * Cloudflare via `nodejs_compat`'s `process.env`.
  */
-let models: MutableModels = createModels();
+const models: MutableModels = createModels();
 
 /**
  * Register a pi-ai `Provider` with the runtime, keyed by its `id`. A later
@@ -94,22 +94,6 @@ type ProviderWithDynamicModels = Provider & {
 	[DYNAMIC_MODEL_TEMPLATE]?: DynamicModelTemplate;
 };
 
-/**
- * Marker carried by every model synthesized from a dynamic model template.
- *
- * pi-ai's `Model` type has no "unknown metadata" state: `cost` must remain a
- * zero table (its `calculateCost` dereferences it unconditionally — omitting
- * it would crash every stream call), and `contextWindow`/`maxTokens` are `0`,
- * which `shouldCompact` already treats as "unknown". Use {@link isDynamicModel}
- * to tell "free" apart from "not yet known" when reading cost or budgeting.
- */
-export const DYNAMIC_MODEL_MARKER = Symbol.for('flue.dynamicModelMarker');
-
-/** True when `model` was synthesized from a dynamic model template. */
-export function isDynamicModel(model: Model<Api>): boolean {
-	return (model as Model<Api> & { [DYNAMIC_MODEL_MARKER]?: true })[DYNAMIC_MODEL_MARKER] === true;
-}
-
 /** One-time per process: the template escape hatch was used. */
 let warnedAboutDynamicModelSynthesis = false;
 function warnDynamicModelSynthesis(providerId: string, modelId: string): void {
@@ -122,23 +106,18 @@ function warnDynamicModelSynthesis(providerId: string, modelId: string): void {
 	);
 }
 
-/** A fresh Models instance and a re-armed dynamic-model warning. Test-only. */
-export function resetProvidersForTests(): void {
-	models = createModels();
-	warnedAboutDynamicModelSynthesis = false;
-}
-
 /**
- * Zero-metadata Model literal for ids no catalog knows. Carries the
- * {@link DYNAMIC_MODEL_MARKER} so consumers can tell "free" (real zero-cost
- * models) from "unknown" (synthesized) metadata.
+ * Zero-metadata Model literal for ids no catalog knows. pi-ai's `Model` type
+ * has no "unknown metadata" state: `cost` stays a zero table (its
+ * `calculateCost` dereferences it unconditionally), and `contextWindow`/
+ * `maxTokens` are `0`, which `shouldCompact` treats as unknown.
  */
 function zeroMetadataModel(
 	providerId: string,
 	modelId: string,
 	template: DynamicModelTemplate,
 ): Model<Api> {
-	const model: Model<Api> = {
+	return {
 		id: modelId,
 		name: modelId,
 		api: template.api,
@@ -152,8 +131,6 @@ function zeroMetadataModel(
 		contextWindow: 0,
 		maxTokens: 0,
 	};
-	(model as Model<Api> & { [DYNAMIC_MODEL_MARKER]: true })[DYNAMIC_MODEL_MARKER] = true;
-	return model;
 }
 
 // ─── Model resolution ───────────────────────────────────────────────────────

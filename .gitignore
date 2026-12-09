@@ -41,10 +41,7 @@ vitest-results.json
 # temporary test fixtures (@flue/vite integration tests)
 packages/vite/test/.tmp/
 
-# wrangler generated types
-worker-configuration.d.ts
-
-# wrangler local state (miniflare sqlite, caches, deploy redirect, etc.)
+# Wrangler local state: cf still runs Wrangler for the apps/ site deploys
 .wrangler/
 
 # job data (local development)

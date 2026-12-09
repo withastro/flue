@@ -1,6 +1,6 @@
 {
 	"name": "@flue/vite",
-	"version": "3.0.0-beta.1",
+	"version": "3.0.0-beta.2",
 	"type": "module",
 	"license": "Apache-2.0",
 	"homepage": "https://flueframework.com/",
@@ -46,9 +46,10 @@
 		"vite": "^8.0.0"
 	},
 	"devDependencies": {
-		"@cloudflare/vite-plugin": "^1.64.0",
+		"@cloudflare/vite-plugin": "^2.0.1",
 		"@earendil-works/pi-ai": "^1.8.0",
 		"@flue/sdk": "workspace:*",
+		"cf": "^1.0.0",
 		"hono": "^4.13.13",
 		"tsdown": "^0.23.1",
 		"typescript": "^7.0.2",

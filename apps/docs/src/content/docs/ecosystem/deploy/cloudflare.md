@@ -8,7 +8,7 @@ Build and deploy Flue agents on Cloudflare Workers. This guide walks you through
 
 By the end, you will have a Flue agent running on Cloudflare Workers, and you will know how to add subagents, R2-backed context, Cloudflare sandboxes, and Durable Object storage.
 
-On Cloudflare, Flue is two Vite plugins side by side: `flue()` from `@flue/vite` plus the official `@cloudflare/vite-plugin`. `flue()` scans your `'use agent'` modules, generates the Worker entry (one Durable Object class per agent), and merges its contributions into your Wrangler config; the Cloudflare plugin owns workerd dev and the deployable Worker output.
+On Cloudflare, Flue is two Vite plugins side by side: `flue()` from `@flue/vite` plus the official `@cloudflare/vite-plugin`. `flue()` scans your `'use agent'` modules, generates the Worker entry (one Durable Object class per agent), and adds its contributions to the Worker config your `cloudflare.config.ts` declares; the Cloudflare plugin owns workerd dev and the deployable Worker output, and the `cf` CLI deploys it.
 
 ## Hello World
 
@@ -20,7 +20,7 @@ The simplest agent — no container, no storage, just a prompt and a reply.
 mkdir my-flue-worker && cd my-flue-worker
 npm init -y
 npm install @flue/runtime hono
-npm install -D @flue/vite @cloudflare/vite-plugin vite wrangler
+npm install -D @flue/vite @cloudflare/vite-plugin vite cf
 ```
 
 Flue builds on `agents`, Cloudflare's Agents SDK: each generated Durable Object is the SDK's `Agent` class hosting one agent instance on the SDK's `PiHarness`, while Flue keeps ownership of application routing. `@flue/vite` ships the SDK as its own dependency, so each Flue release runs against the SDK version it was tested with and your project doesn't declare it. To run a different SDK version, add your own `agents` dependency; a copy installed in your project always wins.
@@ -30,10 +30,10 @@ import { cloudflare } from '@cloudflare/vite-plugin';
 import { flue, flueWorkerConfig } from '@flue/vite';
 import { defineConfig } from 'vite';
 
-// flue() must come before cloudflare(): it prepares the generated Worker
-// entry and the merged wrangler config that the Cloudflare plugin consumes.
-// Pass flueWorkerConfig() to cloudflare() so the plugin picks up that
-// generated Worker entry and per-agent Durable Object bindings.
+// flue() must come before cloudflare(): it scans the project before the
+// Cloudflare plugin loads cloudflare.config.ts. Pass flueWorkerConfig() to
+// cloudflare() so the plugin picks up the generated Worker entry and the
+// per-agent Durable Object exports.
 export default defineConfig({
   plugins: [flue(), cloudflare({ config: flueWorkerConfig() })],
 });
@@ -45,7 +45,7 @@ export default defineConfig({
   "scripts": {
     "dev": "vite dev",
     "build": "vite build",
-    "deploy": "vite build && wrangler deploy",
+    "deploy": "cf deploy",
   },
 }
 ```
@@ -70,7 +70,7 @@ Agents that need a filesystem attach one with `useSandbox(...)`. The lightest op
 
 ### 3. Create app.ts — the route map
 
-`app.ts` is the only required file. Its default export owns the request pipeline; each mounted agent route resolves the generated binding and forwards to that agent's Durable Object, and everything else is just a Hono app running in the Worker isolate:
+`app.ts` is the only required file. Its default export owns the request pipeline; each mounted agent route forwards to that agent's Durable Object, and everything else is just a Hono app running in the Worker isolate:
 
 ```typescript title="src/app.ts"
 import { createAgentRouter } from '@flue/runtime/routing';
@@ -87,55 +87,68 @@ export default app;
 
 The mount path is yours to choose; the exported function's name (the agent's durable identity) is what keys its agent instances and the Durable Object class. See [Routing](/docs/guide/routing/).
 
-### 4. Configure Durable Object migrations
+### 4. Configure the Worker
 
-Cloudflare requires an explicit migration whenever a Worker adds a Durable Object class. Flue generates the classes and bindings for scanned agents, but your project owns the ordered migration history in `wrangler.jsonc`:
+`cloudflare.config.ts` at the project root holds the Worker's configuration: its name, compatibility date, bindings, and triggers. Create it before running any `cf` command in the project, because `cf` otherwise runs Cloudflare's automatic project configuration and writes a configuration of its own:
 
-```jsonc title="wrangler.jsonc"
-{
-  "$schema": "./node_modules/wrangler/config-schema.json",
-  "name": "my-flue-worker",
-  "compatibility_date": "2026-06-01",
-  "compatibility_flags": ["nodejs_compat"],
-  "migrations": [
-    { "tag": "flue-class-FlueTranslatorAgent", "new_sqlite_classes": ["FlueTranslatorAgent"] },
-  ],
-}
+```ts title="cloudflare.config.ts"
+import { defineConfig } from 'cf/config';
+
+export default defineConfig({
+  worker: {
+    name: 'my-flue-worker',
+    compatibilityDate: '2026-06-01',
+  },
+});
 ```
 
-Class names derive from agent identities (the exported function's name, or its `agentName` static override), with camel boundaries split for the binding: the `Translator` agent produces the class `FlueTranslatorAgent` and the binding `FLUE_TRANSLATOR_AGENT`, and an `IssueTriage` agent would produce `FlueIssueTriageAgent` and `FLUE_ISSUE_TRIAGE_AGENT`. Flue requires `nodejs_compat` and a `compatibility_date` of `2026-04-01` or newer, and validates both at build time.
+Flue declares every agent's Durable Object class in the Worker's `exports`, so the file names no agents. Class names derive from agent identities (the exported function's name, or its `agentName` static override): the `Translator` agent produces the class `FlueTranslatorAgent`, and an `IssueTriage` agent would produce `FlueIssueTriageAgent`. Flue adds the `nodejs_compat` flag and requires a `compatibilityDate` of `2026-04-01` or newer.
 
-**Adding an agent is a triple**: the `'use agent'` file, the `app.route(...)` mount, and a uniquely tagged migration for its new class. Keep deployed migration entries in order and append, never rewrite. Generated Flue agent classes require Durable Object SQLite: introduce them through `new_sqlite_classes`, not legacy `new_classes`.
-
-Renaming an agent **function** is a storage-identity change — the class name follows the identity, which follows the function name unless an `agentName` static pins it. Express an identity change with wrangler-native `renamed_classes` (`{ "from": "FlueOldNameAgent", "to": "FlueNewNameAgent" }`) to keep the deployed Durable Objects. Renaming the file alone changes nothing, and re-mounting an agent at a different URL is not an identity change — neither needs a migration.
+**Adding an agent is a pair**: the `'use agent'` file and the `app.route(...)` mount. Renaming an agent **function** is a storage-identity change, because the class name follows the identity, which follows the function name unless an `agentName` static pins it. The next deploy fails until `cloudflare.config.ts` declares the old class `renamed` to the new one, which keeps the deployed Durable Objects. Renaming the file alone changes nothing, and re-mounting an agent at a different URL is not an identity change. See [Renaming and removing agents](/docs/guide/cloudflare-target/#renaming-and-removing-agents).
 
 ### 5. Add your API key
 
-For local Cloudflare development, put provider API keys in `.dev.vars` beside your Wrangler configuration:
+Declare each provider API key as a secret in `cloudflare.config.ts`. Only declared secrets reach the Worker:
+
+```ts title="cloudflare.config.ts"
+import { bindings, defineConfig } from 'cf/config';
+
+export default defineConfig({
+  worker: {
+    name: 'my-flue-worker',
+    compatibilityDate: '2026-06-01',
+    env: {
+      ANTHROPIC_API_KEY: bindings.secret(),
+    },
+  },
+});
+```
+
+For local development, put the value in `.env` at the project root:
 
 ```bash
-cat > .dev.vars <<'EOF'
+cat > .env <<'EOF'
 ANTHROPIC_API_KEY="your-api-key"
 EOF
 
 printf '\n.dev.vars*\n.env*\n' >> .gitignore
 ```
 
-Use the variable name your provider expects — `ANTHROPIC_API_KEY` for Anthropic, `OPENAI_API_KEY` for OpenAI, and so on. Do not commit local secret files. Cloudflare also supports `.env`-based local variables, but use either `.dev.vars` or `.env`, not both; when `.dev.vars` exists, `.env` values are not loaded into local Worker bindings. Worker runtime variables follow Cloudflare's local-variable rules (`.dev.vars`, `.env`, `CLOUDFLARE_ENV`).
+Use the variable name your provider expects — `ANTHROPIC_API_KEY` for Anthropic, `OPENAI_API_KEY` for OpenAI, and so on. Do not commit local secret files. The Cloudflare plugin also reads `.env.local` and the mode-specific `.env.<mode>` files. A `.dev.vars` file takes precedence: when it exists, the Worker's secrets come from it alone.
 
 Alternatively, route model traffic through the [Workers AI binding](/docs/guide/models/) (`cloudflare/...` model specifiers) and skip API keys entirely.
 
-For a deployed Worker, add secrets through Wrangler rather than treating a local-development file as production configuration:
+A deployed Worker reads its secrets from Cloudflare, not from a local file. Upload them with a deploy:
 
 ```bash
-npx wrangler secret put ANTHROPIC_API_KEY
+npx cf deploy --secrets-file .env
 ```
 
-For CI or a managed deployment pipeline, `wrangler deploy --secrets-file <path>` is also available when your pipeline provides a protected secrets file.
+`cf workers secrets update <NAME> --worker my-flue-worker` adds a single secret to the deployed Worker.
 
 ### 6. Try it locally
 
-`vite dev` runs the Worker in local workerd through the official Cloudflare Vite integration, with Flue's generated entry and merged config:
+`vite dev` runs the Worker in local workerd through the official Cloudflare Vite integration, with Flue's generated entry and Worker config:
 
 ```bash
 npx vite dev
@@ -155,7 +168,7 @@ curl 'http://localhost:5173/agents/translator/demo-1/submissions/<submissionId>?
 
 Application code should use the [Flue Agent SDK](/docs/sdk/overview/). `createFlueClient({ url }).dispatch(...)` admits the message, `read()` resolves with the settled reply, and `watch()` follows the conversation.
 
-Adding or removing an agent file regenerates the Worker entry and wrangler config automatically; body edits inside an agent are ordinary hot updates.
+Adding or removing an agent file regenerates the Worker entry and its Durable Object exports automatically; body edits inside an agent are ordinary hot updates.
 
 Route middleware (plain Hono middleware applied at the agent's mount path in `app.ts`, before the `createAgentRouter(...)` mount) sees the original inbound HTTP request before Flue forwards it to the agent's Durable Object. Agent processing happens after admission and does not persist or reconstruct the caller's original headers, cookies, query parameters, URL, or body. Authenticate before admission and carry any non-secret correlation you need later in application-owned input or storage.
 
@@ -164,27 +177,32 @@ Route middleware (plain Hono middleware applied at the agent's mount path in `ap
 ### 7. Build and deploy
 
 ```bash
-npx vite build
-npx wrangler deploy
+npx cf auth login
+npx cf deploy
 ```
 
-`vite build` writes the Workers-compatible artifact plus its finalized Wrangler config into `dist/`, and the Cloudflare Vite plugin records a deploy redirect so `wrangler deploy` (and `wrangler dev`) read that built output — deploy from the project root with no `--config` flag. Run `wrangler deploy --dry-run` first to validate.
+`cf deploy` runs `vite build`, validates the output the Cloudflare plugin writes into `.cloudflare/output/`, and deploys it to the account you signed in to. Run `cf deploy --dry-run` first to build and check without uploading. `vite build` alone produces the same output without deploying.
 
-Flue never rewrites your authored `wrangler.jsonc`. The Cloudflare plugin reads it, and `flueWorkerConfig()` layers Flue's contributions into the resolved config: the generated `main`, the `nodejs_compat` flag, and one Durable Object binding per scanned agent. Migration history passes through from your file unchanged. A Durable Object binding that reuses one of Flue's generated `FLUE_*_AGENT` names for a different class is a build error.
+Flue never rewrites your `cloudflare.config.ts`. The Cloudflare plugin loads it, and `flueWorkerConfig()` adds Flue's contributions to the loaded config: the generated Worker entry, the `nodejs_compat` flag, and one Durable Object export per scanned agent.
 
 ### Serving assets from the same Worker
 
-Workers static assets are served before your Worker script unless `assets.run_worker_first` says otherwise. If a single Worker serves a front-end build and application routes that invoke Flue, include every application-owned API prefix — including every prefix where `app.ts` mounts agents or channels — in `run_worker_first` so those requests reach Hono instead of the asset handler or SPA fallback:
+Workers static assets are served before your Worker script unless `assets.runWorkerFirst` says otherwise. If a single Worker serves a front-end build and application routes that invoke Flue, include every application-owned API prefix — including every prefix where `app.ts` mounts agents or channels — in `runWorkerFirst` so those requests reach Hono instead of the asset handler or SPA fallback:
 
-```jsonc title="wrangler.jsonc"
-{
-  "assets": {
-    "directory": "./dist/client",
-    "binding": "ASSETS",
-    "not_found_handling": "single-page-application",
-    "run_worker_first": ["/api/*", "/agents/*", "/channels/*"],
+```ts title="cloudflare.config.ts"
+import { bindings, defineConfig } from 'cf/config';
+
+export default defineConfig({
+  worker: {
+    name: 'my-flue-worker',
+    compatibilityDate: '2026-06-01',
+    env: { ASSETS: bindings.assets() },
+    assets: {
+      notFoundHandling: 'single-page-application',
+      runWorkerFirst: ['/api/*', '/agents/*', '/channels/*'],
+    },
   },
-}
+});
 ```
 
 Adjust the prefixes to match your `app.ts` route map.
@@ -203,18 +221,29 @@ export class SalesforceAuthCache extends DurableObject {
 }
 ```
 
-Declare the corresponding binding and migration in your project-root `wrangler.jsonc`:
+Declare the class in the Worker's `exports` and bind it in `env`, in your project-root `cloudflare.config.ts`:
 
-```jsonc
-{
-  "durable_objects": {
-    "bindings": [{ "name": "SALESFORCE_AUTH_CACHE", "class_name": "SalesforceAuthCache" }],
+```ts title="cloudflare.config.ts"
+import { bindings, defineConfig, exports } from 'cf/config';
+
+export default defineConfig({
+  worker: {
+    name: 'my-flue-worker',
+    compatibilityDate: '2026-06-01',
+    env: {
+      SALESFORCE_AUTH_CACHE: bindings.durableObject({
+        worker: 'my-flue-worker',
+        exportName: 'SalesforceAuthCache',
+      }),
+    },
+    exports: {
+      SalesforceAuthCache: exports.durableObject({ storage: 'sqlite' }),
+    },
   },
-  "migrations": [{ "tag": "v2", "new_sqlite_classes": ["SalesforceAuthCache"] }],
-}
+});
 ```
 
-Your agents receive the namespace through `env.SALESFORCE_AUTH_CACHE`. Keep bindings, containers, and ordered migration history in Wrangler configuration; `cloudflare.ts` provides the Worker code exports but does not infer deployment topology.
+Your agents receive the namespace through `env.SALESFORCE_AUTH_CACHE`. A Durable Object class without an `exports` entry fails when the Worker starts. Keep bindings, exports, and containers in `cloudflare.config.ts`; `cloudflare.ts` provides the Worker code exports but does not infer deployment topology.
 
 An optional default export adds non-HTTP Worker handlers:
 
@@ -295,18 +324,27 @@ If you'd rather connect to an external provider, such as Daytona, see [Connect a
 
 Containers are a [Workers Paid](https://developers.cloudflare.com/containers/platform/pricing/) feature, and `vite dev` needs the Docker daemon running to build and start the image.
 
-Add a `containers` entry for the agent's generated class to `wrangler.jsonc`. The class already has its binding and migration:
+Define the container in `cloudflare.config.ts`, list it in `containers`, and attach it to the agent's generated class with an `exports` entry. The entry replaces the one Flue generates for the class, so it keeps `storage: 'sqlite'`:
 
-```jsonc
-{
-  "containers": [
-    {
-      "class_name": "FlueAssistantAgent",
-      "scheduling_policy": "durable_object",
-      "images": { "sandbox": { "dockerfile": "./Dockerfile" } },
+```ts title="cloudflare.config.ts"
+import { defineConfig, defineContainer, exports } from 'cf/config';
+
+const sandbox = defineContainer({
+  name: 'assistant-sandbox',
+  schedulingPolicy: 'durable-object',
+  images: { sandbox: { dockerfile: './Dockerfile' } },
+});
+
+export default defineConfig({
+  worker: {
+    name: 'my-flue-worker',
+    compatibilityDate: '2026-06-01',
+    exports: {
+      FlueAssistantAgent: exports.durableObject({ storage: 'sqlite', container: sandbox }),
     },
-  ],
-}
+  },
+  containers: [sandbox],
+});
 ```
 
 Commit a `Dockerfile` at the project root. Its main process must keep running, and the image needs bash and GNU coreutils:
@@ -345,7 +383,7 @@ export function Assistant() {
 }
 ```
 
-Each agent that needs a sandbox gets its own `containers` entry, so different agents can run different images. To keep credentials out of the container, keep `enableInternet: false` and route requests through an outbound handler in your Worker; see Cloudflare's [Credentials and network access](https://developers.cloudflare.com/sandbox/network/).
+Each agent that needs a sandbox gets its own container and `exports` entry, so different agents can run different images. To keep credentials out of the container, keep `enableInternet: false` and route requests through an outbound handler in your Worker; see Cloudflare's [Credentials and network access](https://developers.cloudflare.com/sandbox/network/).
 
 ### When to use a Cloudflare Sandbox
 
@@ -398,15 +436,14 @@ The model loads a skill with its `activate_skill` tool when a request matches th
 ## Building and deploying
 
 ```bash
-# Local development (reads local variables from .dev.vars or .env)
+# Local development (reads declared secrets from .dev.vars or .env)
 npx vite dev
 
-# Build the deployable Worker output
+# Build the deployable Worker output into .cloudflare/output/
 npx vite build
 
-# Configure a deployed secret interactively, then deploy the built output
-npx wrangler secret put ANTHROPIC_API_KEY
-npx wrangler deploy
+# Build and deploy, uploading the declared secrets from .env
+npx cf deploy --secrets-file .env
 ```
 
 Every mounted agent's instances are addressable at your chosen mount path:
@@ -431,14 +468,16 @@ Start simple. Move up when you need to.
 
 ## Logs
 
-Enable [Workers Logs](https://developers.cloudflare.com/workers/observability/logs/workers-logs/) for the deployed Worker in `wrangler.jsonc`:
+Enable [Workers Logs](https://developers.cloudflare.com/workers/observability/logs/workers-logs/) for the deployed Worker in `cloudflare.config.ts`:
 
-```jsonc title="wrangler.jsonc"
-{
-  "observability": {
-    "enabled": true,
+```ts title="cloudflare.config.ts"
+export default defineConfig({
+  worker: {
+    name: 'my-flue-worker',
+    compatibilityDate: '2026-06-01',
+    observability: { enabled: true },
   },
-}
+});
 ```
 
 Console output from `app.ts`, agent tools, and the agent Durable Objects then appears in the [Workers Observability](https://developers.cloudflare.com/workers/observability/) dashboard. See Cloudflare's documentation for sampling, retention, and pricing.

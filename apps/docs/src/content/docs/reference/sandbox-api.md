@@ -197,7 +197,7 @@ type CloudflareSandboxOptions = ContainerStartupOptions & {
 function getDurableObjectContainer(): Container;
 ```
 
-A factory over the container of the Durable Object hosting the agent instance ([Cloudflare Sandbox](/docs/ecosystem/sandboxes/cloudflare/)). `wrangler.jsonc` declares a `containers` entry for the agent's generated class with `"scheduling_policy": "durable_object"`. A named image comes from `getDurableObjectContainer()`, which works only inside the agent's Durable Object, so the factory is created in the `useSandbox()` function:
+A factory over the container of the Durable Object hosting the agent instance ([Cloudflare Sandbox](/docs/ecosystem/sandboxes/cloudflare/)). `cloudflare.config.ts` defines the container with `defineContainer({ schedulingPolicy: 'durable-object', ... })` and attaches it to the agent's generated class with an `exports.durableObject({ storage: 'sqlite', container })` entry. A named image comes from `getDurableObjectContainer()`, which works only inside the agent's Durable Object, so the factory is created in the `useSandbox()` function:
 
 ```ts
 import { cloudflareSandbox, getDurableObjectContainer } from '@flue/runtime/cloudflare';

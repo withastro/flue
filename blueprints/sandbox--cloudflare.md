@@ -1,7 +1,7 @@
 ---
 {
   "kind": "sandbox",
-  "version": 1,
+  "version": 2,
   "website": "https://developers.cloudflare.com/sandbox/",
   "aliases": []
 }
@@ -41,9 +41,9 @@ Modal, Vercel, etc.), use `flue add` for those adapters instead.
    `@cloudflare/vite-plugin`) alongside `flue()`, and `flue.config.ts` for
    `target: 'cloudflare'`. Either is a strong signal for the Cloudflare
    target. (Dev and build are `vite dev` / `vite build` on both targets.)
-2. Check for `wrangler.jsonc` / `wrangler.toml` / `wrangler.json` at the
-   project root. Cloudflare-targeted Flue projects always have one.
-3. Check `package.json` for `wrangler` and `@cloudflare/vite-plugin`.
+2. Check for `cloudflare.config.ts` at the project root. Cloudflare-targeted
+   Flue projects always have one.
+3. Check `package.json` for `cf` and `@cloudflare/vite-plugin`.
 
 Clear Cloudflare wiring: **Path A**. No Cloudflare wiring: **Path B**, and
 confirm with the user first. Ambiguous: ask the user. Don't guess.
@@ -59,33 +59,42 @@ container in Docker, so a running Docker daemon is required locally.
    `Flue<PascalName>Agent`, from the agent's identity (the exported
    function's name, or its `agentName` static): the `Assistant` agent's class
    is `FlueAssistantAgent`, an `IssueTriage` agent's is
-   `FlueIssueTriageAgent`. The project's `wrangler.jsonc` migrations already
-   name it.
+   `FlueIssueTriageAgent`. `flueWorkerConfig()` (in `vite.config.ts`)
+   declares it in the Worker's `exports` for you, so `cloudflare.config.ts`
+   doesn't name it yet.
 
-2. Add a `containers` entry for that class to the user's `wrangler.jsonc`.
-   The class already has its Durable Object binding and migration, so add
-   neither:
+2. In the user's `cloudflare.config.ts`, define the container with
+   `defineContainer()`, list it in the top-level `containers`, and attach it
+   to the agent's class with an `exports` entry. An entry you write for a
+   generated class replaces Flue's, so keep `storage: 'sqlite'`:
 
-   ```jsonc
-   {
-     "containers": [
-       {
-         "class_name": "FlueAssistantAgent",
-         "scheduling_policy": "durable_object",
-         "images": {
-           "sandbox": { "dockerfile": "./Dockerfile" }
-         }
-       }
-     ]
-   }
+   ```ts
+   import { defineConfig, defineContainer, exports } from 'cf/config';
+
+   const sandbox = defineContainer({
+     name: 'assistant-sandbox',
+     schedulingPolicy: 'durable-object',
+     images: { sandbox: { dockerfile: './Dockerfile' } },
+   });
+
+   export default defineConfig({
+     worker: {
+       // ...the existing name, compatibilityDate, env, triggers
+       exports: {
+         FlueAssistantAgent: exports.durableObject({ storage: 'sqlite', container: sandbox }),
+       },
+     },
+     containers: [sandbox],
+   });
    ```
 
    Merge it into the existing configuration. Each agent that needs a sandbox
-   gets its own entry. The `images` key (`sandbox`) is how the agent reads
-   the built image: `getDurableObjectContainer().images.sandbox`. When the
-   agent can use Cloudflare's managed `cloudflare/debian-trixie` image
-   (Node.js 24 on Debian Trixie, with no git, curl, or Python), omit
-   `images` and skip step 3.
+   gets its own container (with its own `name`) and `exports` entry. The
+   `images` key (`sandbox`) is how the agent reads the built image:
+   `getDurableObjectContainer().images.sandbox`. When the agent can use
+   Cloudflare's managed `cloudflare/debian-trixie` image (Node.js 24 on
+   Debian Trixie, with no git, curl, or Python), omit `images` and skip
+   step 3.
 
 3. Add a `Dockerfile` at the project root. Commands and file operations run
    through bash and GNU coreutils, which Debian and Node images include
@@ -168,8 +177,8 @@ container in Docker, so a running Docker daemon is required locally.
 
 5. Typecheck the project (`npx tsc --noEmit`), then tell the user to run
    `vite dev` with Docker running, and to deploy with
-   `vite build && wrangler deploy --secrets-file .env`. Auth is the user's
-   normal Cloudflare account auth via `wrangler login`. To verify, send the
+   `cf deploy --secrets-file .env`. Auth is the user's normal Cloudflare
+   account auth via `cf auth login`. To verify, send the
    agent a message that makes it run a shell command, such as
    `uname -a && pwd`.
 
@@ -187,10 +196,11 @@ deploys to Cloudflare Workers instead of Node:
   `@cloudflare/vite-plugin`, the customizer from `@flue/vite`) goes in
   `vite.config.ts` after `flue()`; that plugin's presence selects the
   Cloudflare target.
-- `wrangler` and `@cloudflare/vite-plugin` become dependencies.
-- A `wrangler.jsonc` declares the migration entries for each agent's
-  generated `Flue<PascalName>Agent` class and the `containers` entries.
-- Wrangler authentication (`wrangler login`) and a Cloudflare account with
+- `cf` and `@cloudflare/vite-plugin` become dependencies.
+- A `cloudflare.config.ts` holds the Worker config and the container
+  definitions. Flue declares each agent's generated
+  `Flue<PascalName>Agent` class there for you.
+- `cf` authentication (`cf auth login`) and a Cloudflare account with
   Containers (a Workers Paid feature).
 - Node-only code in the user's agents (`node:fs`, `net`, `child_process`,
   long-lived background work) needs rethinking on the Workers runtime.
@@ -220,9 +230,9 @@ target before adding the sandbox with Path A:
 
 ## Hard rules
 
-- **Do not** write a Durable Object class, a `cloudflare.ts` export, a
-  Durable Object binding, or a migration for the sandbox. The container
-  attaches to the agent's existing generated class.
+- **Do not** write a Durable Object class, a `cloudflare.ts` export, or a
+  Durable Object binding for the sandbox. The container attaches to the
+  agent's existing generated class through that class's `exports` entry.
 - **Do not** create a `sandboxes/cloudflare.ts` file. Import
   `cloudflareSandbox` and `getDurableObjectContainer` from
   `@flue/runtime/cloudflare`, never from `@flue/runtime/internal`.
@@ -232,7 +242,7 @@ target before adding the sandbox with Path A:
 - **Do not** silently move a Node-target project to Cloudflare. Always
   confirm first.
 - **Do not** invent a Cloudflare account, API token, or `account_id`. The
-  user authenticates with `wrangler login` (or `CLOUDFLARE_API_TOKEN` in
+  user authenticates with `cf auth login` (or `CLOUDFLARE_API_TOKEN` in
   CI); never guess values.
 
 When updating an existing integration, inspect and compare it against this complete current blueprint, apply every relevant change, and preserve customizations. This blueprint has no primary marked file, so comparison is the durable update path; do not add a marker to an auxiliary or deployment file.
@@ -242,3 +252,43 @@ When updating an existing integration, inspect and compare it against this compl
 ### Version 1 — 2026-10-16
 
 Initial version.
+
+### Version 2 — 2026-12-08
+
+Flue's Cloudflare target moved from `wrangler.jsonc` to `cloudflare.config.ts` (`@cloudflare/vite-plugin` 2 and `cf`). The container no longer goes in a `wrangler.jsonc` `containers` entry keyed by `class_name`. Define it with `defineContainer()`, list it in the top-level `containers`, and attach it to the agent's generated class with an `exports` entry that keeps `storage: 'sqlite'`. Deploy with `cf deploy --secrets-file .env` and authenticate with `cf auth login`. The agent code and the `Dockerfile` don't change.
+
+```diff
+--- a/wrangler.jsonc
++++ b/wrangler.jsonc
+@@ -1,9 +1,0 @@
+-  "containers": [
+-    {
+-      "class_name": "FlueAssistantAgent",
+-      "scheduling_policy": "durable_object",
+-      "images": {
+-        "sandbox": { "dockerfile": "./Dockerfile" }
+-      }
+-    }
+-  ]
+--- a/cloudflare.config.ts
++++ b/cloudflare.config.ts
+@@ -1,7 +1,17 @@
+-import { defineConfig } from 'cf/config';
++import { defineConfig, defineContainer, exports } from 'cf/config';
++
++const sandbox = defineContainer({
++  name: 'assistant-sandbox',
++  schedulingPolicy: 'durable-object',
++  images: { sandbox: { dockerfile: './Dockerfile' } },
++});
+ 
+ export default defineConfig({
+   worker: {
+     // ...
++    exports: {
++      FlueAssistantAgent: exports.durableObject({ storage: 'sqlite', container: sandbox }),
++    },
+   },
++  containers: [sandbox],
+ });
+```

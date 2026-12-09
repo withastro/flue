@@ -75,14 +75,7 @@ function packageInlineSkill(definition: SkillDefinition): PackagedSkillDirectory
  * are text only. Throws an error naming every invalid field, prefixed with
  * `label`.
  */
-export function packageSkillDefinition(
-	definition: SkillDefinition,
-	label: string,
-): PackagedSkillDirectory {
-	return normalizeSkillDefinition(definition, label);
-}
-
-function normalizeSkillDefinition(value: unknown, label: string): PackagedSkillDirectory {
+function packageSkillDefinition(value: SkillDefinition, label: string): PackagedSkillDirectory {
 	const issues: string[] = [];
 	if (!isRecord(value)) {
 		throw new Error(`[flue] ${label} requires a skill definition object.`);

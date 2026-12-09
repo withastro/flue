@@ -158,7 +158,7 @@ Don't commit `.env` files.
 Deployed servers read only the real environment and do not load `.env` files:
 
 - **Node.js**: supply keys as process environment variables through your host's secret mechanism. See [Environment and secrets](/docs/guide/node-target/#environment-and-secrets).
-- **Cloudflare**: add each key as a Worker secret (`npx wrangler secret put ANTHROPIC_API_KEY`); locally, `.dev.vars` plays the `.env` role. See the [Cloudflare deploy guide](/docs/ecosystem/deploy/cloudflare/).
+- **Cloudflare**: declare each key as a secret in `cloudflare.config.ts` (`ANTHROPIC_API_KEY: bindings.secret()`) and upload its value with `cf deploy --secrets-file .env`. Locally, the declared secrets come from `.env` or `.dev.vars`. See the [Cloudflare deploy guide](/docs/ecosystem/deploy/cloudflare/).
 
 When the environment-variable convention doesn't fit, such as a gateway with its own credential or a secret manager that returns the value in code, declare the credential on a [custom provider](#custom-providers). A provider's `auth.apiKey.resolve()` returns whatever your code produces and runs per request, so rotating credentials work.
 
@@ -261,15 +261,18 @@ export function Assistant() {
 }
 ```
 
-Declare the `AI` binding the provider uses in your project's Wrangler configuration:
+Declare the `AI` binding the provider uses in your project's `cloudflare.config.ts`:
 
-```jsonc title="wrangler.jsonc"
-{
-  "$schema": "./node_modules/wrangler/config-schema.json",
-  "ai": {
-    "binding": "AI",
+```ts title="cloudflare.config.ts"
+import { bindings, defineConfig } from 'cf/config';
+
+export default defineConfig({
+  worker: {
+    name: 'my-flue-worker',
+    compatibilityDate: '2026-06-01',
+    env: { AI: bindings.ai() },
   },
-}
+});
 ```
 
 Everything after `cloudflare/` is the model ID. That can be a Workers AI model ID such as `@cf/moonshotai/kimi-k2.6`, or a binding-supported AI Gateway model ID such as `openai/gpt-5.5` when the Worker should reach that model through Cloudflare's gateway. `cloudflare/openai/gpt-5.5` bills through Cloudflare, and plain `openai/gpt-5.5` uses Flue's direct OpenAI provider and its API key.

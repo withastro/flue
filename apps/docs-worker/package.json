@@ -6,7 +6,7 @@
 		"deploy": "cf deploy"
 	},
 	"devDependencies": {
-		"cf": "1.0.0-rc.7",
+		"cf": "1.0.0",
 		"wrangler": "^4.151.2"
 	}
 }

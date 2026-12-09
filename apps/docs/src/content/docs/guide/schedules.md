@@ -73,14 +73,18 @@ A runnable version of this pattern is available in [`examples/node-schedules`](h
 
 ## Scheduling on Cloudflare
 
-On the Cloudflare target, the Worker is not a long-lived process, so the platform owns the trigger. Declare the cadence as a [Cron Trigger](https://developers.cloudflare.com/workers/configuration/cron-triggers/) in `wrangler.jsonc`:
+On the Cloudflare target, the Worker is not a long-lived process, so the platform owns the trigger. Declare the cadence as a [Cron Trigger](https://developers.cloudflare.com/workers/configuration/cron-triggers/) in `cloudflare.config.ts`:
 
-```jsonc title="wrangler.jsonc"
-{
-  "triggers": {
-    "crons": ["0 9 * * *"],
+```ts title="cloudflare.config.ts"
+import { defineConfig, triggers } from 'cf/config';
+
+export default defineConfig({
+  worker: {
+    name: 'my-flue-worker',
+    compatibilityDate: '2026-06-01',
+    triggers: [triggers.scheduled({ schedule: '0 9 * * *' })],
   },
-}
+});
 ```
 
 Cloudflare evaluates cron expressions in **UTC** and has no timezone option.

@@ -68,11 +68,16 @@ A service that follows a conversation for hours can iterate [`watch()`](/docs/sd
 
 A Worker reaches the Flue application's Worker through a [service binding](https://developers.cloudflare.com/workers/runtime-apis/bindings/service-bindings/), without a public route. Bind the Flue application by its Worker name:
 
-```jsonc title="wrangler.jsonc"
-{
-  "name": "issue-bot",
-  "services": [{ "binding": "AGENTS", "service": "my-flue-app" }],
-}
+```ts title="cloudflare.config.ts"
+import { bindings, defineConfig } from 'cf/config';
+
+export default defineConfig({
+  worker: {
+    name: 'issue-bot',
+    compatibilityDate: '2026-06-01',
+    env: { AGENTS: bindings.worker({ worker: 'my-flue-app' }) },
+  },
+});
 ```
 
 Then pass the binding's `fetch` to the client:

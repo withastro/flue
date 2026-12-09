@@ -7,7 +7,7 @@
  * `dispatch()` delivers to the instance's Durable Object and resolves at
  * admission; the agent answers in the background. The same call works from
  * a queue consumer or an email handler. In `vite dev`, trigger it with
- * `curl http://localhost:5173/cdn-cgi/handler/scheduled`.
+ * `curl http://localhost:5173/cdn-cgi/local/scheduled`.
  */
 import { dispatch } from '@flue/runtime';
 import { WithCloudflareBinding } from './agents/with-cloudflare-binding';

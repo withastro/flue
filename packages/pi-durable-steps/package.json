@@ -1,6 +1,6 @@
 {
 	"name": "pi-durable-steps",
-	"version": "3.0.0-beta.1",
+	"version": "3.0.0-beta.2",
 	"description": "Run-once steps on Pi Durable memos",
 	"type": "module",
 	"license": "Apache-2.0",

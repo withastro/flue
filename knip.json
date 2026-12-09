@@ -1,7 +1,7 @@
 {
 	"$schema": "https://unpkg.com/knip@6/schema.json",
 	"ignore": ["demo/**"],
-	"ignoreDependencies": ["@flue/cli", "agents", "wrangler"],
+	"ignoreDependencies": ["@flue/cli", "agents"],
 	"ignoreIssues": {
 		"packages/runtime/src/sandbox.ts": ["duplicates"]
 	},
@@ -13,7 +13,7 @@
 		},
 		"examples/*": {
 			"entry": [
-				"{src/{app,db,cloudflare,agents/*,channels/*},flue.config,vite.config,vite.config.cloudflare,vite.config.ui}.{ts,mts,js,mjs}"
+				"{src/{app,db,cloudflare,agents/*,channels/*},cloudflare.config,flue.config,vite.config,vite.config.cloudflare,vite.config.ui}.{ts,mts,js,mjs}"
 			],
 			"project": ["src/**/*.{ts,mts,js,mjs}"]
 		},
@@ -23,7 +23,8 @@
 		},
 
 		"apps/docs": {
-			"entry": ["src/worker.ts"]
+			"entry": ["src/worker.ts"],
+			"ignoreDependencies": ["wrangler"]
 		},
 		"apps/docs-worker": {
 			"entry": ["cloudflare.config.ts", "wrangler.config.ts"]
@@ -41,7 +42,7 @@
 			"ignoreDependencies": ["@hono/node-server"]
 		},
 		"packages/vite": {
-			"ignoreDependencies": ["@earendil-works/pi-ai", "@flue/sdk"]
+			"ignoreDependencies": ["@earendil-works/pi-ai", "@flue/sdk", "cf"]
 		}
 	}
 }

@@ -1,5 +1,6 @@
 **/.astro/
 **/.flue-vite/
+**/.cloudflare/
 **/.wrangler/
 **/dist/
 **/node_modules/

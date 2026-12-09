@@ -35,8 +35,3 @@ export function report(report: Report): void {
 		// Dropped, as Pi drops a throwing `onReport`.
 	}
 }
-
-/** Forget the registered handler. Test-only. */
-export function resetReportHandlerForTests(): void {
-	handler = undefined;
-}

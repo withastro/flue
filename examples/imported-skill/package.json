@@ -10,8 +10,7 @@
 	"devDependencies": {
 		"@flue/cli": "workspace:*",
 		"@flue/vite": "workspace:*",
-		"vite": "^8.3.4",
-		"wrangler": "^4.151.2"
+		"vite": "^8.3.4"
 	},
 	"scripts": {
 		"build": "vite build",

@@ -75,9 +75,9 @@ Before implementing, restate the chosen requirements to yourself as an implement
    \`\`\`
    npx @flue/cli init <directory> --target <node|cloudflare> [--deploy]
    \`\`\`
-   An agent shell has no TTY, so \`flue init\`'s interactive prompts fail with "cannot prompt here" if \`--target\` is omitted. This writes \`flue.config.ts\`, \`package.json\`, \`tsconfig.json\`, \`.gitignore\`, \`.env\`, \`src/agents/hello.ts\`, \`AGENTS.md\`, and \`README.md\` — plus, for \`--deploy\`/Cloudflare, \`vite.config.ts\` and \`src/app.ts\`, and \`src/cloudflare.ts\`/\`wrangler.jsonc\` (Cloudflare) or \`src/db.ts\` (Node). \`flue init\` writes files only; it never installs dependencies. This is the same command whichever path Step 2.3 landed on — only the flags differ.
+   An agent shell has no TTY, so \`flue init\`'s interactive prompts fail with "cannot prompt here" if \`--target\` is omitted. This writes \`flue.config.ts\`, \`package.json\`, \`tsconfig.json\`, \`.gitignore\`, \`.env\`, \`src/agents/hello.ts\`, \`AGENTS.md\`, and \`README.md\` — plus, for \`--deploy\`/Cloudflare, \`vite.config.ts\` and \`src/app.ts\`, and \`src/cloudflare.ts\`/\`cloudflare.config.ts\` (Cloudflare) or \`src/db.ts\` (Node). \`flue init\` writes files only; it never installs dependencies. This is the same command whichever path Step 2.3 landed on — only the flags differ.
 2. **Existing (non-empty) directory:** without \`--force\`, \`flue init\` refuses to scaffold into it at all, and there's no interactive fallback — an agent shell has no TTY to answer the "scaffold anyway?" prompt. \`--force\` clears that refusal, but it also overwrites every file in the skeleton that already exists, including a \`package.json\`, \`vite.config.ts\`, or \`src/app.ts\` the user is already relying on.
-   - Check the directory against the skeleton's filenames first: \`flue.config.*\`, \`package.json\`, \`tsconfig.json\`, \`.gitignore\`, \`.env\`, \`src/agents/\`, \`AGENTS.md\`, \`README.md\`, plus \`vite.config.ts\`/\`src/app.ts\` for \`--deploy\` and \`src/cloudflare.ts\`/\`wrangler.jsonc\` or \`src/db.ts\` for the target.
+   - Check the directory against the skeleton's filenames first: \`flue.config.*\`, \`package.json\`, \`tsconfig.json\`, \`.gitignore\`, \`.env\`, \`src/agents/\`, \`AGENTS.md\`, \`README.md\`, plus \`vite.config.ts\`/\`src/app.ts\` for \`--deploy\` and \`src/cloudflare.ts\`/\`cloudflare.config.ts\` or \`src/db.ts\` for the target.
    - None of those exist yet: pass \`--force\` — there is nothing for it to overwrite, so it only clears the confirmation prompt.
    - Some exist and the user wants to keep them: don't pass \`--force\`. Scaffold into a fresh subdirectory instead (for example \`flue init ./flue\`) and fold the pieces into the existing project by hand — the Flue dependencies into \`package.json\`, the \`flue()\` plugin into \`vite.config.ts\`, the agent mount into \`app.ts\`.
 3. Rename the generated starter to match the user's agent; leave everything else \`flue init\` wrote alone.
@@ -85,7 +85,6 @@ Before implementing, restate the chosen requirements to yourself as an implement
    - Replace the \`useModel(...)\` call with \`'<exact model specifier>'\` and the returned string with \`<short purpose-specific instruction>\`.
    - For an \`agent + tool\` starter, add \`useTool({ name, description, harness: true, run: ({ harness }) => { ... } })\` inside the function and mention the tool in the returned instruction.
    - If \`--deploy\` scaffolded \`src/app.ts\`, update its import and \`app.route(...)\` call to the renamed module path and function.
-   - For the Cloudflare target, update the \`new_sqlite_classes\` entry in \`wrangler.jsonc\` from \`"FlueHelloAgent"\` to \`"Flue<NewName>Agent"\` — the generated Durable Object class name tracks the renamed function.
    - Update the \`flue run\` example paths in the generated \`AGENTS.md\` and \`README.md\` to the renamed module.
 4. If they're running this in a CI context (GitHub Actions, GitLab CI/CD) rather than an ad hoc local \`flue run\`, fetch that guide and follow its workflow-file steps — \`flue init\` scaffolds the agent and the \`flue run\` command, not the CI wiring.
 5. Add only the extra dependencies the starter shape needs beyond what \`flue init\` (or Step 3.2's manual fold-in) already added — for example a client library a tool calls out to.
@@ -100,7 +99,6 @@ Before finishing, verify that the implementation matches the user's explicit cho
 - **Project location**: Files were created in the requested directory.
 - **Agent module**: The renamed agent module starts with \`'use agent';\` and exports one capitalized agent function whose name matches its purpose; no leftover \`Hello\`/\`hello.ts\` reference remains.
 - **Routing**: For \`--deploy\`, \`src/app.ts\` mounts the renamed agent via \`app.route('/agents/<name>', createAgentRouter(<AgentFunction>))\`.
-- **Cloudflare migration**: For the Cloudflare target, \`wrangler.jsonc\`'s \`new_sqlite_classes\` entry matches the renamed \`Flue<Name>Agent\` class.
 - **How it runs**: Config and commands match the user's choice — \`flue run\` only, or deployed behind the selected server/host.
 - **LLM provider/model**: Model specifier is one of the suggested values, or an exact value from \`https://flueframework.com/models.json\` if the user requested another model.
 - **Secrets**: No fake API keys, tokens, or secrets were invented; \`.env\` still holds only a placeholder until the user fills it in.

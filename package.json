@@ -13,7 +13,7 @@
 		"build": "turbo build",
 		"test": "turbo test",
 		"test:integration": "pnpm --dir packages/vite run test:integration:cloudflare",
-		"check": "turbo run build check:lint check:types && pnpm run check:flue && turbo run test && pnpm run test:integration",
+		"check": "turbo run build --filter=!assistant && turbo run check:lint check:types && pnpm run check:flue && turbo run test --filter=!assistant && pnpm run test:integration",
 		"check:lint": "biome lint . && knip",
 		"check:knip": "knip",
 		"check:flue": "tsc --noEmit -p .flue",

@@ -43,7 +43,7 @@ Every skeleton contains:
 - `src/app.ts` (`--deploy` only)
 - `src/db.ts` (Node only)
 - `src/cloudflare.ts` (Cloudflare only)
-- `wrangler.jsonc` (Cloudflare only)
+- `cloudflare.config.ts` (Cloudflare only)
 
 ## Examples
 

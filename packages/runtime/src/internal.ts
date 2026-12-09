@@ -8,11 +8,6 @@
  *
  * User agent code should never import from here.
  */
-import { configureErrorRendering } from './errors.ts';
-import { clearFlueRuntime } from './instance-http.ts';
-import { resetProvidersForTests } from './model.ts';
-import { resetReportHandlerForTests } from './report.ts';
-
 export { configureErrorRendering, RuntimeUnavailableError, toHttpResponse } from './errors.ts';
 // Agent names and the agent set, consumed by the generated bootstraps (the
 // scanned `'use agent'` set), the agent scan, and the CLI.
@@ -31,14 +26,3 @@ export { assembleNodeAgentRuntime } from './node/runtime.ts';
 export { createSkillReference, parseSkillMarkdown } from './skill.ts';
 export type { PackagedSkillDirectory } from './types.ts';
 
-/**
- * Reset the provider registry (and its dynamic-model warning), the
- * `onReport()` handler, the configured runtime (and with it the agent set),
- * and error rendering mode to their boot state. Test-only.
- */
-export function resetRuntimeForTests(): void {
-	resetProvidersForTests();
-	resetReportHandlerForTests();
-	clearFlueRuntime();
-	configureErrorRendering({ devMode: false });
-}

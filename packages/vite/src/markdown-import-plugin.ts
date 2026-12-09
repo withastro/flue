@@ -36,7 +36,7 @@ const EXCLUDED_DIRECTORIES = new Set([
 	'.git',
 	'.cache',
 	'.turbo',
-	'.wrangler',
+	'.cloudflare',
 	'dist',
 	'node_modules',
 ]);
