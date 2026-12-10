@@ -297,6 +297,39 @@ Use `cloudflare.ts` for Worker-level events such as inbound email, queues, or cr
 
 The generated agent Durable Object classes can't be extended or wrapped. Code that needs its own Durable Object lifecycle belongs in a class you export from `cloudflare.ts`.
 
+### Trace agent runs
+
+The generated agent classes run on the Cloudflare Agents SDK's `PiHarness`, which can trace Pi's runs as OpenTelemetry GenAI spans: an `invoke_agent` span for each run, with a `chat` span for each model request and an `execute_tool` span for each tool call. The SDK marks this tracing as experimental. To turn it on, export `piHarness` from `cloudflare.ts` with the SDK's `tracing` option:
+
+```ts title="src/cloudflare.ts"
+import { env } from 'cloudflare:workers';
+
+export const piHarness = {
+  tracing: { exporter: env.OTLP },
+};
+```
+
+`env.OTLP` is an OTLP binding, declared in `cloudflare.config.ts`:
+
+```ts title="cloudflare.config.ts"
+import { bindings, defineConfig } from 'cf/config';
+
+export default defineConfig({
+  worker: {
+    // ...
+    env: { OTLP: bindings.otlp() },
+  },
+});
+```
+
+The OTLP binding has no local simulator, so `vite dev` sends no traces unless you declare it with `bindings.otlp({ dev: { remote: true } })` or use another exporter locally.
+
+Flue passes `piHarness.tracing` unchanged to the `PiHarness` of every agent class in the Worker, and opens Pi through the harness's `instrument()`, which adds tracing to Pi's options. Spans name each agent by its identity, the exported function's name or its `agentName` static, as in `invoke_agent TriageAgent`. Flue doesn't check or default the tracing options: the options, their defaults, and what the spans record are the Agents SDK's, and may change with it. `exporter` is required: an OTLP binding of your Worker (`env.OTLP` above), or anything with its `ingest()`. Messages, tool arguments, and other content are left out of spans unless you turn them on. Without a `piHarness` export, nothing is traced.
+
+Flue doesn't type-check the `piHarness` export. To have TypeScript check it against the SDK, add `agents` as a dependency of your app, in the range `@flue/vite` uses (`^0.35.0`), then `import type { PiHarnessTracing } from 'agents/harness/pi'` and end the export with `satisfies { tracing: PiHarnessTracing }`.
+
+For every option, see "Trace runs" in `docs/harnesses/pi.md` and "Pi tracing" in `docs/observability.md`, both shipped in the [`agents`](https://www.npmjs.com/package/agents) package (0.35 or later).
+
 ## Reference
 
 ### `getDurableObjectIdentity()`

@@ -6,6 +6,7 @@ import {
 	createRegistry,
 	defineDoc,
 	Harness,
+	type HarnessOptions,
 	MemoryStorage,
 	type Storage,
 } from '@earendil-works/pi-durable';
@@ -78,6 +79,12 @@ class FakeAgent {
 	}
 }
 
+type FakeFactory = (context: {
+	storage: Storage;
+	context: Context;
+	instrument: (options: HarnessOptions) => HarnessOptions;
+}) => Promise<Harness>;
+
 /**
  * `agents/harness/pi`'s PiHarness, reduced to what the class relies on: it
  * opens Pi through the factory and resumes it itself.
@@ -87,19 +94,21 @@ class FakePiHarness {
 	protected storage_(): Storage | Promise<Storage> {
 		return new MemoryStorage();
 	}
-	readonly #factory: (context: { storage: Storage; context: Context }) => Promise<Harness>;
+	readonly #factory: FakeFactory;
 	#opening: Promise<{ pi: Harness; storage: Storage }> | undefined;
 
-	constructor(options: {
-		harness: (context: { storage: Storage; context: Context }) => Promise<Harness>;
-	}) {
+	constructor(options: { harness: FakeFactory }) {
 		this.#factory = options.harness;
 	}
 
 	#open() {
 		this.#opening ??= (async () => {
 			const storage = await this.storage_();
-			const pi = await this.#factory({ storage, context: BACKGROUND_CONTEXT });
+			const pi = await this.#factory({
+				storage,
+				context: BACKGROUND_CONTEXT,
+				instrument: (options) => options,
+			});
 			harnesses.push(pi);
 			await pi.root(BACKGROUND_CONTEXT, { agent: {} });
 			pi.resume();
@@ -247,5 +256,81 @@ describe('createFlueAgentClass()', () => {
 		const second = new FlueEchoAgent(ctx as never, {}) as unknown as FakeAgent;
 		expect((await second.fetch(instanceRequest('/'))).status).toBe(404);
 		expect(events).toEqual(['open', 'close', 'open']);
+	});
+
+	it("passes the app's tracing and the agent's name to PiHarness and opens Pi through its instrument()", async () => {
+		createProvider();
+		function Echo() {
+			useModel(model);
+			return '';
+		}
+		const tracing = { exporter: { ingest() {} } };
+		const seen: { tracing?: unknown; agentName?: string; instrumented: number } = {
+			instrumented: 0,
+		};
+		class InstrumentedPiHarness extends FakePiHarness {
+			constructor(options: { harness: FakeFactory; tracing?: unknown; agentName?: string }) {
+				super({
+					harness: (context) =>
+						options.harness({
+							...context,
+							instrument: (harnessOptions) => {
+								seen.instrumented++;
+								return harnessOptions;
+							},
+						}),
+				});
+				seen.tracing = options.tracing;
+				seen.agentName = options.agentName;
+			}
+		}
+		const FlueEchoAgent = createFlueAgentClass({
+			Agent: FakeAgent as unknown as AgentHostClass,
+			PiHarness: InstrumentedPiHarness as unknown as PiHarnessClass<typeof tracing>,
+			agent: Echo,
+			agentName: 'echo',
+			className: 'FlueEchoAgent',
+			tracing,
+		});
+		const object = new FlueEchoAgent(
+			{ id: { toString: () => 'do-6', name: 'conv-6' }, storage: { sql: {} } } as never,
+			{},
+		) as unknown as FakeAgent;
+
+		await object.fetch(instanceRequest('/'));
+		expect(seen.tracing).toBe(tracing);
+		expect(seen.instrumented).toBe(1);
+		expect(seen.agentName).toBe('echo');
+	});
+
+	it('opens Pi without instrument() when PiHarness passes none (agents before 0.35)', async () => {
+		createProvider();
+		function Echo() {
+			useModel(model);
+			return '';
+		}
+		class OlderPiHarness extends FakePiHarness {
+			constructor(options: { harness: FakeFactory }) {
+				super({
+					harness: ({ storage, context }) =>
+						options.harness({ storage, context } as Parameters<FakeFactory>[0]),
+				});
+			}
+		}
+		const FlueEchoAgent = createFlueAgentClass({
+			Agent: FakeAgent as unknown as AgentHostClass,
+			PiHarness: OlderPiHarness as unknown as PiHarnessClass,
+			agent: Echo,
+			agentName: 'echo',
+			className: 'FlueEchoAgent',
+		});
+		const object = new FlueEchoAgent(
+			{ id: { toString: () => 'do-7', name: 'conv-7' }, storage: { sql: {} } } as never,
+			{},
+		) as unknown as FakeAgent;
+
+		// Pi opened (a failed open answers 500); the instance has no messages yet.
+		expect((await object.fetch(instanceRequest('/'))).status).toBe(404);
+		expect(harnesses).toHaveLength(1);
 	});
 });

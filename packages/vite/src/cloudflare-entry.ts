@@ -135,6 +135,7 @@ export function generateCloudflareEntry(options: GenerateCloudflareEntryOptions)
 				`\tagent: ${agentAccess(agent)},`,
 				`\tagentName: ${JSON.stringify(agent.agentName)},`,
 				`\tclassName: ${JSON.stringify(agent.className)},`,
+				`\ttracing: piHarnessTracing,`,
 				`});`,
 			].join('\n'),
 		)
@@ -229,6 +230,9 @@ if (typeof cloudflareHandlers !== 'object' || cloudflareHandlers === null || Arr
 if ('fetch' in cloudflareHandlers) {
 	throw new Error('[flue] cloudflare.ts default export must not define fetch. Use app.ts for custom HTTP handling.');
 }
+// The agents SDK's PiHarness \`tracing\` option, from cloudflare.ts's \`piHarness\`
+// export, passed through to each agent class unchanged.
+const piHarnessTracing = userCloudflare.piHarness?.tracing;
 
 // ─── Per-agent Durable Object classes ───────────────────────────────────────
 // Each class hosts one agent instance per object (the object's name is the

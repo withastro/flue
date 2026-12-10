@@ -104,7 +104,7 @@ Path to the persistence entry (`db.ts`), whose default export is the [`FlueStora
 
 ## `cloudflare`
 
-Path to the non-HTTP Cloudflare handlers entry (`cloudflare.ts`), whose default export contributes Worker handlers (`scheduled`, `queue`, …) to the generated Worker entry. See [The `cloudflare.ts` entrypoint](/docs/guide/cloudflare-target/#the-cloudflarets-entrypoint).
+Path to the non-HTTP Cloudflare handlers entry (`cloudflare.ts`), whose default export contributes Worker handlers (`scheduled`, `queue`, …) to the generated Worker entry. Its optional `piHarness` export carries the Agents SDK's `tracing` option to every agent class (see [Trace agent runs](/docs/guide/cloudflare-target/#trace-agent-runs)). See [The `cloudflare.ts` entrypoint](/docs/guide/cloudflare-target/#the-cloudflarets-entrypoint).
 
 - Default: the entry lookup `cloudflare.{ts,mts,js,mjs}` under the source root.
 - Same resolution and existence rules as `app`.

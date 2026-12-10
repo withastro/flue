@@ -4,7 +4,7 @@ description: Report background failures, read logs, track token usage, and inspe
 lastReviewedAt: 2026-11-18
 ---
 
-An agent runs in the background, often for many turns, with no caller waiting on each step. Flue gives you four ways to see what it is doing: failure reports for errors no caller receives, the instance logger, per-conversation token usage, and the conversation's own durable state, which records every run, input, and outcome.
+An agent runs in the background, often for many turns, with no caller waiting on each step. Flue gives you four ways to see what it is doing: failure reports for errors no caller receives, the instance logger, per-conversation token usage, and the conversation's own durable state, which records every run, input, and outcome. On Cloudflare, you can also turn on the Agents SDK's tracing.
 
 ## Report background failures
 
@@ -50,6 +50,10 @@ Cost comes from each model's per-million-token rates in the catalog. A tool that
 The conversation is its own audit trail. Its view, from [`GET /:id`](/docs/reference/http-protocol/#get-id) or a client's [`view()`](/docs/sdk/flue-client/#view), holds the newest entries and Pi's `pi.live` document: the run in progress, the current model request and its retries, and, after a run that ended without an answer, `runFailure` with the reason. Older entries page in through [`entries()`](/docs/sdk/flue-client/#entries).
 
 A reply that did not complete settles `unanswered` with a `reason`, such as `model_error`, `turn_limit`, or `restart_limit`, and a `detail`. Calling code receives it from [`read()`](/docs/sdk/flue-client/#read), so it can log or alert on it like any other result.
+
+## Trace runs on Cloudflare
+
+On the Cloudflare target, the Agents SDK's `PiHarness`, which hosts each agent instance, can trace runs, model requests, and tool calls as OpenTelemetry GenAI spans. It is experimental in the SDK, and off unless you turn it on: export `piHarness` with a `tracing` option from `cloudflare.ts`, and Flue passes it through unchanged. See [Trace agent runs](/docs/guide/cloudflare-target/#trace-agent-runs).
 
 ## Next steps
 
