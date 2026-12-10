@@ -1,5 +1,26 @@
 # Changelog
 
+## 3.0.0-beta.3 - 2026-12-10
+
+### New Features
+
+- **Cloudflare agents can be traced with the Agents SDK's OpenTelemetry tracing.** Export `piHarness` from `cloudflare.ts` with a `tracing` option, and Flue passes it unchanged to the harness of every agent class in the Worker. Each run becomes an `invoke_agent` span named by the agent (`invoke_agent TriageAgent`), with a `chat` span for each model request and an `execute_tool` span for each tool call. The SDK marks this tracing as experimental. Its options and spans are the SDK's, and without the export nothing is traced. See [Trace agent runs](https://beta.flueframework.com/docs/guide/cloudflare-target/#trace-agent-runs) (#982).
+
+  ```ts
+  // src/cloudflare.ts
+  import { env } from 'cloudflare:workers';
+
+  export const piHarness = {
+    tracing: { exporter: env.OTLP }, // an OTLP binding declared in cloudflare.config.ts
+  };
+  ```
+
+### Fixes & Other Changes
+
+- **`flue add` and `flue update` on a prerelease CLI fetch blueprints from `https://beta.flueframework.com/cli/blueprints/`.** A Flue 3 beta CLI read the stable site, which serves the Flue 2 blueprints, so it printed guides that reference removed packages and exports. Stable CLIs still read `https://flueframework.com/cli/blueprints/`.
+- **A built Cloudflare Worker that exports its own Durable Object class from `cloudflare.ts` starts again.** The check that each such class is declared in `worker.exports` ran before the Worker's namespaces existed, so it threw `cloudflare.ts exports the Durable Object class "…", but cloudflare.config.ts declares no namespace for it` even for declared classes, and the Worker failed to start under `vite preview`. The check now uses the classes your `cloudflare.config.ts` declares (#978).
+- **Reopening an agent instance reads only as far back as its newest delivered message.** It loaded up to 50 of the newest entries in full, inline images included, even ones compaction had dropped (#531).
+
 ## 3.0.0-beta.2 - 2026-12-09
 
 ### Headline changes
