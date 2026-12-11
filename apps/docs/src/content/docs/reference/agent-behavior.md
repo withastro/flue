@@ -106,3 +106,6 @@ Pi's defaults apply:
 | `harness.prompt()` reminders | 2, for a `result` prompt without `finish` |
 | Image attachment data        | 4,718,592 base64 characters               |
 | `requestId` length           | 256 characters                            |
+| Stored record (Cloudflare)   | 8,323,072 bytes                           |
+
+On Cloudflare, Durable Object SQLite stores at most 8 MiB in one value, so Flue refuses a record over 8,323,072 bytes of UTF-8 JSON before storing it. A delivered message is one record, and its text counts about twice, since the message is stored both as delivered and as the model reads it: a message is refused with `payload_too_large` (413) from about 4 MB of text. The instance's state, all `usePersistentState` values together with its creation data, is one record too: `initialData` over the limit is refused with `payload_too_large`, and a state write that would take it over fails the tool call or hook that made it, saving none of its writes. From `useAgentStart`, that refuses the delivery (500 `internal_error`); from `useAgentFinish`, the reply still settles and the failure goes to `onReport`, as when a tool that made such a write then throws. Flue applies this check on Cloudflare only.

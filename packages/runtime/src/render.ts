@@ -186,6 +186,12 @@ export interface RenderHost {
 	readonly log: FlueLogger;
 	readonly harness: Harness;
 	readonly root: Conversation;
+	/**
+	 * The largest record, in UTF-8 bytes, the instance's storage takes in one
+	 * value: a delivered message's entry, or the instance document. Absent
+	 * when the storage has no such limit.
+	 */
+	readonly maxRecordBytes?: number;
 	/** Committed `usePersistentState` values (synchronous mirror). */
 	state(): JsonObject;
 	/** Creation data: the creating send's while it is admitted, else the committed value. */

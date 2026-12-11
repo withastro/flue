@@ -69,7 +69,7 @@ type DeliveredMessage =
 - `metadata` — a JSON object, stored in the `flue.message` entry's `message` and never shown to the model.
 - `signal.type` — non-empty. `signal.tagName` — matches `/^[A-Za-z_][A-Za-z0-9_.-]*$/`.
 
-A body over 10 MiB (10,485,760 bytes) is `payload_too_large` (413), rejected by its `Content-Length` or once that many bytes arrive. A body with a `Content-Type` other than JSON is `unsupported_media_type` (415). A body that does not parse is `invalid_json` (400). A body that does not match the shape, including one with a field the body or its message's `kind` does not define, is `invalid_request` (400).
+A body over 10 MiB (10,485,760 bytes) is `payload_too_large` (413), rejected by its `Content-Length` or once that many bytes arrive. On Cloudflare, a delivery whose stored record would be over 8,323,072 bytes is `payload_too_large` too: the message counts with its text about twice, and `initialData` on its own (see [Limits](/docs/reference/agent-behavior/#limits)). A body with a `Content-Type` other than JSON is `unsupported_media_type` (415). A body that does not parse is `invalid_json` (400). A body that does not match the shape, including one with a field the body or its message's `kind` does not define, is `invalid_request` (400).
 
 The response is `202 Accepted` once the instance has admitted the message:
 
@@ -230,7 +230,7 @@ The types this surface returns:
 - `submission_not_found` (404) — the submission id names no submission of this instance.
 - `route_not_found` (404) — no route below the instance URL matches.
 - `method_not_allowed` (405) — with an `Allow` header.
-- `payload_too_large` (413) — a delivery body over 10 MiB, with `meta.limit`, the limit in bytes.
+- `payload_too_large` (413) — a delivery body over 10 MiB, or on Cloudflare a message or `initialData` over the stored record limit, with `meta.limit`, the limit in bytes.
 - `unsupported_media_type` (415) — a body that is not `application/json`.
 - `agent_render_failed` (500) — the agent's render failed (it threw, or declared a missing or unresolvable model), either while admitting a delivery or on every request to an instance whose interrupted work cannot resume until the agent renders again.
 - `internal_error` (500) — an unexpected failure.

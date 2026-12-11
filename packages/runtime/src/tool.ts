@@ -8,7 +8,7 @@ import { createFlueHarness, type PromptHost } from './harness.ts';
 import { type RenderHost, requireRenderFrame } from './render.ts';
 import { report } from './report.ts';
 import { sandboxAccessor } from './sandbox.ts';
-import { LiveCall } from './state.ts';
+import { isStateSizeError, LiveCall } from './state.ts';
 import type { ToolDefinition, ToolInputSchema, ToolStructuredOutputSchema } from './types.ts';
 import {
 	assertKnownKeys,
@@ -309,7 +309,7 @@ export function useTool(tool: object): void {
 const EMPTY_PARAMETERS = { type: 'object', properties: {}, additionalProperties: false };
 
 /** What a bridged tool's call reads of the instance: its log and root conversation, and what its `harness` prompts with. */
-export type ToolHost = PromptHost & Pick<RenderHost, 'log' | 'root'>;
+export type ToolHost = PromptHost & Pick<RenderHost, 'log' | 'root' | 'maxRecordBytes'>;
 
 /** Bridge one tool; the writes its `run` makes go to the call. */
 export function bridgeTool(tool: ToolDefinition, host: ToolHost): ToolRegistration {
@@ -353,6 +353,7 @@ export function bridgeTool(tool: ToolDefinition, host: ToolHost): ToolRegistrati
 							api.details(details, context).catch(() => {});
 						}
 					: undefined,
+				host.maxRecordBytes,
 			);
 			// The `run` context: the parsed input (`data`) plus the bridge's facilities.
 			const runContext: Record<string, unknown> = {
@@ -379,19 +380,19 @@ export function bridgeTool(tool: ToolDefinition, host: ToolHost): ToolRegistrati
 					await call.run(() => tool.run(runContext as Parameters<typeof tool.run>[0])),
 				);
 			} catch (error) {
+				const task = {
+					id: api.taskId,
+					kind: ToolTask.definition.name,
+					conversationId: api.conversationId,
+				};
 				// The state written before the failure stays; the failure is what the result reports.
-				await call.close().catch(() => {});
+				// Writes over the record limit are not saved, and the result doesn't say so: report it.
+				await call.close().catch((closeError: unknown) => {
+					if (isStateSizeError(closeError)) report({ kind: 'extension_error', task, error: closeError });
+				});
 				// Pi reports a tool's invalid structured output the same way.
 				if (error instanceof Error && authoringErrors.has(error)) {
-					report({
-						kind: 'extension_error',
-						task: {
-							id: api.taskId,
-							kind: ToolTask.definition.name,
-							conversationId: api.conversationId,
-						},
-						error,
-					});
+					report({ kind: 'extension_error', task, error });
 				}
 				throw error;
 			}

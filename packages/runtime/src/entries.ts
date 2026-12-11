@@ -56,6 +56,26 @@ export const FlueInstanceDoc = defineDoc<FlueInstanceState>({
 });
 
 /**
+ * The UTF-8 length of `value` as JSON: what a store with a limit on one
+ * stored value (Durable Object SQLite) counts against it.
+ */
+export function jsonByteLength(value: unknown): number {
+	const text = JSON.stringify(value) ?? '';
+	let bytes = text.length;
+	for (let index = 0; index < text.length; index++) {
+		const code = text.charCodeAt(index);
+		if (code < 0x80) continue;
+		if (code < 0x800) bytes += 1;
+		else if (code >= 0xd800 && code <= 0xdbff) {
+			// A surrogate pair, two UTF-16 units, is four bytes; JSON escapes lone surrogates.
+			bytes += 2;
+			index++;
+		} else bytes += 2;
+	}
+	return bytes;
+}
+
+/**
  * A delivered message: the entry its input is placed as, whose model message
  * is what the model reads. `message` is the delivered message without its
  * attachments' `data`: the bytes are stored once, as the model message's image
@@ -356,8 +376,26 @@ export function imageDataLength(content: readonly (TextContent | ImageContent)[]
  */
 const IMAGE_MIME_TYPES = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'] as const;
 
-/** Canonical padded base64 (no whitespace, no `data:` URL prefix). */
-const BASE64_PATTERN = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+/**
+ * Whether `data` is canonical padded base64 (no whitespace, no `data:` URL
+ * prefix), checked in one pass: a backtracking regex overflows V8's stack on
+ * image data within {@link MAX_IMAGE_DATA_LENGTH}.
+ */
+function isBase64(data: string): boolean {
+	if (data.length % 4 !== 0) return false;
+	const padding = data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0;
+	for (let index = 0; index < data.length - padding; index++) {
+		const code = data.charCodeAt(index);
+		const valid =
+			(code >= 65 && code <= 90) || // A-Z
+			(code >= 97 && code <= 122) || // a-z
+			(code >= 48 && code <= 57) || // 0-9
+			code === 43 || // +
+			code === 47; // /
+		if (!valid) return false;
+	}
+	return true;
+}
 
 /** Whether the leading bytes of base64 `data` are the signature of an image of `mimeType`. */
 function hasImageSignature(data: string, mimeType: (typeof IMAGE_MIME_TYPES)[number]): boolean {
@@ -389,7 +427,7 @@ const DeliveredAttachmentSchema = v.pipe(
 		data: v.pipe(
 			v.string(),
 			v.nonEmpty('Image data must not be empty.'),
-			v.regex(BASE64_PATTERN, 'Image data must be base64-encoded.'),
+			v.check(isBase64, 'Image data must be base64-encoded.'),
 		),
 		mimeType: v.picklist(
 			IMAGE_MIME_TYPES,

@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { copyJson, type JsonValue } from '@earendil-works/chord/json';
 import type { Tx } from '@earendil-works/pi-durable';
-import { FlueInstanceDoc } from './entries.ts';
+import { FlueInstanceDoc, jsonByteLength } from './entries.ts';
 import { formatIssues } from './errors.ts';
 import { isRendering, requireAgentFrame } from './render.ts';
 import type { StandardSchemaV1 } from './standard-schema.ts';
@@ -319,13 +319,43 @@ export async function writeEffects(
 	}
 }
 
+/**
+ * Refuse a commit whose instance document would be over `maxBytes`, the
+ * host's limit on one stored record. Every change to the document stores it
+ * whole (its state values and creation data together), and a throw inside
+ * the commit leaves storage untouched, so nothing of it is saved and the
+ * instance stays as it was. No limit, no check.
+ */
+export async function checkStateSize(tx: Tx, maxBytes: number | undefined): Promise<void> {
+	if (maxBytes === undefined) return;
+	const bytes = jsonByteLength(await tx.doc(FlueInstanceDoc));
+	if (bytes > maxBytes) {
+		const error = new Error(
+			`[flue] State not saved: the instance's persistent state would be ${bytes} bytes, over the ${maxBytes}-byte limit on one stored record. ` +
+				'All usePersistentState values and the creation data are stored together; keep large data elsewhere and store a reference.',
+		);
+		stateSizeErrors.add(error);
+		throw error;
+	}
+}
+
+/** The errors {@link checkStateSize} throws. */
+const stateSizeErrors = new WeakSet<Error>();
+
+/** Whether `error` is a state write {@link checkStateSize} refused. */
+export function isStateSizeError(error: unknown): error is Error {
+	return error instanceof Error && stateSizeErrors.has(error);
+}
+
 type Committer = (change: (tx: Tx) => Promise<void>) => Promise<void>;
 
 /**
  * The writes one tool call makes while its `run` runs. State writes gather
  * until the call settles, or until a `memo` store asks for them first, and
  * then commit in write order through the call's own commit; a write whose
- * updater throws is skipped, and the call fails with it. Data writes are the
+ * updater throws is skipped, and the call fails with it. Writes that would
+ * put the instance document over the host's record limit commit none of
+ * them, and the call fails with that. Data writes are the
  * call's Pi `details`, `{ data: { [name]: latest } }`: Pi throttles and
  * stores them in the call's live slot, and its result carries the last
  * value. Neither reaches the model.
@@ -335,6 +365,7 @@ export class LiveCall implements WriteSink {
 	/** Whether the call's `run` is running; a write from it after that throws. */
 	open = true;
 	readonly #commit: Committer;
+	readonly #maxRecordBytes: number | undefined;
 	/** Absent for a delegate's call: its details stay in the delegate's conversation, which clients never see. */
 	readonly #reportDetails: ((details: { data: Record<string, JsonValue> }) => void) | undefined;
 	readonly #data: Record<string, JsonValue> = {};
@@ -344,9 +375,11 @@ export class LiveCall implements WriteSink {
 	constructor(
 		commit: Committer,
 		reportDetails: ((details: { data: Record<string, JsonValue> }) => void) | undefined,
+		maxRecordBytes?: number,
 	) {
 		this.#commit = commit;
 		this.#reportDetails = reportDetails;
+		this.#maxRecordBytes = maxRecordBytes;
 	}
 
 	writeState(name: string, resolve: StateResolver): void {
@@ -373,11 +406,12 @@ export class LiveCall implements WriteSink {
 		const settled = this.#tail.then(async () => {
 			if (this.state.length === 0) return;
 			let failure: { error: unknown } | undefined;
-			await this.#commit((tx) =>
-				writeEffects(this.state, tx, (error) => {
+			await this.#commit(async (tx) => {
+				await writeEffects(this.state, tx, (error) => {
 					failure ??= { error };
-				}),
-			);
+				});
+				await checkStateSize(tx, this.#maxRecordBytes);
+			});
 			if (failure) throw failure.error;
 		});
 		this.#tail = settled.catch(() => {});

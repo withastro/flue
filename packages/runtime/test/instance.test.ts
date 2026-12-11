@@ -23,7 +23,7 @@ import { conversationMessages } from '@flue/sdk';
 import * as v from 'valibot';
 import { afterEach, describe, expect, it } from 'vitest';
 import { z } from 'zod';
-import { InvalidRequestError } from '../src/errors.ts';
+import { InvalidRequestError, PayloadTooLargeError } from '../src/errors.ts';
 import { FlueInstance } from '../src/instance.ts';
 import {
 	useAgentFinish,
@@ -547,6 +547,34 @@ describe('FlueInstance submit()', () => {
 		);
 		await instance.read(second.submissionId);
 		expect(seen.at(-1)).toEqual({ order: 7 });
+		await instance.close();
+	});
+
+	it("rejects with PayloadTooLargeError and admits nothing when the message's record exceeds the storage's record limit", async () => {
+		createProvider();
+		faux.setResponses([fauxAssistantMessage('small one')]);
+		function Echo() {
+			useModel(model);
+			return 'Echo.';
+		}
+		const instance = await FlueInstance.open({
+			agent: Echo,
+			agentName: 'echo',
+			id: 'echo-limit',
+			storage: new MemoryStorage(),
+			maxRecordBytes: 10_000,
+		});
+
+		// 6,000 characters of text fit the limit once, but the entry stores the text twice.
+		const error = await instance
+			.submit({ kind: 'user', body: 'a'.repeat(6_000) })
+			.catch((caught: unknown) => caught);
+		expect(error).toBeInstanceOf(PayloadTooLargeError);
+		expect(error).toMatchObject({ status: 413, limit: 10_000 });
+		expect(instance.created).toBe(false);
+
+		const receipt = await instance.submit({ kind: 'user', body: 'small' });
+		expect((await instance.read(receipt.submissionId)).text).toBe('small one');
 		await instance.close();
 	});
 

@@ -14,7 +14,7 @@ import {
 import type { RenderHost } from './render.ts';
 import { requireAgentFrame } from './render.ts';
 import type { SandboxFactory } from './sandbox.ts';
-import { PointWrites, type StateWrite, writeEffects } from './state.ts';
+import { checkStateSize, PointWrites, type StateWrite, writeEffects } from './state.ts';
 import type {
 	AgentAppendMessage,
 	AgentDeclarations,
@@ -145,7 +145,7 @@ export interface EffectBatch {
 type HookHost = Pick<RenderHost, 'log' | 'hookSandbox'>;
 
 /** What a yield reads of the instance besides a point's: the run it answers, and the root it commits to. */
-type YieldHost = HookHost & Pick<RenderHost, 'harness' | 'root'>;
+type YieldHost = HookHost & Pick<RenderHost, 'harness' | 'root' | 'maxRecordBytes'>;
 
 /**
  * Run one lifecycle point's callbacks (`useAgentStart` or `useAgentFinish`)
@@ -254,8 +254,10 @@ async function commitYield(host: YieldHost, batch: EffectBatch, context: Context
 	};
 	const hasResponse = recorded !== undefined || hasData;
 	if (!hasResponse && batch.state.length === 0) return;
+	const writesState = batch.state.length > 0;
 	await host.root.commit(async (tx) => {
 		await writeEffects(batch.state, tx);
+		if (writesState) await checkStateSize(tx, host.maxRecordBytes);
 		if (hasResponse) await tx.appendEntry(FlueResponseEntry, host.root.id, { data: response });
 	}, context);
 }

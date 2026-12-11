@@ -216,13 +216,17 @@ export class InvalidJsonError extends FlueHttpError {
 	}
 }
 
-/** A request body over the limit the endpoint reads, rejected before it is buffered whole. */
+/**
+ * A request body over the limit the endpoint reads, rejected before it is
+ * buffered whole; or a delivery whose stored record would be over the
+ * storage's limit on one record, rejected before anything is stored.
+ */
 export class PayloadTooLargeError extends FlueHttpError {
-	constructor({ limit }: { limit: number }) {
+	constructor({ limit, details }: { limit: number; details?: string }) {
 		super({
 			type: 'payload_too_large',
 			message: 'Request body is too large.',
-			details: `The request body must be at most ${limit} bytes.`,
+			details: details ?? `The request body must be at most ${limit} bytes.`,
 			dev: '',
 			status: 413,
 			meta: { limit },
@@ -231,7 +235,7 @@ export class PayloadTooLargeError extends FlueHttpError {
 		this.limit = limit;
 	}
 
-	/** The largest body, in bytes, the endpoint reads. */
+	/** The largest body, or stored record, in bytes, the endpoint takes. */
 	readonly limit: number;
 }
 

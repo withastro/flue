@@ -57,6 +57,14 @@ export interface FlueDurableObjectIdentity {
 
 const contextStorage = new AsyncLocalStorage<CloudflareContext>();
 
+/**
+ * The largest record Flue lets Pi store in one Durable Object SQLite value.
+ * SQLite there refuses a value or row over 8 MiB (workerd's `MAX_ROW_LENGTH`,
+ * 8 MiB + 34 bytes), and Pi stores each entry and each document revision as
+ * one; the margin covers the record's envelope around what Flue measures.
+ */
+const MAX_RECORD_BYTES = 8 * 1024 * 1024 - 64 * 1024;
+
 export function runWithCloudflareContext<T>(ctx: CloudflareContext, fn: () => T): T {
 	return contextStorage.run(ctx, fn);
 }
@@ -365,6 +373,7 @@ export function createFlueAgentClass<Tracing>(
 						// Lifecycle startup opens Pi through PiHarness, which resumes Pi
 						// and schedules its wake from `pi.wake()`.
 						admission: (commit) => this.keepAliveWhile(commit),
+						maxRecordBytes: MAX_RECORD_BYTES,
 					});
 					// A closing Harness finishes before its storage opens again.
 					await this.#harnessClosing;

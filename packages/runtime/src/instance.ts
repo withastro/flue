@@ -36,6 +36,7 @@ import {
 	type FlueMessageData,
 	FlueMessageEntry,
 	FlueResponseEntry,
+	jsonByteLength,
 	newestDelivery,
 	renderSignal,
 	settledRunEntries,
@@ -49,6 +50,7 @@ import {
 	formatIssues,
 	InvalidRequestError,
 	McpConnectionError,
+	PayloadTooLargeError,
 	RuntimeUnavailableError,
 	SubmissionNotFoundError,
 } from './errors.ts';
@@ -61,7 +63,7 @@ import type { RenderedView, RenderHost } from './render.ts';
 import { report } from './report.ts';
 import { type SandboxFactory, SandboxSlot, sandboxAccessor } from './sandbox.ts';
 import type { StandardSchemaV1 } from './standard-schema.ts';
-import { writeEffects } from './state.ts';
+import { checkStateSize, writeEffects } from './state.ts';
 import type {
 	Agent,
 	DeliveredMessage,
@@ -95,6 +97,12 @@ interface FlueInstanceOptions {
 	admission?: <T>(commit: () => Promise<T>) => Promise<T>;
 	/** Pi's `onWake`, for a host that wakes the Harness itself when its tasks sleep. */
 	onWake?: HarnessOptions['onWake'];
+	/**
+	 * The largest record, in UTF-8 bytes, the host's storage takes in one
+	 * value; see {@link RenderHost.maxRecordBytes}. A delivery or a state
+	 * write that would store a larger one is refused before it commits.
+	 */
+	maxRecordBytes?: number;
 }
 
 /** `FlueInstance.open` options: the instance's storage joins the host options. */
@@ -195,6 +203,7 @@ export class FlueInstance implements RenderHost {
 	 */
 	readonly client: FlueClient;
 	readonly log: FlueLogger = consoleLogger;
+	readonly maxRecordBytes: number | undefined;
 	readonly #options: FlueInstanceOptions;
 	readonly #registry: FlueAgentRegistry;
 	readonly #doc: InstanceDocMirror;
@@ -229,6 +238,7 @@ export class FlueInstance implements RenderHost {
 		const { options, registry, sandbox } = init.setup;
 		this.agentName = options.agentName;
 		this.id = options.id;
+		this.maxRecordBytes = options.maxRecordBytes;
 		this.harness = init.harness;
 		this.root = init.root;
 		const surface = {
@@ -473,6 +483,28 @@ export class FlueInstance implements RenderHost {
 			requestId: inputRequestId,
 			entry: { kind: FlueMessageEntry.kind, data },
 		};
+		const limit = this.maxRecordBytes;
+		// The entry stores the message as the model reads it (`content`) and as delivered (`data`),
+		// so its text counts twice. A queued delivery stores the same two in Pi's inbox.
+		if (limit !== undefined && jsonByteLength({ content, data }) > limit) {
+			throw new PayloadTooLargeError({
+				limit,
+				details:
+					`The message is too large to store: its record must be at most ${limit} bytes, ` +
+					'and its text is stored twice in it (as delivered, and as the model reads it).',
+			});
+		}
+		if (
+			limit !== undefined &&
+			creation?.initialData !== undefined &&
+			jsonByteLength({ initialData: creation.initialData }) > limit
+		) {
+			throw new PayloadTooLargeError({
+				limit,
+				details: `The initialData is too large to store: the instance's state record must be at most ${limit} bytes.`,
+			});
+		}
+		const writesState = creation?.initialData !== undefined || batch.state.length > 0;
 		const commit = () =>
 			this.root.commit(async (tx) => {
 				// Read before the admission's first table write, as Pi requires. This check keeps the batch
@@ -483,6 +515,8 @@ export class FlueInstance implements RenderHost {
 				const submissionId = await this.root.admit(tx, draft);
 				if (creation) await recordCreation(tx, creation);
 				await writeEffects(batch.state, tx);
+				// Over the limit, the admission commits nothing: Pi rolls back a commit whose change throws.
+				if (writesState) await checkStateSize(tx, limit);
 				await configureFromRender(tx, this.root.id, rendered);
 				return submissionId;
 			}, context);

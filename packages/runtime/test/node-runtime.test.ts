@@ -677,6 +677,36 @@ describe('createAgentRouter()', () => {
 		expect(opens).not.toHaveBeenCalled();
 	});
 
+	it('admits a single attachment of the full image data limit and rejects one past it with 400 invalid_request', async () => {
+		const provider = createProvider();
+		faux.setResponses([fauxAssistantMessage('seen')]);
+		function Chat() {
+			useModel(model);
+			return '';
+		}
+		flue = await start({ agents: [Chat], providers: [provider], db: memory() });
+		const router = createAgentRouter(Chat);
+		const post = (id: string, data: string) =>
+			router.request(`/${id}`, {
+				method: 'POST',
+				headers: { 'content-type': 'application/json' },
+				body: JSON.stringify({
+					message: {
+						kind: 'user',
+						body: 'one screenshot',
+						attachments: [{ type: 'image', mimeType: 'image/png', data }],
+					},
+				}),
+			});
+
+		// 4,718,592 base64 characters is the documented limit on a message's image data.
+		const atLimit = await post('c1', `iVBORw0KGgo${'A'.repeat(4_718_592 - 11)}`);
+		expect(atLimit.status).toBe(202);
+		const overLimit = await post('c2', `iVBORw0KGgo${'A'.repeat(4_718_596 - 11)}`);
+		expect(overLimit.status).toBe(400);
+		expect(await overLimit.json()).toMatchObject({ error: { type: 'invalid_request' } });
+	});
+
 	it('responds 413 payload_too_large and opens no storage when the body exceeds the byte limit', async () => {
 		const provider = createProvider();
 		function Chat() {
