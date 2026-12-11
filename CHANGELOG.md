@@ -1,5 +1,12 @@
 # Changelog
 
+## 3.0.0-beta.4 - 2026-12-11
+
+### Fixes & Other Changes
+
+- **On Cloudflare, a message, `initialData`, or persistent state too large to store is refused before anything is saved, and the instance stays usable.** Durable Object SQLite stores at most 8 MiB in one value, and a larger record failed in storage: a 500 for the caller, or a lost `usePersistentState` write with the tool recovered as interrupted. Flue now refuses a record over 8,323,072 bytes first. A message (whose text is stored twice, so from about 4 MB of text) or `initialData` over the limit is `payload_too_large` (413); a state write that would take the instance's state over it fails the tool call or hook that made it, saving none of its writes. See [Limits](https://beta.flueframework.com/docs/reference/agent-behavior/#limits) (#984).
+- **Image attachments up to the documented 4,718,592 base64 characters are accepted.** The base64 check could overflow the stack on large images below that limit; an attachment over the limit is still `invalid_request` (400).
+
 ## 3.0.0-beta.3 - 2026-12-10
 
 ### New Features
