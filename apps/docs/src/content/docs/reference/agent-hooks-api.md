@@ -37,7 +37,7 @@ Call-site rules:
 - Hooks may only be called while the agent function renders: synchronously in its body, or in a [custom hook](#custom-hooks) it calls. Called anywhere else (tool `run` functions, lifecycle callbacks, module scope) every hook throws `[flue] <hook>() was called outside an agent function.`
 - A custom hook is a plain function; hooks it calls record exactly as if the agent body had called them directly.
 - The agent function must return a string or nothing, synchronously. A returned promise or any other value throws.
-- Renders are pure reads. The write functions hooks return (`usePersistentState` setters, `useDataWriter` writers, the `useDispatch` dispatcher) throw when called during a render; call them from tool `run` functions and lifecycle callbacks.
+- Renders are pure reads. The write functions hooks return (`usePersistentState` setters, `useDataWriter` writers, the `useDispatch` dispatcher) throw when called during a render. Setters and writers work only inside a tool's `run` and inside `useAgentStart` and `useAgentFinish` callbacks (see [`useDataWriter()`](#usedatawriter)); the dispatcher's rules are under [`useDispatch()`](#usedispatch).
 - Within one render, duplicate names throw: tool names across the agent's tools (see [`useTool()`](#usetool)), extension names, MCP server names, skill names, subagent names, state names, and data-part names. `useModel` and `useSandbox` throw when called twice.
 - The runtime also renders when an instance opens, before any interrupted work resumes. If that render throws on an instance with interrupted work, the instance does not open: every request to it fails with a 500 `agent_render_failed`, and nothing resumes until the agent renders again.
 - A render that throws while the instance admits a message rejects the delivery with a 500 `agent_render_failed`. A render that throws after an input change keeps the last successful render in effect and reports the error through the instance's error reporter (`console.error` by default). The runtime renders again at the next input change.
@@ -48,14 +48,15 @@ Every hook may be called conditionally. Each model request uses the tools, exten
 Root and subagent renders:
 
 - A delegate's agent function renders in a **subagent frame**, together with every render of the root agent. `useTool`, `useSkill`, `useInstruction`, `useModel`, nested `useSubagent`, and custom hooks compose as usual there.
-- `useSandbox`, `useExtension`, `useMcpConnection`, `usePersistentState`, `useDataWriter`, `useDispatch`, `useInitialData`, and the four lifecycle hooks throw in a subagent render. `useDelivery()` throws, because a subagent render has no delivery.
+- `useSandbox`, `useExtension`, `useMcpConnection`, `usePersistentState`, `useDataWriter`, `useDispatch`, `useInitialData`, the lifecycle hooks, and the response hooks throw in a subagent render. `useDelivery()` throws, because a subagent render has no delivery.
 
-The four **lifecycle hooks** run callbacks at two points:
+The **lifecycle hooks** (`useAgentStart`, `useAgentFinish`) and the **response hooks** (`useResponseStart`, `useResponseFinish`) run callbacks at two points:
 
 - When a message is delivered: `useAgentStart` callbacks, then `useResponseStart` callbacks, both during admission and before the message enters the transcript. A throw from either rejects the delivery.
 - When the model yields a final answer (an assistant message with no tool calls): `useAgentFinish` callbacks, then `useResponseFinish` callbacks. Both run inside Pi's `onYield` hook at every yield, including one that `useAgentFinish` continues, so a throw is reported to [`onReport()`](/docs/reference/agent-api/#onreport) and the answer settles plain, without a continuation or metadata.
 - Callbacks run in declaration order, one at a time. `useAgentStart` and `useAgentFinish` are awaited and may be async; `useResponseStart` and `useResponseFinish` are synchronous, and a returned promise throws.
-- Each point commits its effects all together or not at all. The state writes, data parts, appended signals, and metadata of every callback at a point commit once all of them return; a throw from any callback at that point, start or finish hook alike, discards all of them.
+- Each point commits its effects all together or not at all. The state writes, data parts, and appended signals of its lifecycle callbacks and the metadata its response hooks return commit once all of them return; a throw from any callback at that point, start or finish hook alike, discards all of them.
+- Response hooks only return metadata: a state setter or data writer called in a `useResponseStart` or `useResponseFinish` callback throws.
 - Callbacks are not durable. A crash before a point's commit loses its effects, and a callback's external side effects are not deduplicated.
 - Callbacks have no durable identity: each point runs the callbacks the current render declares, so they may be declared conditionally, reordered, or added and removed across deploys.
 
@@ -273,9 +274,9 @@ Durable per-instance state, stored in the `values` of the instance's `flue.insta
 - The updater form runs when the write commits: `previous` is the committed value with the earlier writes applied, or `defaultValue` before the first write. Updaters from parallel tool calls compose. An updater that throws or returns a non-JSON value fails its write, and the tool call or lifecycle point that made it fails with that error. Any function argument is treated as an updater.
 - Writing a value structurally equal to the committed one is a no-op.
 - A write made inside a tool's `run` commits with that call when `run` returns or throws, in write order, including in a subagent's tool that captured the setter. An aborted call's writes commit too, once its `run` settles. Every write is committed before the commit that records the tool's result, and a write made before a replay-safe tool's `memo` store is committed before the memo, so a rerun that skips the memoized work keeps it. Writes made after the last `memo` store are lost when the call settles as interrupted after a crash. A running call's writes are not visible to renders or to other tool calls until they commit.
-- Lifecycle callbacks' writes commit once every callback of that point returns; a throw at that point commits none of them.
+- Writes from `useAgentStart` and `useAgentFinish` callbacks commit once every callback of that point returns; a throw at that point commits none of them.
 - Writes never post a message or start a model request. A committed write marks the agent for a render, which runs at the next task phase and reads it.
-- The setter throws during render, and when called outside a tool's `run` and outside a lifecycle callback of its render, for example after its tool returned.
+- The setter works only inside a tool's `run` and inside a `useAgentStart` or `useAgentFinish` callback of its render, until that `run` or the point's callbacks settle. It throws everywhere else: during render, in a `useResponseStart` or `useResponseFinish` callback, in code that runs while the agent's own model request is in progress (such as in a provider serving it), and after its tool returned.
 - `name` must be a non-empty string. Declaring the same name twice in one render throws. Subagent renders throw.
 - The type parameter is compile-time only; nothing validates persisted values.
 
@@ -346,8 +347,10 @@ Declare a named data part and get a write-only function for it. The name is the 
 - Values must be JSON: plain objects, arrays, strings, finite numbers, booleans, and null. A write of `undefined`, a `Date`, a class instance, or `NaN` throws.
 - Parts written by a delivered message's [`useAgentStart()`](#useagentstart) callbacks belong to the run it starts or joins.
 - A write made inside a tool's `run` sets the tool call's Pi `details` to `{ data: { [name]: latest } }`, holding the latest value of every name the call wrote. Pi commits details while the call runs, throttled, so clients see progress before the call finishes, and the call's `pi.tool-result` entry carries the final values. A call that throws keeps every value it wrote. A call that is aborted or interrupted by a crash keeps the values committed before it ended. A replay-safe tool that runs again on recovery reports from scratch: the rerun's writes replace the interrupted attempt's.
-- Writes from lifecycle callbacks commit once every callback of that point returns; a throw at that point commits none of them. `useAgentStart()` writes travel in the delivered message's `flue.message` entry; `useAgentFinish()` writes travel in the `flue.response` entry of the answer they ran for, as `data`, an object holding each name's latest value.
-- The writer throws during render, when called outside a tool's `run` and outside a lifecycle callback of its render, and inside a delegate's tool call, whose details stay in the delegate's conversation. The hook throws in subagent renders.
+- Writes from `useAgentStart` and `useAgentFinish` callbacks commit once every callback of that point returns; a throw at that point commits none of them. `useAgentStart()` writes travel in the delivered message's `flue.message` entry; `useAgentFinish()` writes travel in the `flue.response` entry of the answer they ran for, as `data`, an object holding each name's latest value.
+- The writer works only inside a tool's `run` and inside a `useAgentStart` or `useAgentFinish` callback of its render, until that `run` or the point's callbacks settle. It throws everywhere else: during render; in a `useResponseStart` or `useResponseFinish` callback, which only returns metadata (a throw in `useResponseStart` rejects the delivery); in code that runs while the agent's own model request is in progress, such as in a provider serving it; after its tool returned; and inside a delegate's tool call, whose details stay in the delegate's conversation. The hook throws in subagent renders.
+- A model call made inside a tool's `run` or a `useAgentStart` or `useAgentFinish` callback, such as `harness.prompt()` in a harness tool, runs within that `run` or callback, so writes from it work.
+- A provider can show that the agent's model request is waiting through Pi's live generation state, the `generation` field of the `pi.live` document, which clients see live and when they connect mid-wait. A response with `stopReason: 'deferred'` and a `DeferredHandle`, from a provider that implements `fetchDeferred`, sets `generation.deferred` to `{ pollAt }` while Pi polls; it carries no text of the provider's. A retryable error sets `generation.retry` to `{ at, error }` with the provider's error text, but ends the attempt, counts against [`retry`](#conversationretrypolicy), and leaves the error answer in the transcript.
 - Parts reach clients in the conversation view, placed per run by [`conversationMessages()`](/docs/sdk/conversation-messages/#dataconversationmessage), and as the latest value by name across the run on [`AgentReply.data`](/docs/reference/agent-api/#agentreply), the reply body of [`GET /:id/submissions/:submissionId`](/docs/reference/http-protocol/#get-idsubmissionssubmissionid).
 
 ## `useAgentStart()`
@@ -436,6 +439,7 @@ Record response metadata for a delivered message. Callbacks run synchronously du
 - When a message is steered into a running response, its start metadata merges into that response's metadata after the earlier inputs', so its keys win.
 - Returns compose by deep merge: plain objects merge recursively, later keys win, `undefined` values are skipped, and the keys `__proto__`, `constructor`, and `prototype` are dropped. Returning `undefined` or `null` contributes nothing.
 - A returned promise, array, or non-object throws. A throw rejects the delivery.
+- State setters and data writers throw in the callback.
 - The model never sees response metadata, and recording it does not trigger a render.
 - Clients read the metadata on the response's final answer, [`AssistantConversationMessage.metadata`](/docs/sdk/conversation-messages/#assistantconversationmessage), and in the reply's `metadata`. A response that fails before yielding an answer carries no metadata.
 - Throws in subagent renders.
@@ -459,6 +463,7 @@ Record response metadata when the model yields an answer. Callbacks run synchron
 - `ctx.metadata` starts as the `useResponseStart` metadata of the run's inputs, deep-merged in input order, and accumulates earlier callbacks' contributions. A message steered into a running response is one of the run's inputs, so its start metadata joins the response it is answered in, and its keys win over the earlier inputs'.
 - `ctx.response` is the same view as `useAgentFinish`'s, with the yielded answer last.
 - The return and merge rules match [`useResponseStart()`](#useresponsestart). A throw, or a returned promise, array, or non-object, is reported to [`onReport()`](/docs/reference/agent-api/#onreport) and the answer settles without metadata, and without the yield's `useAgentFinish` state writes, data parts, and appended signals.
+- State setters and data writers throw in the callback.
 - Clients read the metadata on the response's final answer, [`AssistantConversationMessage.metadata`](/docs/sdk/conversation-messages/#assistantconversationmessage), and in the reply's `metadata`. A response that fails before yielding an answer carries no metadata.
 - Throws in subagent renders.
 

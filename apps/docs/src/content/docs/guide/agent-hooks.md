@@ -319,6 +319,8 @@ export function OrderAssistant() {
 
 Writes made during a tool call are saved as the tool runs, so a long tool can report progress while it works, and every write is saved before the tool's result. The name identifies one part of the run answering the message, separate from the text the model wrote: the first write places it, later writes update it in place, and the reply for the message holds each part's latest value by name. The optional `schema` validates every write.
 
+Call a writer inside a tool's `run` or a `useAgentStart` or `useAgentFinish` callback. Anywhere else it throws: in `useResponseStart` and `useResponseFinish` callbacks, which only return metadata, and in code that runs while the agent's own model request is in progress, such as a provider serving it while it waits for capacity.
+
 On the client, data parts appear in the conversation's messages with `type: 'data'`. With [`@flue/react`](/docs/guide/react/), rendering them is one branch in your message loop:
 
 ```tsx title="src/components/order-chat.tsx"
