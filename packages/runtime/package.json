@@ -56,11 +56,11 @@
 		"test:watch": "vitest"
 	},
 	"dependencies": {
-		"@earendil-works/chord": "1.8.0",
-		"@earendil-works/pi-ai": "1.8.0",
-		"@earendil-works/pi-durable": "1.8.0",
-		"@earendil-works/pi-mcp": "1.8.0",
-		"@earendil-works/pi-schema": "1.8.0",
+		"@earendil-works/chord": "1.10.0",
+		"@earendil-works/pi-ai": "1.10.0",
+		"@earendil-works/pi-durable": "1.10.0",
+		"@earendil-works/pi-mcp": "1.10.0",
+		"@earendil-works/pi-schema": "1.10.0",
 		"@flue/sdk": "workspace:*",
 		"@hono/node-server": "^2.1.5",
 		"@valibot/to-json-schema": "^1.8.0",

@@ -4,8 +4,8 @@
 	"type": "module",
 	"dependencies": {
 		"@daytona/sdk": "^2.0.0",
-		"@earendil-works/chord": "^1.8.0",
-		"@earendil-works/pi-ai": "^1.8.0",
+		"@earendil-works/chord": "^1.10.0",
+		"@earendil-works/pi-ai": "^1.10.0",
 		"@flue/runtime": "workspace:*",
 		"hono": "^4.13.13",
 		"just-bash": "^3.6.0",

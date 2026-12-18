@@ -324,11 +324,11 @@ export default defineConfig({
 
 The OTLP binding has no local simulator, so `vite dev` sends no traces unless you declare it with `bindings.otlp({ dev: { remote: true } })` or use another exporter locally.
 
-Flue passes `piHarness.tracing` unchanged to the `PiHarness` of every agent class in the Worker, and opens Pi through the harness's `instrument()`, which adds tracing to Pi's options. Spans name each agent by its identity, the exported function's name or its `agentName` static, as in `invoke_agent TriageAgent`. Flue doesn't check or default the tracing options: the options, their defaults, and what the spans record are the Agents SDK's, and may change with it. `exporter` is required: an OTLP binding of your Worker (`env.OTLP` above), or anything with its `ingest()`. Messages, tool arguments, and other content are left out of spans unless you turn them on. Without a `piHarness` export, nothing is traced.
+Flue passes `piHarness.tracing` unchanged to the `PiHarness` of every agent class in the Worker, and opens Pi through the harness's `instrument()`, which adds tracing to Pi's options. Spans name each agent by its identity, the exported function's name or its `agentName` static, as in `invoke_agent TriageAgent`. Flue doesn't check or default the tracing options: the options, their defaults, and what the spans record are the Agents SDK's, and may change with it. `exporter` is required: an OTLP binding of your Worker (`env.OTLP` above), or anything with its `ingest()`. Spans record content by default: model input and output messages, system instructions, tool definitions, tool call arguments and results, and error text. To leave it out, add `content: false` to `tracing` (`{ exporter: env.OTLP, content: false }`), and turn single kinds back on, such as `messages: true`, if you want them. Without a `piHarness` export, nothing is traced.
 
-Flue doesn't type-check the `piHarness` export. To have TypeScript check it against the SDK, add `agents` as a dependency of your app, in the range `@flue/vite` uses (`^0.35.0`), then `import type { PiHarnessTracing } from 'agents/harness/pi'` and end the export with `satisfies { tracing: PiHarnessTracing }`.
+Flue doesn't type-check the `piHarness` export. To have TypeScript check it against the SDK, add `agents` as a dependency of your app, in the range `@flue/vite` uses (`^0.37.1`), then `import type { PiHarnessTracing } from 'agents/harness/pi'` and end the export with `satisfies { tracing: PiHarnessTracing }`.
 
-For every option, see "Trace runs" in `docs/harnesses/pi.md` and "Pi tracing" in `docs/observability.md`, both shipped in the [`agents`](https://www.npmjs.com/package/agents) package (0.35 or later).
+For every option, see "Trace runs" in `docs/harnesses/pi.md` and "Pi tracing" in `docs/observability.md`, both shipped in the [`agents`](https://www.npmjs.com/package/agents) package (0.37 or later).
 
 ## Reference
 

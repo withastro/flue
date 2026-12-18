@@ -214,7 +214,7 @@ you built.
   unusual.
 - **Dependencies.** `db.ts` imports from `@earendil-works/pi-durable`, which
   the project must list itself: add it at the exact version `@flue/runtime`
-  resolves (read `node_modules/@flue/runtime/package.json`; currently `1.8.0`),
+  resolves (read `node_modules/@flue/runtime/package.json`; currently `1.10.0`),
   plus the backend's driver. Import only from `@flue/runtime` and the
   published `@earendil-works/pi-durable` subpaths; never from
   `@flue/runtime/internal`.

@@ -247,7 +247,7 @@ export type AgentHostClass = new (
 ) => AgentHost;
 
 /** The `agents` release the generated class is built against. */
-const AGENTS_VERSION = '0.33';
+const AGENTS_VERSION = '0.37';
 
 /** The `Agent` methods the generated class overrides or calls. */
 const AGENT_METHODS = ['fetch', 'alarm', 'onBeforeSubAgent', 'keepAliveWhile'] as const;

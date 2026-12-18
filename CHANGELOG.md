@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixes & Other Changes
+
+- **Cloudflare agents run on the Agents SDK 0.37 (`agents` `^0.37.1` in `@flue/vite`), and Flue moves to Pi 1.10.0.** A project could not add a newer `agents` itself: from 0.36 the SDK needs Pi 1.9 or 1.10, and Flue pinned Pi 1.8.0. With 0.37, Pi tracing records content by default: when you export `piHarness` with `tracing`, spans now carry messages, system instructions, tool definitions, tool call arguments and results, and error text. To keep them out as before, add `content: false` to `tracing` (`{ exporter: env.OTLP, content: false }`). See [Trace agent runs](https://beta.flueframework.com/docs/guide/cloudflare-target/#trace-agent-runs) (#993).
+- **The Pi upgrade is one-way for saved state.** Pi 1.10.0 migrates conversations and tasks saved by Pi 1.8.0 forward when it opens them, but Pi does not support opening state written by a newer release with an older one. Once you deploy this release, rolling back to a Flue release on Pi 1.8.0 is not supported.
+- Updated Pi to 1.10.0.
+
 ## 3.0.0-beta.4 - 2026-12-11
 
 ### Fixes & Other Changes
