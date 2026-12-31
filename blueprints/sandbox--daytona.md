@@ -1,7 +1,7 @@
 ---
 {
   "kind": "sandbox",
-  "version": 3,
+  "version": 4,
   "website": "https://daytona.io",
   "aliases": ["@daytona/sdk"]
 }
@@ -40,7 +40,7 @@ Write this file verbatim. Do not "improve" it — it conforms to the published
 `SandboxDriver` contract.
 
 ```ts
-// flue-blueprint: sandbox/daytona@3
+// flue-blueprint: sandbox/daytona@4
 /**
  * Daytona adapter for Flue.
  *
@@ -63,7 +63,20 @@ Write this file verbatim. Do not "improve" it — it conforms to the published
  *     async createSandbox(options) {
  *       const client = new Daytona({ apiKey: process.env.DAYTONA_API_KEY });
  *       // Daytona gives up on a create it cannot place within two minutes.
- *       const sandbox = await client.v2.create({ createTimeoutSeconds: 120, waitSeconds: 130 });
+ *       // Its default lifetime deletes a sandbox about five minutes after it
+ *       // starts, busy or not: pause it when idle and delete it after a day.
+ *       const sandbox = await client.v2.create({
+ *         createTimeoutSeconds: 120,
+ *         waitSeconds: 130,
+ *         persistent: true,
+ *         lifecyclePolicy: {
+ *           idleExpirySeconds: 900,
+ *           onIdleTimeout: 'pause',
+ *           wakeOnRequest: true,
+ *           timeoutSeconds: 86_400,
+ *           onTimeout: 'delete',
+ *         },
+ *       });
  *       try {
  *         if (sandbox.state !== 'started') await sandbox.wait();
  *         return await daytona(sandbox).createSandbox(options);
@@ -349,7 +362,23 @@ export function Assistant() {
 			// Daytona can queue a create until it has capacity. Have it give up on
 			// a create it cannot place within two minutes, and wait a little
 			// longer than that so the SDK reports Daytona's answer.
-			const sandbox = await client.v2.create({ createTimeoutSeconds: 120, waitSeconds: 130 });
+			// Flue keeps this one sandbox for the whole agent instance, but
+			// Daytona's default lifetime deletes a sandbox about five minutes
+			// after it starts, busy or not. Set the lifetime explicitly: pause the
+			// sandbox after 15 idle minutes (the next command wakes it), and delete
+			// it a day after it last started or woke.
+			const sandbox = await client.v2.create({
+				createTimeoutSeconds: 120,
+				waitSeconds: 130,
+				persistent: true,
+				lifecyclePolicy: {
+					idleExpirySeconds: 900,
+					onIdleTimeout: 'pause',
+					wakeOnRequest: true,
+					timeoutSeconds: 86_400,
+					onTimeout: 'delete',
+				},
+			});
 			try {
 				if (sandbox.state !== 'started') await sandbox.wait();
 				return await daytona(sandbox).createSandbox(options);
@@ -364,6 +393,24 @@ export function Assistant() {
 	return 'You are a helpful assistant with a full sandbox.';
 }
 ```
+
+Without a `lifecyclePolicy`, the sandbox gets Daytona's default lifetime
+(unless the Daytona project's lifecycle defaults set another): Daytona
+deletes it about five minutes after it starts, even while a command is
+running, and Flue keeps using the deleted sandbox until the agent instance
+closes. The policy above keeps it while the agent works and pauses it in
+between.
+`persistent: true` lets Daytona pause an idle sandbox, keeping its files,
+and `wakeOnRequest: true` resumes it on the agent's next command. A command
+that arrives while Daytona is still pausing the sandbox, or while it takes
+more than about a minute to wake it, may fail; sending it again should
+work. Daytona cannot pause a sandbox that has volumes attached. Daytona caps
+`timeoutSeconds`: if it rejects the create as out of range, lower it.
+
+To delete an idle sandbox instead of pausing it, leave out `persistent` and
+`wakeOnRequest` and use `onIdleTimeout: 'delete'`. Nothing is kept then:
+Flue does not create a new sandbox for an agent instance that is still open,
+so the agent's later commands fail until the instance is reopened.
 
 `client.v2.create(image, options)` takes a registered image name or `img_…`
 id, not a registry reference: register a registry image first with
@@ -590,4 +637,70 @@ The death detector no longer reports a `stopped` sandbox with `startPending` as 
  		},
  	}), []);
  	return 'You are a helpful assistant with a full sandbox.';
+```
+
+### Version 4 — 2026-12-31
+
+The agent wiring created the sandbox without a lifecycle policy, so it got Daytona's default lifetime: unless the Daytona project's lifecycle defaults set another, Daytona deletes the sandbox about five minutes after it starts, even mid-command, and Flue keeps using the deleted sandbox until the agent instance closes. The wiring now creates a persistent sandbox with an explicit lifetime: Daytona pauses it after 15 idle minutes, the agent's next command wakes it (`wakeOnRequest`), and Daytona deletes it a day after it last started or woke. Apply the wiring change to every agent that creates a Daytona sandbox (the path below is the wiring section's example). The options need `@daytona/sdk` 2.20 or later, which Version 3 already requires.
+
+A command that arrives while Daytona is still pausing the sandbox, or while it takes more than about a minute to wake it, may fail; sending it again should work. Daytona cannot pause a sandbox with volumes attached. To delete an idle sandbox instead of pausing it, leave out `persistent` and `wakeOnRequest` and use `onIdleTimeout: 'delete'`. Nothing is kept then, and the agent's later commands fail until the instance is reopened.
+
+```diff
+--- a/src/sandboxes/daytona.ts
++++ b/src/sandboxes/daytona.ts
+@@ -1,4 +1,4 @@
+-// flue-blueprint: sandbox/daytona@3
++// flue-blueprint: sandbox/daytona@4
+ /**
+  * Daytona adapter for Flue.
+  *
+@@ -21,7 +21,20 @@
+  *     async createSandbox(options) {
+  *       const client = new Daytona({ apiKey: process.env.DAYTONA_API_KEY });
+  *       // Daytona gives up on a create it cannot place within two minutes.
+- *       const sandbox = await client.v2.create({ createTimeoutSeconds: 120, waitSeconds: 130 });
++ *       // Its default lifetime deletes a sandbox about five minutes after it
++ *       // starts, busy or not: pause it when idle and delete it after a day.
++ *       const sandbox = await client.v2.create({
++ *         createTimeoutSeconds: 120,
++ *         waitSeconds: 130,
++ *         persistent: true,
++ *         lifecyclePolicy: {
++ *           idleExpirySeconds: 900,
++ *           onIdleTimeout: 'pause',
++ *           wakeOnRequest: true,
++ *           timeoutSeconds: 86_400,
++ *           onTimeout: 'delete',
++ *         },
++ *       });
+  *       try {
+  *         if (sandbox.state !== 'started') await sandbox.wait();
+  *         return await daytona(sandbox).createSandbox(options);
+--- a/src/agents/assistant.ts
++++ b/src/agents/assistant.ts
+@@ -14,7 +14,23 @@
+ 			// Daytona can queue a create until it has capacity. Have it give up on
+ 			// a create it cannot place within two minutes, and wait a little
+ 			// longer than that so the SDK reports Daytona's answer.
+-			const sandbox = await client.v2.create({ createTimeoutSeconds: 120, waitSeconds: 130 });
++			// Flue keeps this one sandbox for the whole agent instance, but
++			// Daytona's default lifetime deletes a sandbox about five minutes
++			// after it starts, busy or not. Set the lifetime explicitly: pause the
++			// sandbox after 15 idle minutes (the next command wakes it), and delete
++			// it a day after it last started or woke.
++			const sandbox = await client.v2.create({
++				createTimeoutSeconds: 120,
++				waitSeconds: 130,
++				persistent: true,
++				lifecyclePolicy: {
++					idleExpirySeconds: 900,
++					onIdleTimeout: 'pause',
++					wakeOnRequest: true,
++					timeoutSeconds: 86_400,
++					onTimeout: 'delete',
++				},
++			});
+ 			try {
+ 				if (sandbox.state !== 'started') await sandbox.wait();
+ 				return await daytona(sandbox).createSandbox(options);
 ```
