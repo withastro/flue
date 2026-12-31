@@ -4,7 +4,7 @@ description: Connect a Flue agent to an application-owned Daytona sandbox.
 lastReviewedAt: 2026-11-18
 ---
 
-The Daytona adapter adapts an already-initialized Daytona v2 sandbox from `@daytona/sdk` 2.x into Flue's sandbox interface. Use it when a Node-hosted application needs a provider-managed Linux environment with filesystem and shell operations.
+The Daytona adapter adapts an already-initialized Daytona v2 sandbox from `@daytona/sdk` 2.20 or later into Flue's sandbox interface. Use it when a Node-hosted application needs a provider-managed Linux environment with filesystem and shell operations.
 
 ## Quickstart
 
@@ -16,10 +16,10 @@ flue add sandbox daytona
 
 ## Overview
 
-The blueprint installs `@daytona/sdk` 2.x when needed and creates `sandboxes/daytona.ts` in your source-root. That file adapts a Daytona sandbox that your application has already created; it does not choose its image, identity, retention, or cleanup policy.
+The blueprint installs `@daytona/sdk` 2.20 or later when needed and creates `sandboxes/daytona.ts` in your source-root. That file adapts a Daytona sandbox that your application has already created; it does not choose its image, identity, retention, or cleanup policy.
 
 ```ts title="<source-root>/sandboxes/daytona.ts (abridged)"
-// flue-blueprint: sandbox/daytona@2
+// flue-blueprint: sandbox/daytona@3
 import { sandboxFromDriver } from '@flue/runtime';
 import type { SandboxDriver, SandboxFactory, ExecutionEnv, FileStat } from '@flue/runtime';
 import type { Sandbox as DaytonaSandbox } from '@daytona/sdk/v2';
@@ -53,10 +53,10 @@ Pass an initialized Daytona v2 `Sandbox` to `daytona(...)`, then return the fact
 | ----------------- | -------------------------------------------------- |
 | `DAYTONA_API_KEY` | **Required** — Authenticates with the Daytona API. |
 
-| Requirement                 | Purpose                                                                                         |
-| --------------------------- | ----------------------------------------------------------------------------------------------- |
-| `@daytona/sdk` 2.x package  | **Required** — Creates the Daytona sandbox adapted by Flue.                                     |
-| Application-owned lifecycle | **Required** — Creates, retains, and deletes the sandbox, then passes it to `daytona(sandbox)`. |
+| Requirement                  | Purpose                                                                                         |
+| ---------------------------- | ----------------------------------------------------------------------------------------------- |
+| `@daytona/sdk` 2.20+ package | **Required** — Creates the Daytona sandbox adapted by Flue.                                     |
+| Application-owned lifecycle  | **Required** — Creates, retains, and deletes the sandbox, then passes it to `daytona(sandbox)`. |
 
 The generated adapter expects your application to create and own the Daytona sandbox. It does not decide sandbox identity, retention, or cleanup for you.
 
@@ -75,9 +75,19 @@ export function Assistant() {
       // the Daytona sandbox is created on first use, not on every render.
       async createSandbox(options) {
         const client = new Daytona({ apiKey: process.env.DAYTONA_API_KEY });
-        const sandbox = await client.v2.create();
-        if (sandbox.state !== 'started') await sandbox.wait();
-        return daytona(sandbox).createSandbox(options);
+        // Daytona can queue a create until it has capacity. Have it give up on
+        // a create it cannot place within two minutes, and wait a little
+        // longer than that so the SDK reports Daytona's answer.
+        const sandbox = await client.v2.create({ createTimeoutSeconds: 120, waitSeconds: 130 });
+        try {
+          if (sandbox.state !== 'started') await sandbox.wait();
+          return await daytona(sandbox).createSandbox(options);
+        } catch (error) {
+          // Flue calls `createSandbox()` again on the next use: delete this
+          // sandbox so a failed attempt leaves nothing queued or running.
+          await sandbox.delete().catch(() => {});
+          throw error;
+        }
       },
     }),
     [],

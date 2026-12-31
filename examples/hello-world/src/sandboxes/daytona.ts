@@ -19,9 +19,16 @@
  * const daytonaSandbox: SandboxFactory = {
  *   async createSandbox(options) {
  *     const client = new Daytona({ apiKey: process.env.DAYTONA_API_KEY });
- *     const sandbox = await client.v2.create();
- *     if (sandbox.state !== 'started') await sandbox.wait();
- *     return daytona(sandbox).createSandbox(options);
+ *     // Daytona gives up on a create it cannot place within two minutes.
+ *     const sandbox = await client.v2.create({ createTimeoutSeconds: 120, waitSeconds: 130 });
+ *     try {
+ *       if (sandbox.state !== 'started') await sandbox.wait();
+ *       return await daytona(sandbox).createSandbox(options);
+ *     } catch (error) {
+ *       // A failed attempt leaves nothing queued or running.
+ *       await sandbox.delete().catch(() => {});
+ *       throw error;
+ *     }
  *   },
  * };
  *

@@ -1,7 +1,7 @@
 ---
 {
   "kind": "sandbox",
-  "version": 2,
+  "version": 3,
   "website": "https://daytona.io",
   "aliases": ["@daytona/sdk"]
 }
@@ -20,7 +20,7 @@ Wraps an already-initialized Daytona v2 sandbox (created with the user's own
 interface. The user owns the Daytona client lifecycle; this adapter just
 adapts the sandbox.
 
-This adapter targets `@daytona/sdk` 2.x and the Daytona v2 platform
+This adapter targets `@daytona/sdk` 2.20 or later and the Daytona v2 platform
 (`daytona.v2`). It does not support the 0.x SDK or the `daytona.v0`
 namespace: their sandbox, process, and filesystem APIs are different.
 
@@ -40,7 +40,7 @@ Write this file verbatim. Do not "improve" it — it conforms to the published
 `SandboxDriver` contract.
 
 ```ts
-// flue-blueprint: sandbox/daytona@2
+// flue-blueprint: sandbox/daytona@3
 /**
  * Daytona adapter for Flue.
  *
@@ -62,9 +62,16 @@ Write this file verbatim. Do not "improve" it — it conforms to the published
  *     // the Daytona sandbox is created on first use, not on every render.
  *     async createSandbox(options) {
  *       const client = new Daytona({ apiKey: process.env.DAYTONA_API_KEY });
- *       const sandbox = await client.v2.create();
- *       if (sandbox.state !== 'started') await sandbox.wait();
- *       return daytona(sandbox).createSandbox(options);
+ *       // Daytona gives up on a create it cannot place within two minutes.
+ *       const sandbox = await client.v2.create({ createTimeoutSeconds: 120, waitSeconds: 130 });
+ *       try {
+ *         if (sandbox.state !== 'started') await sandbox.wait();
+ *         return await daytona(sandbox).createSandbox(options);
+ *       } catch (error) {
+ *         // A failed attempt leaves nothing queued or running.
+ *         await sandbox.delete().catch(() => {});
+ *         throw error;
+ *       }
  *     },
  *   }), []);
  *   return 'You are a helpful assistant with a full sandbox.';
@@ -86,7 +93,9 @@ const PROBE_SILENCE_MS = 10_000;
  * else — transitional states (`starting`, `stopping`, `destroying`, …),
  * `paused`, `unknown`, and any state added in future SDK versions — counts
  * as alive, so a legitimately slow command on a healthy sandbox is never
- * interrupted.
+ * interrupted. A `stopped` sandbox with `startPending` is alive too: it has
+ * accepted a start that has not reached `started` yet (it may be waiting for
+ * capacity).
  */
 const DEAD_STATES: ReadonlySet<string> = new Set(['destroyed', 'stopped', 'error']);
 
@@ -138,7 +147,8 @@ function raceSandboxDeath<T>(
 				() => {
 					if (settled) return;
 					clearTimeout(silenceTimer);
-					if (DEAD_STATES.has(sandbox.state)) {
+					const waitingToStart = sandbox.state === 'stopped' && sandbox.startPending;
+					if (DEAD_STATES.has(sandbox.state) && !waitingToStart) {
 						settle(() => reject(new SandboxDiedError({ operation, reason: 'stopped' })));
 					} else {
 						pollTimer = setTimeout(probe, STATE_POLL_MS);
@@ -287,13 +297,15 @@ export function daytona(sandbox: DaytonaSandbox): SandboxFactory {
 
 ## Required dependencies
 
-This adapter imports from `@daytona/sdk` 2.x, so the user's project needs to
+This adapter imports from `@daytona/sdk` 2.20 or later (it reads
+`sandbox.startPending`, added in 2.20.0), so the user's project needs to
 depend on it directly. If their `package.json` does not already list it, add
-it. If it lists a 0.x version, upgrade it to 2.x and migrate the code that
-creates the sandbox (`client.create()` becomes `client.v2.create()`):
+it. If it lists an older 2.x version, raise it to `^2.20.0`. If it lists a
+0.x version, upgrade it and migrate the code that creates the sandbox
+(`client.create()` becomes `client.v2.create()`):
 
 ```bash
-npm install @daytona/sdk@^2.0.0
+npm install @daytona/sdk@^2.20.0
 ```
 
 (Use the user's package manager — `pnpm add`, `yarn add`, etc. if their
@@ -334,9 +346,19 @@ export function Assistant() {
 		async createSandbox(options) {
 			const client = new Daytona({ apiKey: process.env.DAYTONA_API_KEY });
 			// Without an image, Daytona boots its platform default Linux image.
-			const sandbox = await client.v2.create();
-			if (sandbox.state !== 'started') await sandbox.wait();
-			return daytona(sandbox).createSandbox(options);
+			// Daytona can queue a create until it has capacity. Have it give up on
+			// a create it cannot place within two minutes, and wait a little
+			// longer than that so the SDK reports Daytona's answer.
+			const sandbox = await client.v2.create({ createTimeoutSeconds: 120, waitSeconds: 130 });
+			try {
+				if (sandbox.state !== 'started') await sandbox.wait();
+				return await daytona(sandbox).createSandbox(options);
+			} catch (error) {
+				// Flue calls `createSandbox()` again on the next use: delete this
+				// sandbox so a failed attempt leaves nothing queued or running.
+				await sandbox.delete().catch(() => {});
+				throw error;
+			}
 		},
 	}), []);
 	return 'You are a helpful assistant with a full sandbox.';
@@ -359,7 +381,7 @@ an HTTP endpoint — `flue run` and `dispatch()` work without a mount.
    confirm the new file has no errors.
 2. Confirm the import path you used for the adapter matches where you
    actually wrote the file.
-3. Tell the user the next steps: install `@daytona/sdk` 2.x (if you didn't),
+3. Tell the user the next steps: install `@daytona/sdk` 2.20 or later (if you didn't),
    make sure `DAYTONA_API_KEY` is available at runtime (per the
    Authentication section above), and run
    `flue run <path-to-the-agent-module> --message "..."` (or `vite dev`
@@ -479,4 +501,93 @@ Flue's sandbox contract changed. `SandboxFactory.createSandbox()` returns Pi's `
  			return sandboxFromDriver(driver, sandboxCwd).createSandbox(request);
  		},
  	};
+```
+
+### Version 3 — 2026-12-31
+
+Daytona can queue a create or start until it has capacity, and `@daytona/sdk` 2.20.0 is the first release that exposes a pending start (`sandbox.startPending`). Raise `@daytona/sdk` to `^2.20.0` (`npm install @daytona/sdk@^2.20.0`).
+
+The death detector no longer reports a `stopped` sandbox with `startPending` as dead: it has accepted a start that has not reached `started` yet. The agent wiring passes `createTimeoutSeconds` so Daytona gives up on a create it cannot place, waits a little longer than that, and deletes the sandbox when waiting for it or adapting it fails, so an attempt Flue retries on the next use leaves nothing queued or running. Apply the wiring change to every agent that creates a Daytona sandbox (the path below is the wiring section's example).
+
+```diff
+--- a/package.json
++++ b/package.json
+@@ -1,2 +1,2 @@
+   "dependencies": {
+-    "@daytona/sdk": "^2.0.0",
++    "@daytona/sdk": "^2.20.0",
+--- a/src/sandboxes/daytona.ts
++++ b/src/sandboxes/daytona.ts
+@@ -1,4 +1,4 @@
+-// flue-blueprint: sandbox/daytona@2
++// flue-blueprint: sandbox/daytona@3
+ /**
+  * Daytona adapter for Flue.
+  *
+@@ -20,9 +20,16 @@
+  *     // the Daytona sandbox is created on first use, not on every render.
+  *     async createSandbox(options) {
+  *       const client = new Daytona({ apiKey: process.env.DAYTONA_API_KEY });
+- *       const sandbox = await client.v2.create();
+- *       if (sandbox.state !== 'started') await sandbox.wait();
+- *       return daytona(sandbox).createSandbox(options);
++ *       // Daytona gives up on a create it cannot place within two minutes.
++ *       const sandbox = await client.v2.create({ createTimeoutSeconds: 120, waitSeconds: 130 });
++ *       try {
++ *         if (sandbox.state !== 'started') await sandbox.wait();
++ *         return await daytona(sandbox).createSandbox(options);
++ *       } catch (error) {
++ *         // A failed attempt leaves nothing queued or running.
++ *         await sandbox.delete().catch(() => {});
++ *         throw error;
++ *       }
+  *     },
+  *   }), []);
+  *   return 'You are a helpful assistant with a full sandbox.';
+@@ -44,7 +51,9 @@
+  * else — transitional states (`starting`, `stopping`, `destroying`, …),
+  * `paused`, `unknown`, and any state added in future SDK versions — counts
+  * as alive, so a legitimately slow command on a healthy sandbox is never
+- * interrupted.
++ * interrupted. A `stopped` sandbox with `startPending` is alive too: it has
++ * accepted a start that has not reached `started` yet (it may be waiting for
++ * capacity).
+  */
+ const DEAD_STATES: ReadonlySet<string> = new Set(['destroyed', 'stopped', 'error']);
+ 
+@@ -96,7 +105,8 @@
+ 				() => {
+ 					if (settled) return;
+ 					clearTimeout(silenceTimer);
+-					if (DEAD_STATES.has(sandbox.state)) {
++					const waitingToStart = sandbox.state === 'stopped' && sandbox.startPending;
++					if (DEAD_STATES.has(sandbox.state) && !waitingToStart) {
+ 						settle(() => reject(new SandboxDiedError({ operation, reason: 'stopped' })));
+ 					} else {
+ 						pollTimer = setTimeout(probe, STATE_POLL_MS);
+--- a/src/agents/assistant.ts
++++ b/src/agents/assistant.ts
+@@ -11,9 +11,19 @@
+ 		async createSandbox(options) {
+ 			const client = new Daytona({ apiKey: process.env.DAYTONA_API_KEY });
+ 			// Without an image, Daytona boots its platform default Linux image.
+-			const sandbox = await client.v2.create();
+-			if (sandbox.state !== 'started') await sandbox.wait();
+-			return daytona(sandbox).createSandbox(options);
++			// Daytona can queue a create until it has capacity. Have it give up on
++			// a create it cannot place within two minutes, and wait a little
++			// longer than that so the SDK reports Daytona's answer.
++			const sandbox = await client.v2.create({ createTimeoutSeconds: 120, waitSeconds: 130 });
++			try {
++				if (sandbox.state !== 'started') await sandbox.wait();
++				return await daytona(sandbox).createSandbox(options);
++			} catch (error) {
++				// Flue calls `createSandbox()` again on the next use: delete this
++				// sandbox so a failed attempt leaves nothing queued or running.
++				await sandbox.delete().catch(() => {});
++				throw error;
++			}
+ 		},
+ 	}), []);
+ 	return 'You are a helpful assistant with a full sandbox.';
 ```
